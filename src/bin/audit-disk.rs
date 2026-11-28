@@ -100,6 +100,35 @@ fn main() -> Result<()> {
         .chunks_exact(45)
         .map(|p| SurfacePose { packed: p.to_vec() })
         .collect();
+    let cc = read_vec(&geom, "centre_delay_coefficients")?;
+    let centre0 = eval(&cc, 0.);
+    let centre_rate = eval(&cc, 0.5 / 1800.) - eval(&cc, -0.5 / 1800.);
+    let mut coordinate_error = [0f64; 2];
+    for b in 0..2 {
+        for ir in (0..g.grid[0] as usize).step_by(37) {
+            for jf in (0..g.grid[1] as usize).step_by(41) {
+                let Some(xyz) = g.at(ir, jf, b) else { continue };
+                let cf = fit(&poses.iter().map(|p| p.delay(xyz)).collect::<Vec<_>>());
+                let r = (eval(&cf, 0.) - centre0) * LIGHT / 2.;
+                let fd = -440e6 * (eval(&cf, 0.5 / 600.) - eval(&cf, -0.5 / 600.) - centre_rate);
+                coordinate_error[0] =
+                    coordinate_error[0].max((r - (g.grid[2] + ir as f64 * g.grid[3])).abs());
+                coordinate_error[1] =
+                    coordinate_error[1].max((fd - (g.grid[4] + jf as f64 * g.grid[5])).abs());
+            }
+        }
+    }
+    ensure!(
+        coordinate_error[0] < g.grid[3] && coordinate_error[1] < g.grid[5],
+        "midpoint coordinate error exceeds an output cell: {coordinate_error:?}"
+    );
+    println!(
+        "Sampled midpoint coordinate error: {:.6} km, {:.6} Hz",
+        coordinate_error[0], coordinate_error[1]
+    );
+    if !h.link_exists("midpoint_coordinate_max_error_km_hz") {
+        save_vec(&h, "midpoint_coordinate_max_error_km_hz", &coordinate_error)?;
+    }
     let coeff = |r: f64, f: f64, b: usize| -> Option<Vec<f64>> {
         g.point(r, f, b)
             .map(|xyz| fit(&poses.iter().map(|p| p.delay(xyz)).collect::<Vec<_>>()))
