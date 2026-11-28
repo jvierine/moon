@@ -74,3 +74,14 @@ with `sbatch`; it requests 128 MPI ranks and writes reusable echo shards before 
 `plot-focus-geometry PRODUCT_DIR` shows the branch-dependent range, Doppler and phase
 trajectories. The geometry holdout threshold is 0.1 rad at 440 MHz; the initial run's
 maximum was 0.070 rad. This validates interpolation, not physical ephemeris/clock errors.
+
+For the 19:20–19:40 UTC regional batch, `focus-geometry PRODUCT_DIR LIBCSPICE --patch200`
+prepares two 203-by-203 grids at 1 km tangent-plane spacing, spanning 202 km on each
+axis (over 201 km on the spherical surface). `pack-geometry INPUT OUTPUT` stores
+already-quantized delay coefficients compactly without further precision loss.
+`mpirun -np 128 focus-hour PRODUCT_DIR --patch200` reuses the hour's echo shards;
+`plot-patches PRODUCT_DIR` renders separate northern and southern images with a
+shared power scale. Products are under `patch-20m-200km/`. The 1 km output grid is
+a preview sampling choice, not a claim that the native radar response has 1 km resolution.
+Each pixel follows its own two-way delay and carrier phase; there is no single
+centre-point phase correction applied across the entire patch.
