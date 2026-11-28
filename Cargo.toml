@@ -48,3 +48,6 @@ required-features = ["plot"]
 [[bin]]
 name = "focus-disk"
 required-features = ["mpi"]
+[[bin]]
+name = "plot-disk"
+required-features = ["plot"]

@@ -85,3 +85,29 @@ shared power scale. Products are under `patch-20m-200km/`. The 1 km output grid 
 a preview sampling choice, not a claim that the native radar response has 1 km resolution.
 Each pixel follows its own two-way delay and carrier phase; there is no single
 centre-point phase correction applied across the entire patch.
+
+## Full visible-disk twenty-minute batch
+
+`decode-hour PRODUCT_DIR --full-20m` (128 MPI ranks) retains native complex echoes
+across -1800 to +100 km and a separate 1 km nominal range-response voltage product.
+The latter is low-pass filtered before resampling to 0.5 km spacing. Incomplete
+receive support is NaN, never fabricated as zero signal.
+
+`full-map-geometry PRODUCT_DIR` defines the finite-distance midpoint range/Doppler
+coordinate system. Its experimental centre-facet correction is **not** used by the
+production disk focuser: sampled within-facet differences reached 13.8 rad.
+`export-surface-poses PRODUCT_DIR` instead caches second-order station, lunar-centre
+and lunar-orientation kinematics around the two retarded centre epochs. Independent
+CSPICE checks on 896 surface/time points gave <0.036 rad phase disagreement; another
+768 checks of seven-node trajectory interpolation gave <0.031 rad.
+
+`focus-disk PRODUCT_DIR` (128 MPI ranks, 220 GB allocation) backprojects every valid
+output point separately, using its full two-way delay polynomial, carrier phase,
+64-tap fractional-delay interpolation and a twenty-minute Hann aperture. Both
+north/south branch hypotheses use the same input voltages; this is not ambiguity
+inversion. It stores coherent power, two ten-minute subaperture power, their coherence
+ratio and supported aperture weight in `full-20m/focused-disk.h5`. The midpoint
+range/Doppler coordinate grid is 1 km by 0.005 Hz; geographic resolution varies.
+`plot-disk PRODUCT_DIR` produces separate branch projections and range/Doppler images.
+The projected overview uses power interpolation for display only. Latitude graticules
+are spaced by 30 degrees. Terrain and autofocus remain outstanding.
