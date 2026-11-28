@@ -175,3 +175,97 @@ mod tests {
         }
     }
 }
+
+/// Short reconstruction kernel only for data band-limited to <=0.25 cycles/sample.
+/// Complex accumulation stays f64. The native/high-bandwidth 64-tap path is retained.
+pub struct LowbandSinc16 {
+    weights: Vec<f64>,
+}
+impl LowbandSinc16 {
+    pub fn new() -> Self {
+        let mut weights = vec![0.; (PHASES + 1) * 16];
+        let beta = 8.6;
+        let denom = i0(beta);
+        for phase in 0..=PHASES {
+            let frac = phase as f64 / PHASES as f64;
+            let mut sum = 0.;
+            for j in 0..16 {
+                let delta = j as f64 - 7. - frac;
+                let s = if delta.abs() < 1e-12 {
+                    1.
+                } else {
+                    (std::f64::consts::PI * delta).sin() / (std::f64::consts::PI * delta)
+                };
+                let w = i0(beta * (1. - (delta / 8.).powi(2)).max(0.).sqrt()) / denom;
+                weights[phase * 16 + j] = s * w;
+                sum += s * w;
+            }
+            for j in 0..16 {
+                weights[phase * 16 + j] /= sum;
+            }
+        }
+        Self { weights }
+    }
+    pub fn at(&self, x: &[C], position: f64) -> C {
+        let index = position.floor() as i64;
+        let phase = (position - index as f64) * PHASES as f64;
+        let a = (phase.floor() as usize).min(PHASES - 1);
+        let frac = phase - a as f64;
+        let wa = &self.weights[a * 16..a * 16 + 16];
+        let wb = &self.weights[(a + 1) * 16..(a + 2) * 16];
+        let mut sum = [C::default(); 4];
+        let start = index - 7;
+        if start >= 0 && start as usize + 16 <= x.len() {
+            let values = &x[start as usize..start as usize + 16];
+            for j in 0..16 {
+                sum[j % 4] += values[j] * (wa[j] * (1. - frac) + wb[j] * frac);
+            }
+        } else {
+            for j in 0..16 {
+                let i = start + j as i64;
+                if i >= 0 && (i as usize) < x.len() {
+                    sum[j % 4] += x[i as usize] * (wa[j] * (1. - frac) + wb[j] * frac);
+                }
+            }
+        }
+        (sum[0] + sum[1]) + (sum[2] + sum[3])
+    }
+}
+#[cfg(test)]
+mod lowband_tests {
+    use super::*;
+    #[test]
+    fn independent_bandlimited_fractional_phase_contract() {
+        let s = LowbandSinc16::new();
+        let mut error = 0f64;
+        for fi in -32..=32 {
+            let f = fi as f64 / 128.;
+            let x: Vec<_> = (0..128)
+                .map(|i| C::from_polar(1., 2. * std::f64::consts::PI * f * i as f64))
+                .collect();
+            for p in 0..101 {
+                let at = 50. + p as f64 / 100.;
+                let expected = C::from_polar(1., 2. * std::f64::consts::PI * f * at);
+                error = error.max((s.at(&x, at) - expected).norm());
+            }
+        }
+        assert!(error < 1e-4, "16-tap complex passband error {error}");
+        let x: Vec<_> = (0..128)
+            .map(|i| C::from_polar(1., 0.3 * i as f64))
+            .collect();
+        assert!((s.at(&x, 51. + 1e-8) - s.at(&x, 51. - 1e-8)).norm() < 1e-7);
+    }
+    #[test]
+    fn short_arrays_and_shifted_slices_are_bounded() {
+        let s = LowbandSinc16::new();
+        let x: Vec<_> = (0..80).map(|i| C::new(i as f64, -i as f64)).collect();
+        for n in 0..65 {
+            for shift in 0..4 {
+                for at in [-3., 0., 0.5, n as f64 - 0.5, n as f64 + 3.] {
+                    let v = s.at(&x[shift..shift + n], at);
+                    assert!(v.re.is_finite() && v.im.is_finite());
+                }
+            }
+        }
+    }
+}
