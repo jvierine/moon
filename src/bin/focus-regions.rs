@@ -225,6 +225,9 @@ fn run(
         .zip(&fd)
         .map(|(t, f)| make_row((t - mid) / half, Some(*f)))
         .collect();
+    let local_weight: f64 = rows.iter().map(|r| r.weight).sum();
+    let mut complete_weight = 0f64;
+    w.all_reduce_into(&local_weight, &mut complete_weight, SystemOperation::sum());
     let nq = (6. * half).round() as usize;
     let quad: Vec<_> = (0..nq)
         .map(|i| {
@@ -482,8 +485,15 @@ fn run(
                 "unit-source peak"
             );
         }
+        let min_support = all_support
+            .chunks_exact(2)
+            .map(|w| (w[0] + w[1]) / complete_weight)
+            .fold(1f64, f64::min);
         let tmp = dir.join("patches.tmp.h5");
         let out = hdf5::File::create(&tmp)?;
+        save_vec(&out, "minimum_aperture_weight_fraction", &[min_support])?;
+        save_vec(&out, "reference_source_variance_per_km2", &[sigma_ref])?;
+        save_vec(&out, "kernel_scale_per_km2", &[sigma_ref * gain * gain])?;
         for (key, value) in [
             ("focused_power", power),
             ("scattering_normalized_power", normalized_power),
@@ -506,6 +516,14 @@ fn run(
                 .write_raw(&value)?;
         }
         for (key, value, shape) in [
+            (
+                "empirical_source_response_complex",
+                synth_normalized
+                    .iter()
+                    .flat_map(|z| [z.re / sw, z.im / sw])
+                    .collect(),
+                vec![2, ny, nx, 2, 2],
+            ),
             (
                 "normalized_subaperture_complex_sums",
                 (0..n)
