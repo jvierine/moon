@@ -136,7 +136,7 @@ fn main() -> Result<()> {
             "Measured angular scattering profile"
         },
         Some(if hourly {
-            "2026-11-27 19:00–20:00 UTC; light local smoothing; measured limb falloff retained"
+            "2026-11-27 19:00–20:00 UTC; lightly smoothed empirical model"
         } else {
             "The light local smoothing; measured limb falloff retained; no imposed limb tail"
         }),
