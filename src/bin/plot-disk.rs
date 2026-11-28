@@ -6,9 +6,11 @@ fn dot(a: V, b: V) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 fn sample(p: &[f64], nr: usize, nf: usize, r: f64, f: f64) -> f64 {
-    if r < 0. || f < 0. || r >= nr as f64 - 1. || f >= nf as f64 - 1. {
+    if r < -0.5 || f < -0.5 || r > nr as f64 - 0.5 || f > nf as f64 - 0.5 {
         return f64::NAN;
     }
+    let r = r.clamp(0., nr as f64 - 1. - 1e-9);
+    let f = f.clamp(0., nf as f64 - 1. - 1e-9);
     let i = r.floor() as usize;
     let j = f.floor() as usize;
     let a = r - i as f64;
