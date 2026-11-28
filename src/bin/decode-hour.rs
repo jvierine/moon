@@ -15,7 +15,7 @@ fn main() -> Result<()> {
         Path::new(&a[1]),
         w.rank() as usize,
         w.size() as usize,
-        a.get(2).map(String::as_str) == Some("--full-20m"),
+        a.get(2).map(String::as_str).unwrap_or(""),
     );
     if let Err(e) = result {
         eprintln!("rank {}: {e:#}", w.rank());
@@ -27,14 +27,26 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
-fn run(p: &Path, rank: usize, size: usize, full: bool) -> Result<()> {
-    let dir = p.join(if full { "full-20m" } else { "focused-hour" });
+fn run(p: &Path, rank: usize, size: usize, mode: &str) -> Result<()> {
+    ensure!(
+        ["", "--full-20m", "--full-hour"].contains(&mode),
+        "unsupported decoding mode"
+    );
+    let full = mode.starts_with("--full-");
+    let hourly = mode == "--full-hour";
+    let dir = p.join(if hourly {
+        "full-hour"
+    } else if full {
+        "full-20m"
+    } else {
+        "focused-hour"
+    });
     std::fs::create_dir_all(&dir)?;
     let g = hdf5::File::open(p.join("focused-hour/geometry.h5"))?;
     let extent = read_vec(&g, "utc_extent_s")?;
     let cc = read_vec(&g, "centre_delay_coefficients")?;
     let mid = (extent[0] + extent[1]) / 2.;
-    let selection = if full {
+    let selection = if full && !hourly {
         vec![mid - 600., mid + 600.]
     } else {
         extent.clone()
@@ -166,6 +178,7 @@ fn run(p: &Path, rank: usize, size: usize, full: bool) -> Result<()> {
         text(&h,"coarse_response","149896.229 Hz total bandwidth, 10 percent cosine edge taper; 1 km nominal resolution, 0.5 km sample grid; NaN means incomplete receive support")?;
     }
     for (k, v) in [
+        ("selection_utc_extent_s", selection),
         ("utc_s", times),
         ("gate_front_us", front),
         ("centre_delay_s", delay),

@@ -54,7 +54,7 @@ fn main() -> Result<()> {
             let mut floor = Line::new(
                 theta
                     .iter()
-                    .zip(noise)
+                    .zip(&noise)
                     .map(|(t, n)| [t.to_degrees(), 10. * (n / reference).log10()])
                     .collect(),
                 "#bbbbbb",
