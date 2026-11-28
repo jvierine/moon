@@ -370,3 +370,4 @@ pub fn power_colormap() -> rustplotlib::ColorMap {
 }
 pub mod reference_frame;
 pub mod response;
+pub mod terrain;

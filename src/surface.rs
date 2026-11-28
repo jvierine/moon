@@ -16,6 +16,14 @@ fn matrix(x: &[f64], i: usize, p: V) -> V {
     )
 }
 impl SurfacePose {
+    pub fn mean_observer_body(&self) -> V {
+        let x = mul(add(v(&self.packed, 0), v(&self.packed, 3)), -0.5);
+        [
+            x.iter().zip(v(&self.packed, 18)).map(|(a, b)| a * b).sum(),
+            x.iter().zip(v(&self.packed, 21)).map(|(a, b)| a * b).sum(),
+            x.iter().zip(v(&self.packed, 24)).map(|(a, b)| a * b).sum(),
+        ]
+    }
     pub fn new(s: &Spice, t: f64) -> Result<Self> {
         let rx = s.site(t)?;
         let mut tb = t - 1.2;

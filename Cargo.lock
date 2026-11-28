@@ -661,6 +661,7 @@ dependencies = [
  "hdf5-metno",
  "image",
  "libloading",
+ "memmap2",
  "mpi",
  "ndarray",
  "num-complex",

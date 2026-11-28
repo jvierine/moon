@@ -198,7 +198,7 @@ fn main() -> Result<()> {
     }
     let mut f = Figure::new(IntendedUse::ArticleWide);
     f.width_mm = 220.;
-    f.height_mm = 135.;
+    f.height_mm = 140.;
     f.raster_dpi = 150.;
     let sc = f.scale(Scale::new(
         [-40., 0.],

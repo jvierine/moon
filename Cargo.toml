@@ -12,6 +12,7 @@ num-complex = "0.4"
 rustfft = "6.4"
 hdf5 = { package = "hdf5-metno", version = "0.12" }
 libloading = "0.8"
+memmap2 = "0.9.12"
 sha2 = "0.10"
 ndarray = "0.17"
 mpi = { version = "0.8", optional = true }
