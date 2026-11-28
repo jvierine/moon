@@ -39,3 +39,6 @@ required-features = ["mpi"]
 [[bin]]
 name = "plot-focus-geometry"
 required-features = ["plot"]
+[[bin]]
+name = "plot-focused"
+required-features = ["plot"]
