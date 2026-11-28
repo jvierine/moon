@@ -115,7 +115,7 @@ fn main() -> Result<()> {
         .copied()
         .filter(|x| x.is_finite())
         .fold(0f64, f64::max);
-    let scale = Scale::new([-35., 0.], Normalization::Linear, ColorMap::sequential())?;
+    let scale = Scale::new([-65., 0.], Normalization::Linear, ColorMap::sequential())?;
     for b in 0..2 {
         let name = if b == 0 { "north" } else { "south" };
         let hemisphere = if b == 0 { "Northern" } else { "Southern" };
@@ -202,7 +202,7 @@ fn main() -> Result<()> {
             Rect::new(26., 132., 180., 2.),
             sc,
             "Power relative to shared branch peak (dB)",
-            vec![-35., -20., 0.],
+            vec![-60., -40., -20., 0.],
         );
         bar.horizontal = true;
         f.colorbars.push(bar);
@@ -241,7 +241,7 @@ fn main() -> Result<()> {
             Rect::new(26., 181., 180., 2.),
             sc,
             "Power relative to shared branch peak (dB)",
-            vec![-35., -20., 0.],
+            vec![-60., -40., -20., 0.],
         );
         bar.horizontal = true;
         f.colorbars.push(bar);
