@@ -7,6 +7,69 @@ pub struct EmpiricalProfile {
     derivative: Vec<f64>,
 }
 impl EmpiricalProfile {
+    pub fn from_product(h: &hdf5::File) -> Result<Self> {
+        let x = crate::read_vec(h, "incidence_angle_rad")?;
+        if h.link_exists("model_relative_scattering") {
+            Self::new(x, crate::read_vec(h, "model_relative_scattering")?)
+        } else {
+            Self::slightly_smoothed(x, crate::read_vec(h, "empirical_relative_scattering")?)
+        }
+    }
+    pub fn slightly_smoothed(angle: Vec<f64>, power: Vec<f64>) -> Result<Self> {
+        let measured = Self::new(angle.clone(), power.clone())?;
+        let n = angle.len();
+        let mut lambda = 0.25;
+        loop {
+            let mut a = vec![vec![0.; n]; n];
+            let mut b = vec![0.; n];
+            for i in 0..n {
+                let w = if i < 2 || i >= n - 2 { 1000. } else { 1. };
+                a[i][i] = w;
+                b[i] = w * measured.log_power[i];
+            }
+            for j in 1..n - 1 {
+                let h0 = (angle[j] - angle[j - 1]).to_degrees();
+                let h1 = (angle[j + 1] - angle[j]).to_degrees();
+                let d = [
+                    2. / (h0 * (h0 + h1)),
+                    -2. / (h0 * h1),
+                    2. / (h1 * (h0 + h1)),
+                ];
+                for u in 0..3 {
+                    for v in 0..3 {
+                        a[j + u - 1][j + v - 1] += lambda * d[u] * d[v];
+                    }
+                }
+            }
+            // Cholesky factorization of the positive-definite local-curvature penalty.
+            for i in 0..n {
+                for j in 0..=i {
+                    let s: f64 = (0..j).map(|k| a[i][k] * a[j][k]).sum();
+                    a[i][j] = if i == j {
+                        (a[i][i] - s).sqrt()
+                    } else {
+                        (a[i][j] - s) / a[j][j]
+                    };
+                }
+            }
+            let mut z = vec![0.; n];
+            for i in 0..n {
+                z[i] = (b[i] - (0..i).map(|j| a[i][j] * z[j]).sum::<f64>()) / a[i][i];
+            }
+            for i in (0..n).rev() {
+                z[i] = (z[i] - (i + 1..n).map(|j| a[j][i] * z[j]).sum::<f64>()) / a[i][i];
+            }
+            let change = z
+                .iter()
+                .zip(&measured.log_power)
+                .map(|(a, b)| (a - b).abs() * 10. / 10f64.ln())
+                .fold(0f64, f64::max);
+            if change <= 0.35 || lambda < 1e-5 {
+                return Self::new(angle, z.iter().map(|v| v.exp()).collect());
+            }
+            lambda *= 0.5;
+        }
+    }
     pub fn new(angle: Vec<f64>, power: Vec<f64>) -> Result<Self> {
         ensure!(
             angle.len() == power.len() && angle.len() >= 3,
@@ -76,6 +139,29 @@ impl EmpiricalProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn light_smoothing_preserves_tail_and_reduces_small_wiggles() {
+        let x: Vec<_> = (0..90).map(|i| (i as f64 + 0.5).to_radians()).collect();
+        let p: Vec<_> = (0..90)
+            .map(|i| (-0.03 * i as f64 + 0.025 * if i % 2 == 0 { 1. } else { -1. }).exp())
+            .collect();
+        let model = EmpiricalProfile::slightly_smoothed(x, p.clone()).unwrap();
+        let rough = |v: &[f64]| {
+            v.windows(3)
+                .map(|p| (p[0] - 2. * p[1] + p[2]).powi(2))
+                .sum::<f64>()
+        };
+        let original: Vec<_> = p.iter().map(|v| v.ln()).collect();
+        assert!(rough(&model.log_power) < rough(&original) * 0.5);
+        for i in [0, 1, 88, 89] {
+            assert!((model.log_power[i] - original[i]).abs() < 0.001);
+        }
+        assert!(model
+            .log_power
+            .iter()
+            .zip(original)
+            .all(|(a, b)| (a - b).abs() * 10. / 10f64.ln() <= 0.35));
+    }
     #[test]
     fn exact_nodes_and_log_linear_law() {
         let x = vec![0.03, 0.1, 0.2, 0.5, 0.8, 1.1, 1.5];

@@ -100,8 +100,24 @@ fn run(root: &Path, w: &impl CommunicatorCollectives) -> Result<()> {
                 floor.push(noise * q[3] / q[1]);
             }
         }
-        let profile = EmpiricalProfile::new(x.clone(), y.clone())?;
+        let profile = EmpiricalProfile::slightly_smoothed(x.clone(), y.clone())?;
         let out = hdf5::File::create(dir.join("empirical-profile.tmp.h5"))?;
+        save_vec(
+            &out,
+            "model_relative_scattering",
+            &profile
+                .log_power
+                .iter()
+                .map(|v| v.exp())
+                .collect::<Vec<_>>(),
+        )?;
+        let change = profile
+            .log_power
+            .iter()
+            .zip(&y)
+            .map(|(a, b)| (a - b.ln()).abs() * 10. / 10f64.ln())
+            .fold(0f64, f64::max);
+        save_vec(&out, "maximum_smoothing_change_db", &[change])?;
         for (key, a) in [
             ("incidence_angle_rad", x),
             ("empirical_relative_scattering", y),
@@ -130,7 +146,7 @@ fn run(root: &Path, w: &impl CommunicatorCollectives) -> Result<()> {
                 total[2],
             ],
         )?;
-        text(&out,"model","Direct measured hourly angular profile, shape-preserving cubic Hermite interpolation in log power, no parametric tail and no smoothing. Signed raw radial estimates retained; no extrapolation outside positive supported bins. Annular area dA/dr=2*pi*R*range/distance, range^-4 factor, stored filter peak gain and integrated squared point response are included. Source variance is relative and uncalibrated; beam and polarization remain folded into it.")?;
+        text(&out,"model","Measured hourly angular profile with light local second-difference smoothing in log power, followed by shape-preserving interpolation. Initial curvature penalty 0.25 on the one-degree angular scale, reduced if any node changes by more than 0.35 dB. First/last two bins have weight 1000 to preserve the measured central and limb tails. No parametric tail or extrapolation. Original signed radial estimates and measured angular means retained. Annular area, range^-4, stored filter peak gain and integrated squared point response included. Relative uncalibrated source variance; beam/polarization folded into it.")?;
         text(&out,"use_in_inverse","This is a full-Moon apparent source-variance initialization. The joint inverse problem must propagate it through all complex source-to-patch responses before taking squared magnitude, include outside-patch and opposite-hemisphere sources, and retain unresolved central-cap and limb-support nuisance components. The optional display approximation uses two local branch contributions, midpoint Jacobian and Hann Doppler ENBW; it is not the full coupled inverse solution.")?;
         text(&out, "processing", include_str!("scattering-hour.rs"))?;
         drop(out);

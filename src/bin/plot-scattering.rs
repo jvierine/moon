@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     } else {
         read_vec(&h, "held_out_sector_angle_residual_db")?
     };
-    let profile = EmpiricalProfile::new(theta.clone(), empirical.clone())?;
+    let profile = EmpiricalProfile::from_product(&h)?;
     let reference = profile.value(45f64.to_radians()).unwrap();
     let mut f = Figure::new(IntendedUse::ArticleWide);
     f.width_mm = 220.;
@@ -40,7 +40,7 @@ fn main() -> Result<()> {
                 "Relative scattering (dB)"
             } else {
                 if hourly {
-                    "Mean decoded signal / noise (dB)"
+                    "Model signal / noise (dB)"
                 } else {
                     "Held-out sector residual (dB)"
                 }
@@ -94,7 +94,7 @@ fn main() -> Result<()> {
             };
             panel.legend = Some(Legend::new(vec![
                 LegendEntry::line("Measured profile", "#000000"),
-                entry("Interpolation", "#888888", "3,3"),
+                entry("Smoothed empirical model", "#888888", "3,3"),
                 entry("Noise equivalent", "#bbbbbb", "2,4"),
             ]));
         } else if hourly {
@@ -103,7 +103,12 @@ fn main() -> Result<()> {
                     .iter()
                     .zip(&empirical)
                     .zip(&noise)
-                    .map(|((t, s), n)| [t.to_degrees(), 10. * (s / n).log10()])
+                    .map(|((t, _), n)| {
+                        [
+                            t.to_degrees(),
+                            10. * (profile.value(*t).unwrap() / n).log10(),
+                        ]
+                    })
                     .collect(),
                 "#000000",
             )));
@@ -131,14 +136,14 @@ fn main() -> Result<()> {
             "Measured angular scattering profile"
         },
         Some(if hourly {
-            "2026-11-27 19:00–20:00 UTC; measured means define the model"
+            "2026-11-27 19:00–20:00 UTC; light local smoothing; measured limb falloff retained"
         } else {
-            "The measured means define the model; no imposed limb tail"
+            "The light local smoothing; measured limb falloff retained; no imposed limb tail"
         }),
     )?;
     f.labels.push(Label::new(
         if hourly {
-            "Full-Moon hourly echoes; empirical interpolation; no imposed analytic limb tail"
+            "Full-Moon hourly echoes; light local smoothing; no analytic limb tail"
         } else {
             "Eight held-out Doppler sectors; residuals include real regional backscatter variations"
         },

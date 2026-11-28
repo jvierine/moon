@@ -133,10 +133,7 @@ fn run(
         )
     };
     let law_file = hdf5::File::open(full.join("empirical-profile.h5"))?;
-    let law = EmpiricalProfile::new(
-        read_vec(&law_file, "incidence_angle_rad")?,
-        read_vec(&law_file, "empirical_relative_scattering")?,
-    )?;
+    let law = EmpiricalProfile::from_product(&law_file)?;
     let sigma_ref = law.value(45f64.to_radians()).unwrap();
     let obs_node: Vec<_> = poses.iter().map(|p| p.mean_observer_body()).collect();
     let obs_cf: Vec<_> = (0..3)
