@@ -57,6 +57,34 @@ impl Inverse {
             fs: h.fs,
         })
     }
+    pub fn apply_coarse(&self, x: &[C]) -> Result<(Vec<C>, f64)> {
+        let bandwidth = crate::LIGHT / 2.;
+        let m = ((self.n as f64 * 4. * bandwidth / self.fs).ceil() as usize)
+            .next_power_of_two()
+            .min(self.n);
+        let mut z = vec![C::default(); self.n];
+        z[..x.len()].copy_from_slice(x);
+        self.forward.process(&mut z);
+        let mut out = vec![C::default(); m];
+        for j in 0..m {
+            let (i, f) = if j <= m / 2 {
+                (j, j as f64 * self.fs / self.n as f64)
+            } else {
+                (self.n - (m - j), (m - j) as f64 * self.fs / self.n as f64)
+            };
+            let cutoff = bandwidth / 2.;
+            let w = if f <= cutoff * 0.9 {
+                1.
+            } else if f >= cutoff {
+                0.
+            } else {
+                0.5 + 0.5 * (std::f64::consts::PI * (f - cutoff * 0.9) / (cutoff * 0.1)).cos()
+            };
+            out[j] = z[i] * self.kernel[i] * w;
+        }
+        FftPlanner::new().plan_fft_inverse(m).process(&mut out);
+        Ok((out, self.fs * m as f64 / self.n as f64))
+    }
     pub fn apply(&self, x: &[C]) -> Result<Vec<C>> {
         ensure!(x.len() <= self.n, "FFT input layout changed");
         let mut z = vec![C::default(); self.n];
@@ -106,5 +134,13 @@ mod tests {
         assert_eq!(peak, 6000);
         assert!((y[peak] / ph).im.abs() < 1e-10);
         assert!((0.85..1.).contains(&y[peak].norm()));
+        let (coarse, fs) = inv.apply_coarse(&x).unwrap();
+        let expected = (3000. * fs / h.fs).round() as usize;
+        let found = (0..coarse.len())
+            .max_by(|a, b| coarse[*a].norm_sqr().total_cmp(&coarse[*b].norm_sqr()))
+            .unwrap();
+        assert_eq!(found, expected);
+        assert!((coarse[expected] / ph).im.abs() < 1e-10);
+        assert!((0.02..0.05).contains(&coarse[expected].norm()));
     }
 }

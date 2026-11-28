@@ -11,7 +11,12 @@ fn main() -> Result<()> {
     let u = mpi::initialize().unwrap();
     let w = u.world();
     let a: Vec<_> = std::env::args().collect();
-    let result = run(Path::new(&a[1]), w.rank() as usize, w.size() as usize);
+    let result = run(
+        Path::new(&a[1]),
+        w.rank() as usize,
+        w.size() as usize,
+        a.get(2).map(String::as_str) == Some("--full-20m"),
+    );
     if let Err(e) = result {
         eprintln!("rank {}: {e:#}", w.rank());
         w.abort(1)
@@ -22,39 +27,48 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
-fn run(p: &Path, rank: usize, size: usize) -> Result<()> {
-    let dir = p.join("focused-hour");
-    let g = hdf5::File::open(dir.join("geometry.h5"))?;
+fn run(p: &Path, rank: usize, size: usize, full: bool) -> Result<()> {
+    let dir = p.join(if full { "full-20m" } else { "focused-hour" });
+    std::fs::create_dir_all(&dir)?;
+    let g = hdf5::File::open(p.join("focused-hour/geometry.h5"))?;
     let extent = read_vec(&g, "utc_extent_s")?;
     let cc = read_vec(&g, "centre_delay_coefficients")?;
     let mid = (extent[0] + extent[1]) / 2.;
+    let selection = if full {
+        vec![mid - 600., mid + 600.]
+    } else {
+        extent.clone()
+    };
     let phase0 = eval(&cc, 0.);
     let inv: Vec<Entry> = serde_json::from_slice(&std::fs::read(p.join("inventory-rust.json"))?)?;
     let dr = LIGHT / (2. * 8e6);
-    let r0 = -320.;
-    let nr = (370. / dr).ceil() as usize + 1;
+    let r0 = if full { -1800. } else { -320. };
+    let width = if full { 1900. } else { 370. };
+    let nr = (width / dr).ceil() as usize + 1;
+    let coarse_nr = 3801;
+    let mut coarse: Vec<f32> = vec![];
     let mut voltage: Vec<f32> = vec![];
     let (mut times, mut front, mut delay, mut doppler) = (vec![], vec![], vec![], vec![]);
     let mut decoder = None;
     let sinc = Sinc::new();
     let mut epoch = None;
     for entry in inv {
-        if entry.last.utc < extent[0] || entry.first.utc > extent[1] {
+        if entry.last.utc < selection[0] || entry.first.utc > selection[1] {
             continue;
         }
         let mut f = File::open(&entry.path)?;
-        let off = if entry.first.utc < extent[0] {
-            locate(&mut f, extent[0])?
+        let off = if entry.first.utc < selection[0] {
+            locate(&mut f, selection[0])?
         } else {
             0
         };
         f.seek(SeekFrom::Start(off))?;
         while let Some((h, data)) = next_header(&mut f)? {
             f.seek(SeekFrom::Start(data + 8 * h.ns as u64))?;
-            if h.utc < extent[0] {
+            if h.utc < selection[0] {
                 continue;
             }
-            if h.utc >= extent[1] {
+            if h.utc >= selection[1] {
                 break;
             }
             ensure!(
@@ -92,12 +106,33 @@ fn run(p: &Path, rank: usize, size: usize) -> Result<()> {
             for j in 0..nr {
                 let relative = (r0 + j as f64 * dr) * 2. / LIGHT;
                 let sample = (centre + relative - order * 0.062 - h.front_us * 1e-6) * 8e6;
+                let supported =
+                    sample > 64. && sample < (h.ns as f64 - h.pulse_us * 1e-6 * h.fs) * 2. - 64.;
                 ensure!(
-                    sample > 64. && sample < (h.ns as f64 - h.pulse_us * 1e-6 * h.fs) * 2. - 64.,
+                    full || supported,
                     "limb strip outside complete pulse support"
                 );
-                let v = sinc.at(&y, sample) * phase;
+                let v = if supported {
+                    sinc.at(&y, sample) * phase
+                } else {
+                    C::new(f64::NAN, f64::NAN)
+                };
                 voltage.extend([v.re as f32, v.im as f32]);
+            }
+            if full {
+                let (yc, fc) = dec.apply_coarse(&x)?;
+                for j in 0..coarse_nr {
+                    let relative = (-1800. + j as f64 * 0.5) * 2. / LIGHT;
+                    let sample = (centre + relative - order * 0.062 - h.front_us * 1e-6) * fc;
+                    let v = if sample >= 32.
+                        && sample < (h.ns as f64 - h.pulse_us * 1e-6 * h.fs) / h.fs * fc - 32.
+                    {
+                        sinc.at(&yc, sample) * phase
+                    } else {
+                        C::new(f64::NAN, f64::NAN)
+                    };
+                    coarse.extend([v.re as f32, v.im as f32]);
+                }
             }
             times.push(h.utc);
             front.push(h.front_us);
@@ -105,7 +140,10 @@ fn run(p: &Path, rank: usize, size: usize) -> Result<()> {
             doppler.push(fd);
         }
     }
-    ensure!(times.len() > 400, "insufficient pulse support in shard");
+    ensure!(
+        times.len() > if full { 120 } else { 400 },
+        "insufficient pulse support in shard"
+    );
     let path = dir.join(format!("echoes-{rank:03}.h5"));
     let tmp = dir.join(format!("echoes-{rank:03}.tmp.h5"));
     let h = hdf5::File::create(&tmp)?;
@@ -114,6 +152,19 @@ fn run(p: &Path, rank: usize, size: usize) -> Result<()> {
         .chunk((1, nr, 2))
         .create("voltage_re_im")?
         .write_raw(&voltage)?;
+    if full {
+        h.new_dataset::<f32>()
+            .shape((times.len(), coarse_nr, 2))
+            .chunk((1, coarse_nr, 2))
+            .create("coarse_re_im")?
+            .write_raw(&coarse)?;
+        save_vec(
+            &h,
+            "coarse_relative_range_grid_km",
+            &[-1800., 0.5, coarse_nr as f64],
+        )?;
+        text(&h,"coarse_response","149896.229 Hz total bandwidth, 10 percent cosine edge taper; 1 km nominal resolution, 0.5 km sample grid; NaN means incomplete receive support")?;
+    }
     for (k, v) in [
         ("utc_s", times),
         ("gate_front_us", front),

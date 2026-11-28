@@ -31,12 +31,19 @@ cargo test --features mpi --lib --bin range-doppler
 
 Use Slurm on `juha@iggcas.syisr.com:11033`; read `~/README` first.
 Raw recordings: `/gpfs/pub/data/L0/2026/20261127`.
-Products: `/gpfs/pub/data_other/juha/lunar-20261127`.
+Quick-look products: `/gpfs/pub/data_other/juha/lunar-20261127`.
+New one-hour complex echoes and focused products: `/gpfs/pub/data_other/juha/moon/20261127`.
 Source checkouts belong in `~/src`. Keep recording data and kernels out of Git.
 
 `focus-geometry PRODUCT_DIR` prepares the 19:00–20:00 UTC pilot's surface trajectories.
 `mpirun -np 128 decode-hour PRODUCT_DIR` writes independent complex-voltage shards.
 Subsequent focusing consumes these shards directly, without rereading raw recordings.
+`mpirun -np 128 focus-hour PRODUCT_DIR` consumes those shards and writes the two
+focused maps, six subaperture sums, coherence diagnostics and synthetic cross-branch
+point responses. `plot-focused PRODUCT_DIR` renders the comparisons;
+`audit-focused PRODUCT_DIR` checks pulse uniqueness/cadence and reports coherence
+and synthetic cross-branch peak response.
+
 The first product covers a broad limb strip, -320 to +50 km relative to the Moon-centre
 slant range, at native signal bandwidth. Its 18.737 m sample spacing is twofold
 oversampling; nominal range resolution is about 40 m after spectral tapering.

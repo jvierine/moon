@@ -42,3 +42,6 @@ required-features = ["plot"]
 [[bin]]
 name = "plot-focused"
 required-features = ["plot"]
+[[bin]]
+name = "plot-patches"
+required-features = ["plot"]
