@@ -1,1 +1,62 @@
-# moon
+# Moon
+
+Rust/MPI lunar radar imaging with CSPICE and HDF5 complex echo products.
+The first study is Sanya ISR, 27 November 2026, 440 MHz, 4 MHz LFM,
+2 ms pulses and 62 ms IPP. Recording header clocks are converted from UTC+8 to UTC.
+
+## Pipeline
+
+1. Inventory independently validated raw headers; retain changing gates, layouts and gaps.
+2. Predict two-way delays with separate uplink/downlink light times, Earth orientation,
+   lunar orientation and the moving station.
+3. Invert the known transmit waveform using a recorded regularized inverse filter.
+   Preserve complex voltage, sample timing, bulk phase corrections and the filter response.
+4. Backproject the same echo product onto northern and southern surface hypotheses,
+   interpolating fractional delays and correcting each surface point's carrier phase.
+5. Compare full-hour coherent images, ten-minute subapertures and synthetic point targets.
+
+The quick-look pipeline also provides 128-profile surveys and unfocused range–Doppler
+maps. See [the pilot notes](docs/pilot.md). Its initial 1 km products are not the input to
+native-bandwidth focusing.
+
+## Build and compute
+
+Install Rust, MPI, HDF5 and libclang. Plotting additionally needs LaTeX and dvisvgm.
+CSPICE is loaded dynamically at runtime. Rustplotlib is pinned to a Git revision.
+
+```sh
+cargo build --release --features mpi,plot --bins
+cargo test --features mpi --lib --bin range-doppler
+```
+
+Use Slurm on `juha@iggcas.syisr.com:11033`; read `~/README` first.
+Raw recordings: `/gpfs/pub/data/L0/2026/20261127`.
+Products: `/gpfs/pub/data_other/juha/lunar-20261127`.
+Source checkouts belong in `~/src`. Keep recording data and kernels out of Git.
+
+`focus-geometry PRODUCT_DIR` prepares the 19:00–20:00 UTC pilot's surface trajectories.
+`mpirun -np 128 decode-hour PRODUCT_DIR` writes independent complex-voltage shards.
+Subsequent focusing consumes these shards directly, without rereading raw recordings.
+The first product covers a broad limb strip, -320 to +50 km relative to the Moon-centre
+slant range, at native signal bandwidth. Its 18.737 m sample spacing is twofold
+oversampling; nominal range resolution is about 40 m after spectral tapering.
+
+## Scientific conventions
+
+Positive Doppler is approaching. Stored ranges are one-way slant ranges, never altitude.
+Lunar coordinates use `MOON_ME`, east-positive longitude and the DE440 lunar-orientation
+kernel. The focused pilot tests DE442 positions and a current high-precision Earth PCK.
+Kernels, exact versions and validation errors are scientific-product metadata.
+
+Initial focusing uses a 1737.4 km spherical surface with zero terrain elevation. Terrain,
+station phase-centre position, transmitter/receiver coherence and ionospheric phase may
+limit a one-hour coherent aperture. Northern and southern focused images are separate
+surface hypotheses, not a completed ambiguity inversion or a validated topographic map.
+
+## Historical work
+
+Earlier EISCAT and Millstone Python reference scripts are preserved in `legacy/`; they
+are not part of the production pipeline. The two large, previously tracked 2022 Horizons
+exports have been retained locally in ignored `local/legacy-horizons/`. Their original
+versions remain recoverable from Git history. Raw recordings and generated products
+are not committed.

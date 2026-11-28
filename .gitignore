@@ -1,0 +1,17 @@
+/target/
+/local/
+/data/
+/products/
+/kernels/
+/.latex-cache/
+*.h5
+*.hdf5
+*.bsp
+*.bpc
+*.gpx
+*.gif
+*.png
+*.pdf
+__pycache__/
+*.pyc
+.DS_Store
