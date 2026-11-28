@@ -120,6 +120,7 @@ fn main() -> Result<()> {
     let mut coeff = vec![f32::NAN; 2 * rt * ft * 6];
     let mut valid = 0;
     let mut maxerr = 0f64;
+    let mut maxfacet = 0f64;
     for branch in 0..2 {
         for ir in 0..rt {
             for jf in 0..ft {
@@ -150,6 +151,22 @@ fn main() -> Result<()> {
                         maxerr = maxerr
                             .max((eval(&cb, q) - truth).abs() * 440e6 * 2. * std::f64::consts::PI);
                     }
+                    for (dr, df) in [(-4.5, -0.01), (4.5, 0.01), (-4.5, 0.01), (4.5, -0.01)] {
+                        if let Some(v) = point(r + dr, f + df, branch) {
+                            let z: Vec<_> = nd
+                                .iter()
+                                .zip(&ets)
+                                .map(|(q, e)| s.surface(*e, v).unwrap() - eval(&centre, *q / 3.))
+                                .collect();
+                            let pp = power(&fit(&z));
+                            for q in [-1f64, -0.5, 0.5, 1.] {
+                                let difference: f64 =
+                                    (2..7).map(|j| (pp[j] - pw[j]) * q.powi(j as i32)).sum();
+                                maxfacet = maxfacet
+                                    .max(difference.abs() * 440e6 * 2. * std::f64::consts::PI);
+                            }
+                        }
+                    }
                 }
                 valid += 1;
             }
@@ -179,13 +196,13 @@ fn main() -> Result<()> {
         ("branch_north", north.to_vec()),
         ("observer_unit_rate", ud.to_vec()),
         ("distance_and_rate_km", vec![d, dd]),
-        ("validation", vec![maxerr, valid as f64]),
+        ("validation", vec![maxerr, valid as f64, maxfacet]),
     ] {
         save_vec(&h, k, &v)?;
     }
     text(&h,"phase_definition","columns: midpoint Doppler Hz, nonlinear phase coefficients for x^2..x^6 in cycles, x=(UTC-mid)/600. Constant and linear phase removed from correction; range migration derives from full delay history. Facets overlap and are power-mosaicked. Invalid facets are NaN.")?;
     text(&h,"model","DE442s with DE440 MOON_ME orientation; finite-range spherical initial facet coordinates; separate uplink/downlink SPICE phase histories; no DEM")?;
     text(&h, "processing", include_str!("full-map-geometry.rs"))?;
-    println!("{valid} valid facets; maximum sampled phase holdout {maxerr} rad");
+    println!("{valid} valid facets; maximum sampled phase holdout {maxerr} rad; within-facet nonlinear phase difference {maxfacet} rad");
     Ok(())
 }

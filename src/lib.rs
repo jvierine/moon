@@ -357,3 +357,6 @@ pub mod spice;
 pub mod cheby;
 
 pub mod deconvolution;
+
+pub mod mapping;
+pub mod surface;
