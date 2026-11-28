@@ -60,3 +60,10 @@ are not part of the production pipeline. The two large, previously tracked 2022 
 exports have been retained locally in ignored `local/legacy-horizons/`. Their original
 versions remain recoverable from Git history. Raw recordings and generated products
 are not committed.
+
+On Sanya, `scripts/env-sanya.sh` configures the installed native MPICH and HDF5
+libraries. From the source checkout, submit `scripts/slurm-focus-hour.sh PRODUCT_DIR`
+with `sbatch`; it requests 128 MPI ranks and writes reusable echo shards before focusing.
+`plot-focus-geometry PRODUCT_DIR` shows the branch-dependent range, Doppler and phase
+trajectories. The geometry holdout threshold is 0.1 rad at 440 MHz; the initial run's
+maximum was 0.070 rad. This validates interpolation, not physical ephemeris/clock errors.

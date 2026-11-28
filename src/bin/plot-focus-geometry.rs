@@ -48,9 +48,9 @@ fn main() -> Result<()> {
             [lo - pad, hi + pad],
             if k == 2 { "UTC, 27 November 2026" } else { "" },
             [
-                "Range migration from midpoint (m)",
-                "Doppler relative to Moon centre (Hz)",
-                "Phase curvature beyond linear (cycles)",
+                "Range migration (m)",
+                "Doppler offset (Hz)",
+                "Phase curvature (cycles)",
             ][k],
         );
         ax.xticks = vec![19., 19.25, 19.5, 19.75, 20.];
