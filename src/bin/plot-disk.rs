@@ -233,7 +233,11 @@ fn main() -> Result<()> {
         bar.horizontal = true;
         f.colorbars.push(bar);
         f.labels.push(Label::new(
-            if normalized{"Empirical angle/area model; display requires predicted signal/noise >= 3; spherical surface"}else{"Spherical surface; no terrain correction or north–south ambiguity inversion"},
+            if normalized {
+                "Empirical angle/area correction; predicted signal/noise >= 3; spherical surface"
+            } else {
+                "Spherical surface; no terrain correction or north–south ambiguity inversion"
+            },
             110.,
             151.,
         ));

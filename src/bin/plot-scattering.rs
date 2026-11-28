@@ -1,5 +1,5 @@
 use anyhow::Result;
-use lunar_sar::*;
+use lunar_sar::{scattering::EmpiricalProfile, *};
 use rustplotlib::*;
 use std::path::Path;
 fn main() -> Result<()> {
@@ -8,89 +8,98 @@ fn main() -> Result<()> {
     let h = hdf5::File::open(dir.join("scattering-law.h5"))?;
     let theta = read_vec(&h, "incidence_angle_rad")?;
     let empirical = read_vec(&h, "empirical_relative_scattering")?;
-    let model = read_vec(&h, "fitted_relative_scattering")?;
     let noise = read_vec(&h, "noise_per_unit_jacobian")?;
-    let pars = read_vec(&h, "parameters_c_p_a_d_score")?;
-    let reference = lunar_sar::scattering::law(45f64.to_radians(), &pars);
+    let cv = read_vec(&h, "held_out_sector_angle_residual_db")?;
+    let profile = EmpiricalProfile::new(theta.clone(), empirical.clone())?;
+    let reference = profile.value(45f64.to_radians()).unwrap();
     let mut f = Figure::new(IntendedUse::ArticleWide);
     f.width_mm = 220.;
-    f.height_mm = 135.;
+    f.height_mm = 130.;
     f.raster_dpi = 150.;
     for axis in 0..2 {
-        let range = if axis == 0 { [-35., 55.] } else { [-20., 80.] };
         let mut ax = Axes::new(
             [0., 90.],
-            range,
+            if axis == 0 { [-50., 40.] } else { [-10., 10.] },
             "Spherical incidence angle (degrees)",
             if axis == 0 {
                 "Relative scattering (dB)"
             } else {
-                "Predicted signal / noise (dB)"
+                "Held-out sector residual (dB)"
             },
         );
         ax.xticks = vec![0., 15., 30., 45., 60., 75., 90.];
-        let mut panel = Panel::new(Rect::new(24. + axis as f64 * 100., 24., 83., 81.), ax);
+        let mut panel = Panel::new(Rect::new(24. + axis as f64 * 100., 24., 83., 80.), ax);
         if axis == 0 {
             let points = theta
                 .iter()
                 .zip(&empirical)
-                .map(|(t, v)| {
-                    [
-                        t.to_degrees(),
-                        if *v > 0. {
-                            10. * (v / reference).log10()
-                        } else {
-                            f64::NAN
-                        },
-                    ]
-                })
+                .map(|(t, v)| [t.to_degrees(), 10. * (v / reference).log10()])
                 .collect();
             panel.push(Layer::Line(Line::new(points, "#000000")));
-            let mut curve = Line::new(
-                theta
-                    .iter()
-                    .zip(&model)
-                    .map(|(t, v)| [t.to_degrees(), 10. * (v / reference).log10()])
+            let mut interpolation = Line::new(
+                (0..2001)
+                    .map(|i| {
+                        let t = theta[0] + (theta.last().unwrap() - theta[0]) * i as f64 / 2000.;
+                        [
+                            t.to_degrees(),
+                            10. * (profile.value(t).unwrap() / reference).log10(),
+                        ]
+                    })
                     .collect(),
                 "#888888",
             );
-            curve.dash = Some("5,3".into());
-            panel.push(Layer::Line(curve));
-            panel.legend = Some(Legend::new(vec![
-                LegendEntry::line("Empirical mean", "#000000"),
-                LegendEntry {
-                    label: "Fitted envelope".into(),
-                    symbol: LegendSymbol::Line {
-                        color: "#888888".into(),
-                        width_pt: 1.5,
-                        dash: Some("5,3".into()),
-                    },
+            interpolation.dash = Some("3,3".into());
+            interpolation.width_pt = 0.8;
+            panel.push(Layer::Line(interpolation));
+            let mut floor = Line::new(
+                theta
+                    .iter()
+                    .zip(noise)
+                    .map(|(t, n)| [t.to_degrees(), 10. * (n / reference).log10()])
+                    .collect(),
+                "#bbbbbb",
+            );
+            floor.dash = Some("2,4".into());
+            panel.push(Layer::Line(floor));
+            let entry = |text: &str, c: &str, dash: &str| LegendEntry {
+                label: text.into(),
+                symbol: LegendSymbol::Line {
+                    color: c.into(),
+                    width_pt: 1.1,
+                    dash: Some(dash.into()),
                 },
+            };
+            panel.legend = Some(Legend::new(vec![
+                LegendEntry::line("Measured profile", "#000000"),
+                entry("Interpolation", "#888888", "3,3"),
+                entry("Noise equivalent", "#bbbbbb", "2,4"),
             ]));
         } else {
-            panel.push(Layer::Line(Line::new(
-                theta
-                    .iter()
-                    .zip(&model)
-                    .zip(&noise)
-                    .map(|((t, s), n)| [t.to_degrees(), 10. * (s / n).log10()])
-                    .collect(),
-                "#000000",
-            )));
-            let mut threshold = Line::new(
-                vec![[0., 10. * 3f64.log10()], [90., 10. * 3f64.log10()]],
-                "#888888",
-            );
-            threshold.dash = Some("4,3".into());
-            panel.push(Layer::Line(threshold));
+            for s in 0..8 {
+                let points = cv
+                    .chunks_exact(4)
+                    .filter(|r| r[0] as usize == s)
+                    .map(|r| [r[2].to_degrees(), r[3]])
+                    .collect();
+                let mut line = Line::new(points, "#777777");
+                line.width_pt = 0.55;
+                panel.push(Layer::Line(line));
+            }
+            let mut zero = Line::new(vec![[0., 0.], [90., 0.]], "#000000");
+            zero.width_pt = 0.7;
+            panel.push(Layer::Line(zero));
         }
         f.panels.push(panel);
     }
     f.heading(
-        "Empirical lunar scattering envelope",
-        Some("19:20–19:40 UTC; pooled branches; off-Moon noise and cell-area correction"),
+        "Measured angular scattering profile",
+        Some("The measured means define the model; no imposed limb tail"),
     )?;
-    f.labels.push(Label::new(format!("Effective fit: C = {:.2}, p = {:.2}; uncalibrated beam and polarization; no phase sharpening",pars[0],pars[1]),110.,128.));
+    f.labels.push(Label::new(
+        "Eight held-out Doppler sectors; residuals include real regional backscatter variations",
+        110.,
+        124.,
+    ));
     f.save(dir.join("scattering-envelope.png"))?;
     Ok(())
 }

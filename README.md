@@ -122,7 +122,9 @@ coarse sampling of the coherent Doppler response, not a claim of physical resolu
 ## Effective empirical scattering envelope
 
 `mpirun -np 128 fit-scattering PRODUCT_DIR` estimates an off-Moon coherent noise floor
-and fits a nonnegative Hagfors-plus-diffuse radial model to both branch products.
+and uses the measured noise-subtracted angular profile from both branch products directly.
+Shape-preserving cubic interpolation in log power passes through its measured positive
+angular bins without smoothing or an imposed analytic tail.
 The fit includes the finite-distance range/Doppler surface-area Jacobian and relative
 range-to-the-fourth attenuation. Fitted quantities are effective, uncalibrated envelope
 parameters: unknown beam gain, polarization, resolution area and unresolved opposite
@@ -130,7 +132,7 @@ branch contributions are not separately identified. They must not be interpreted
 surface roughness or absolute cross section. The fitted envelope is a starting scene
 model for the joint inversion, not a correction to propagation phase.
 
-The references for the functional forms are the [JPL scattering-model discussion](https://ntrs.nasa.gov/api/citations/19700027910/downloads/19700027910.pdf),
+The references for the earlier analytic comparison are the [JPL scattering-model discussion](https://ntrs.nasa.gov/api/citations/19700027910/downloads/19700027910.pdf),
 [Hagfors' law revisited](https://doi.org/10.1029/2005JE002489), and the
 [lunar specular/diffuse model](https://doi.org/10.1029/2009JE003368).
 
@@ -141,3 +143,11 @@ signal/noise below 3. Noise-subtracted relative backscatter remains signed in HD
 `plot-disk PRODUCT_DIR` retains the raw backprojection with a common 65 dB display span.
 Power maps use black for low power and white for high power. This display normalization
 does not sharpen phase focus or resolve the two branches.
+
+The production profile replaces the rigid parametric approximation. It extends to the
+last positive, supported measured angular bin near the limb and is undefined outside
+its measured support. Eight Doppler sectors are withheld in turn to measure angular
+profile transfer; their residuals include real regional variations. This is not an
+independent-pixel confidence interval. The unresolvable central cap must remain an
+explicit nuisance component in the full-Moon inverse problem, not be assigned zero
+scattering merely because the displayed normalized map masks it.
