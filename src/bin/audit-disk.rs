@@ -17,6 +17,21 @@ fn main() -> Result<()> {
     let root = Path::new(&a[1]);
     let dir = root.join("full-20m");
     let h = hdf5::File::open_rw(dir.join("focused-disk.h5"))?;
+    for (key,value) in [
+        ("schema","moon.focused_disk.v1; arrays ordered branch, relative one-way slant range, midpoint relative Doppler; branch 0 is projected north of the ambiguity line"),
+        ("power_units","Squared decoded complex amplitude in arbitrary receiver units; not calibrated radar cross section. Display normalization does not alter stored powers."),
+        ("aperture","2026-11-27 19:20:00 to 19:40:00 UTC; Hann amplitude weights. Two ten-minute subapertures use the same full-aperture Hann weights. Coherence ratio is diagnostic, not an unbiased coherence estimate."),
+    ] {if !h.attr_names()?.iter().any(|s|s==key){text(&h,key,value)?;}}
+    let input = hdf5::File::open(dir.join("echoes-000.h5"))?;
+    for key in ["deconvolution", "phase", "coarse_response"] {
+        let target = format!("input_{key}");
+        if !h.attr_names()?.iter().any(|s| s == &target) {
+            let value = input
+                .attr(key)?
+                .read_scalar::<hdf5::types::VarLenUnicode>()?;
+            text(&h, &target, value.as_str())?;
+        }
+    }
     let hour = hdf5::File::open(root.join("focused-hour/geometry.h5"))?;
     if !h.attr_names()?.iter().any(|s| s == "kernel_manifest") {
         let manifest = hour
@@ -133,6 +148,7 @@ fn main() -> Result<()> {
     let mut location = vec![];
     let mut leakage = vec![];
     let mut fwhm = vec![];
+    let mut surface_fwhm = vec![];
     for r in [-1500., -1000., -500., -100.] {
         for b in 0..2 {
             let source = coeff(r, 0., b).unwrap();
@@ -182,6 +198,24 @@ fn main() -> Result<()> {
                 curves.extend(curve);
             }
             println!("ideal source r={r} km branch={b}: range FWHM {:.3} km, Doppler FWHM {:.6} Hz, mirror-coordinate power {:.2} dB",widths[0],widths[1],10.*leak.log10());
+            for axis in 0..2 {
+                let delta = widths[axis] / 2.;
+                let (lo, hi) = if axis == 0 {
+                    (g.point(r - delta, 0., b), g.point(r + delta, 0., b))
+                } else {
+                    (g.point(r, -delta, b), g.point(r, delta, b))
+                };
+                let distance = match (lo, hi) {
+                    (Some(a), Some(b)) => {
+                        1737.4
+                            * (a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>() / 1737.4f64.powi(2))
+                                .clamp(-1., 1.)
+                                .acos()
+                    }
+                    _ => f64::NAN,
+                };
+                surface_fwhm.push(distance);
+            }
             fwhm.extend(widths);
         }
     }
@@ -189,6 +223,11 @@ fn main() -> Result<()> {
     save_vec(&out, "normalized_power_curves", &curves)?;
     save_vec(&out, "mirror_coordinate_power", &leakage)?;
     save_vec(&out, "range_km_doppler_hz_fwhm", &fwhm)?;
+    save_vec(
+        &out,
+        "surface_fwhm_km_range_and_doppler_directions",
+        &surface_fwhm,
+    )?;
     save_vec(&out, "curve_offsets", &[401., -10., 0.05, -0.01, 0.00005])?;
     text(&out,"interpretation","Ideal twenty-minute Hann aperture, spherical point targets, stored regularized inverse response with 149896.229 Hz cosine-tapered band limit. Mirror-coordinate leakage is at the same approximate midpoint range/Doppler in the opposite branch; it is not the maximum over that branch. Missing real receive support, terrain and propagation errors are not simulated.")?;
     text(&out, "processing", include_str!("audit-disk.rs"))?;
