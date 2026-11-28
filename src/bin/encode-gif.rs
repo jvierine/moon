@@ -15,7 +15,11 @@ fn main() -> Result<()> {
         let v = (255. * i as f64 / 31.).round() as u8;
         palette.extend([v, v, v]);
     }
-    let sc = Scale::new([-3., 45.], Normalization::Linear, ColorMap::sequential())?;
+    let sc = Scale::new(
+        [-3., 45.],
+        Normalization::Linear,
+        lunar_sar::power_colormap(),
+    )?;
     for i in 0..224 {
         let c = sc
             .map(-3. + 48. * i as f64 / 223.)

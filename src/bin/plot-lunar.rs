@@ -242,7 +242,7 @@ fn profiles(p: &Path) -> Result<()> {
         let sc = f.scale(Scale::new(
             [-2., 30.],
             Normalization::Linear,
-            ColorMap::sequential(),
+            lunar_sar::power_colormap(),
         )?);
         let mut ax = Axes::new(
             [xe[0], *xe.last().unwrap()],
@@ -331,7 +331,7 @@ fn folded(p: &Path) -> Result<()> {
     let sc = f.scale(Scale::new(
         [0., 65.],
         Normalization::Linear,
-        ColorMap::sequential(),
+        lunar_sar::power_colormap(),
     )?);
     let mut ax = Axes::new(
         [xe[0], *xe.last().unwrap()],
@@ -436,7 +436,7 @@ fn range_doppler_file(_p: &Path, input: &Path, output: &Path) -> Result<()> {
     let sc = f.scale(Scale::new(
         [-3., 45.],
         Normalization::Linear,
-        ColorMap::sequential(),
+        lunar_sar::power_colormap(),
     )?);
     let df = d[1] - d[0];
     let de: Vec<_> = (0..=nf).map(|i| d[0] - df / 2. + i as f64 * df).collect();

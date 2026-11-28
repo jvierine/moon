@@ -22,7 +22,7 @@ fn main() -> Result<()> {
         let sc = f.scale(Scale::new(
             [-35., 0.],
             Normalization::Linear,
-            ColorMap::sequential(),
+            lunar_sar::power_colormap(),
         )?);
         let mut ax = Axes::new(
             [-101., 101.],

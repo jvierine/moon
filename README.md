@@ -118,3 +118,26 @@ those shards. The job runs the integrity/response audit and figures after focusi
 distance, and mirror-coordinate leakage to HDF5. These ideal responses omit terrain,
 propagation errors and missing receive support. The overview's 0.005 Hz grid is a
 coarse sampling of the coherent Doppler response, not a claim of physical resolution.
+
+## Effective empirical scattering envelope
+
+`mpirun -np 128 fit-scattering PRODUCT_DIR` estimates an off-Moon coherent noise floor
+and fits a nonnegative Hagfors-plus-diffuse radial model to both branch products.
+The fit includes the finite-distance range/Doppler surface-area Jacobian and relative
+range-to-the-fourth attenuation. Fitted quantities are effective, uncalibrated envelope
+parameters: unknown beam gain, polarization, resolution area and unresolved opposite
+branch contributions are not separately identified. They must not be interpreted as
+surface roughness or absolute cross section. The fitted envelope is a starting scene
+model for the joint inversion, not a correction to propagation phase.
+
+The references for the functional forms are the [JPL scattering-model discussion](https://ntrs.nasa.gov/api/citations/19700027910/downloads/19700027910.pdf),
+[Hagfors' law revisited](https://doi.org/10.1029/2005JE002489), and the
+[lunar specular/diffuse model](https://doi.org/10.1029/2009JE003368).
+
+`plot-scattering PRODUCT_DIR` shows the empirical angular profile, fitted envelope and
+predicted signal/noise. `plot-disk PRODUCT_DIR --normalized` displays measured power
+relative to the fitted total mean, masking unsupported geometry and predicted
+signal/noise below 3. Noise-subtracted relative backscatter remains signed in HDF5.
+`plot-disk PRODUCT_DIR` retains the raw backprojection with a common 65 dB display span.
+Power maps use black for low power and white for high power. This display normalization
+does not sharpen phase focus or resolve the two branches.

@@ -51,3 +51,9 @@ required-features = ["mpi"]
 [[bin]]
 name = "plot-disk"
 required-features = ["plot"]
+[[bin]]
+name = "fit-scattering"
+required-features = ["mpi"]
+[[bin]]
+name = "plot-scattering"
+required-features = ["plot"]

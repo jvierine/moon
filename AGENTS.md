@@ -11,3 +11,5 @@ Never call an oversampled grid the physical resolution. Distinguish regularized 
 filtering from matched filtering. Quantify phase interpolation, pulse support, synthetic
 PSFs and coherence before interpreting a focused image. State the terrain/shape model.
 Preserve historical reference scripts under legacy; production work is Rust.
+Power-map colormaps must be grayscale: black is low power, white is high power.
+Keep spatial display weights distinct from the temporal aperture and range-filter tapers.

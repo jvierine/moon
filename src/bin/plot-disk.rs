@@ -106,16 +106,47 @@ fn main() -> Result<()> {
     let dir = Path::new(&args[1]).join("full-20m");
     let h = hdf5::File::open(dir.join("focused-disk.h5"))?;
     let g = DiskGrid::read(&h)?;
-    let p = read_vec(&h, "focused_power")?;
+    let mut p = read_vec(&h, "focused_power")?;
+    let normalized = args.get(2).map(String::as_str) == Some("--normalized");
+    if normalized {
+        let law = hdf5::File::open(dir.join("scattering-law.h5"))?;
+        let signal = read_vec(&law, "expected_scattered_power")?;
+        let mask = read_vec(&law, "display_support_mask")?;
+        let noise = read_vec(&law, "off_moon_noise_power")?[0];
+        for i in 0..p.len() {
+            p[i] = if mask[i] > 0. {
+                p[i] / (noise + signal[i])
+            } else {
+                f64::NAN
+            };
+        }
+    }
     let nr = g.grid[0] as usize;
     let nf = g.grid[1] as usize;
     let n = nr * nf;
-    let max = p
-        .iter()
-        .copied()
-        .filter(|x| x.is_finite())
-        .fold(0f64, f64::max);
-    let scale = Scale::new([-65., 0.], Normalization::Linear, ColorMap::sequential())?;
+    let max = if normalized {
+        1.
+    } else {
+        p.iter()
+            .copied()
+            .filter(|x| x.is_finite())
+            .fold(0f64, f64::max)
+    };
+    let label = if normalized {
+        "Measured power / fitted total mean (dB)"
+    } else {
+        "Power relative to shared branch peak (dB)"
+    };
+    let ticks = if normalized {
+        vec![-10., 0., 10.]
+    } else {
+        vec![-60., -40., -20., 0.]
+    };
+    let scale = Scale::new(
+        if normalized { [-10., 10.] } else { [-65., 0.] },
+        Normalization::Linear,
+        lunar_sar::power_colormap(),
+    )?;
     for b in 0..2 {
         let name = if b == 0 { "north" } else { "south" };
         let hemisphere = if b == 0 { "Northern" } else { "Southern" };
@@ -198,24 +229,29 @@ fn main() -> Result<()> {
             }
         }
         f.panels.push(panel);
-        let mut bar = Colorbar::new(
-            Rect::new(26., 132., 180., 2.),
-            sc,
-            "Power relative to shared branch peak (dB)",
-            vec![-60., -40., -20., 0.],
-        );
+        let mut bar = Colorbar::new(Rect::new(26., 132., 180., 2.), sc, label, ticks.clone());
         bar.horizontal = true;
         f.colorbars.push(bar);
         f.labels.push(Label::new(
-            "Spherical surface; no terrain correction or north–south ambiguity inversion",
+            if normalized{"Empirical angle/area model; display requires predicted signal/noise >= 3; spherical surface"}else{"Spherical surface; no terrain correction or north–south ambiguity inversion"},
             110.,
             151.,
         ));
         f.heading(
-            format!("{hemisphere} branch: full visible-disk focus"),
+            format!(
+                "{hemisphere} branch: {}",
+                if normalized {
+                    "scattering-normalized contrast"
+                } else {
+                    "twenty-minute backprojection"
+                }
+            ),
             Some("2026-11-27 19:20–19:40 UTC; 1 km nominal range response"),
         )?;
-        f.save(dir.join(format!("{name}-disk.png")))?;
+        f.save(dir.join(format!(
+            "{name}-{}.png",
+            if normalized { "normalized" } else { "disk" }
+        )))?;
         let mut f = Figure::new(IntendedUse::ArticleWide);
         f.width_mm = 220.;
         f.height_mm = 200.;
@@ -237,19 +273,28 @@ fn main() -> Result<()> {
             sc,
         )?));
         f.panels.push(panel);
-        let mut bar = Colorbar::new(
-            Rect::new(26., 181., 180., 2.),
-            sc,
-            "Power relative to shared branch peak (dB)",
-            vec![-60., -40., -20., 0.],
-        );
+        let mut bar = Colorbar::new(Rect::new(26., 181., 180., 2.), sc, label, ticks.clone());
         bar.horizontal = true;
         f.colorbars.push(bar);
         f.heading(
-            format!("{hemisphere} branch: range–Doppler focus"),
+            format!(
+                "{hemisphere} branch: {}",
+                if normalized {
+                    "normalized range–Doppler contrast"
+                } else {
+                    "range–Doppler backprojection"
+                }
+            ),
             Some("19:20–19:40 UTC; point-specific range and phase correction"),
         )?;
-        f.save(dir.join(format!("{name}-range-doppler.png")))?;
+        f.save(dir.join(format!(
+            "{name}-{}.png",
+            if normalized {
+                "normalized-rd"
+            } else {
+                "range-doppler"
+            }
+        )))?;
     }
     responses(&dir)?;
     Ok(())

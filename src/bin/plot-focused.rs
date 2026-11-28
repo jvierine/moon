@@ -20,7 +20,7 @@ fn figure(dir: &Path, psf: bool) -> Result<()> {
     let sc = f.scale(Scale::new(
         [if psf { -50. } else { -35. }, 0.],
         Normalization::Linear,
-        ColorMap::sequential(),
+        lunar_sar::power_colormap(),
     )?);
     for row in 0..2 {
         for branch in 0..2 {

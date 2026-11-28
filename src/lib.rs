@@ -359,4 +359,12 @@ pub mod cheby;
 pub mod deconvolution;
 
 pub mod mapping;
+pub mod scattering;
 pub mod surface;
+
+/// Requested scientific intensity convention: black is low, white is high.
+#[cfg(feature = "plot")]
+pub fn power_colormap() -> rustplotlib::ColorMap {
+    rustplotlib::ColorMap::new(vec![[0., 0., 0.], [1., 1., 1.]])
+        .expect("fixed valid black-to-white color endpoints")
+}
