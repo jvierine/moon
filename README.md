@@ -29,11 +29,10 @@ cargo build --release --features mpi,plot --bins
 cargo test --features mpi --lib --bin range-doppler
 ```
 
-Use Slurm on `juha@iggcas.syisr.com:11033`; read `~/README` first.
-Raw recordings: `/gpfs/pub/data/L0/2026/20261127`.
-Quick-look products: `/gpfs/pub/data_other/juha/lunar-20261127`.
-New one-hour complex echoes and focused products: `/gpfs/pub/data_other/juha/moon/20261127`.
-Source checkouts belong in `~/src`. Keep recording data and kernels out of Git.
+Use Slurm with a site-configured MPI environment. Keep host addresses, account
+details, access instructions and private storage locations in local configuration.
+Keep recordings, kernels and generated products outside Git; supply their locations
+through the command-line product directory.
 
 `focus-geometry PRODUCT_DIR` prepares the 19:00–20:00 UTC pilot's surface trajectories.
 `mpirun -np 128 decode-hour PRODUCT_DIR` writes independent complex-voltage shards.
@@ -63,9 +62,7 @@ surface hypotheses, not a completed ambiguity inversion or a validated topograph
 ## Historical work
 
 Earlier EISCAT and Millstone Python reference scripts are preserved in `legacy/`; they
-are not part of the production pipeline. The two large, previously tracked 2022 Horizons
-exports have been retained locally in ignored `local/legacy-horizons/`. Their original
-versions remain recoverable from Git history. Raw recordings and generated products
+are not part of the production pipeline. Previously tracked 2022 Horizons exports are excluded from the current tree. Raw recordings and generated products
 are not committed.
 
 On Sanya, `scripts/env-sanya.sh` configures the installed native MPICH and HDF5
