@@ -5,6 +5,75 @@ use std::path::Path;
 fn dot(a: V, b: V) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
+fn responses(dir: &Path) -> Result<()> {
+    let h = hdf5::File::open(dir.join("ideal-point-responses.h5"))?;
+    let p = read_vec(&h, "normalized_power_curves")?;
+    let colors = ["#0072b2", "#d55e00", "#009e73", "#cc79a7"];
+    let mut f = Figure::new(IntendedUse::ArticleWide);
+    f.width_mm = 220.;
+    f.height_mm = 125.;
+    f.raster_dpi = 140.;
+    for axis in 0..2 {
+        let mut panel = Panel::new(
+            Rect::new(24. + axis as f64 * 100., 24., 83., 76.),
+            Axes::new(
+                [-5., 5.],
+                [-40., 0.],
+                if axis == 0 {
+                    "Range offset (km)"
+                } else {
+                    "Doppler offset (mHz)"
+                },
+                if axis == 0 {
+                    "Normalized point power (dB)"
+                } else {
+                    ""
+                },
+            ),
+        );
+        for source in 0..8 {
+            let offset = (source * 2 + axis) * 401;
+            let mut line = Line::new(
+                (0..401)
+                    .map(|j| {
+                        [
+                            (j as f64 - 200.) * if axis == 0 { 0.05 } else { 0.05 },
+                            10. * p[offset + j].log10(),
+                        ]
+                    })
+                    .collect(),
+                colors[source / 2],
+            );
+            if source % 2 == 1 {
+                line.dash = Some("4,3".into());
+            }
+            panel.push(Layer::Line(line));
+        }
+        if axis == 0 {
+            let mut legend = Legend::new(
+                [-1500, -1000, -500, -100]
+                    .iter()
+                    .zip(colors)
+                    .map(|(r, c)| LegendEntry::line(format!("{r} km"), c))
+                    .collect(),
+            );
+            legend.position = LegendPosition::LowerLeft;
+            panel.legend = Some(legend);
+        }
+        f.panels.push(panel);
+    }
+    f.heading(
+        "Ideal twenty-minute point response",
+        Some("1 km nominal range filter; Hann aperture; spherical surface"),
+    )?;
+    f.labels.push(Label::new(
+        "Solid: northern branch; dashed: southern branch; legend: range relative to Moon centre",
+        110.,
+        120.,
+    ));
+    f.save(dir.join("ideal-point-responses.png"))?;
+    Ok(())
+}
 fn sample(p: &[f64], nr: usize, nf: usize, r: f64, f: f64) -> f64 {
     if r < -0.5 || f < -0.5 || r > nr as f64 - 0.5 || f > nf as f64 - 0.5 {
         return f64::NAN;
@@ -182,5 +251,6 @@ fn main() -> Result<()> {
         )?;
         f.save(dir.join(format!("{name}-range-doppler.png")))?;
     }
+    responses(&dir)?;
     Ok(())
 }
