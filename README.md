@@ -111,3 +111,10 @@ range/Doppler coordinate grid is 1 km by 0.005 Hz; geographic resolution varies.
 `plot-disk PRODUCT_DIR` produces separate branch projections and range/Doppler images.
 The projected overview uses power interpolation for display only. Latitude graticules
 are spaced by 30 degrees. Terrain and autofocus remain outstanding.
+Submit `scripts/slurm-focus-disk.sh PRODUCT_DIR` from the source checkout after
+preparing the cached geometry and echo shards; append `--decode` to regenerate
+those shards. The job runs the integrity/response audit and figures after focusing.
+`audit-disk` writes ideal response curves, FWHM values in range, Doppler and surface
+distance, and mirror-coordinate leakage to HDF5. These ideal responses omit terrain,
+propagation errors and missing receive support. The overview's 0.005 Hz grid is a
+coarse sampling of the coherent Doppler response, not a claim of physical resolution.
