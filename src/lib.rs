@@ -368,3 +368,4 @@ pub fn power_colormap() -> rustplotlib::ColorMap {
     rustplotlib::ColorMap::new(vec![[0., 0., 0.], [1., 1., 1.]])
         .expect("fixed valid black-to-white color endpoints")
 }
+pub mod response;

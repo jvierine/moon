@@ -57,3 +57,6 @@ required-features = ["mpi"]
 [[bin]]
 name = "plot-scattering"
 required-features = ["plot"]
+[[bin]]
+name = "focus-regions"
+required-features = ["mpi"]
