@@ -53,6 +53,7 @@ struct Quad {
     row: Row,
     source: [(f64, f64); 2],
     source_gain_inverse: [f64; 2],
+    source_phasor: [C; 2],
 }
 fn run(
     root: &Path,
@@ -256,6 +257,10 @@ fn run(
                 row: r,
                 source: s,
                 source_gain_inverse: inverse,
+                source_phasor: [
+                    C::from_polar(1., -2. * std::f64::consts::PI * 440e6 * s[0].1),
+                    C::from_polar(1., -2. * std::f64::consts::PI * 440e6 * s[1].1),
+                ],
             }
         })
         .collect();
@@ -348,9 +353,11 @@ fn run(
                 normalized[pi * 2 + r.block] += focused * g;
                 noise_gain[pi] += r.weight * r.weight * g * g;
             }
-            let linear = slope * r.q + phase - (state[0] - d0);
-            reference[pi] +=
-                v * C::from_polar(r.weight, 2. * std::f64::consts::PI * 440e6 * linear);
+            if !fine {
+                let linear = slope * r.q + phase - (state[0] - d0);
+                reference[pi] +=
+                    v * C::from_polar(r.weight, 2. * std::f64::consts::PI * 440e6 * linear);
+            }
             support[pi * 2 + r.block] += r.weight;
         }
         if pi % w.size() as usize == w.rank() as usize {
@@ -367,19 +374,17 @@ fn run(
                 let (delay, phase) = receive_folded(state, r.centre, r.fold, d0, r.fd);
                 let empirical_gain = gains[r.amp_index] * (1. - r.amp_fraction)
                     + gains[r.amp_index + 1] * r.amp_fraction;
+                let target_phasor =
+                    C::from_polar(r.weight, 2. * std::f64::consts::PI * 440e6 * phase);
                 for s in 0..2 {
                     let amplitude = response::sample(&psf, delay - q.source[s].0);
-                    let z = amplitude
-                        * C::from_polar(
-                            r.weight,
-                            2. * std::f64::consts::PI * 440e6 * (phase - q.source[s].1),
-                        );
+                    let z = amplitude * target_phasor * q.source_phasor[s];
                     synth[pi * 2 + s] += z;
                     if gains_valid {
                         synth_normalized[pi * 2 + s] +=
                             z * empirical_gain * q.source_gain_inverse[s];
                     }
-                    if s == b {
+                    if s == b && !fine {
                         let linear = slope * r.q + phase - (state[0] - d0);
                         synth_ref[pi] += amplitude
                             * C::from_polar(
@@ -467,7 +472,9 @@ fn run(
                 if normalized_valid[i] > 0 {
                     normalized_noise[i] = receiver_noise * summed_noise_gain[i] / total.powi(2);
                 }
-                linear[i] = reference[i].norm_sqr() / total.powi(2);
+                if !fine {
+                    linear[i] = reference[i].norm_sqr() / total.powi(2);
+                }
                 incoherent[i] = (a.norm_sqr() / w0 + b.norm_sqr() / w1) / total;
                 coherence[i] = if incoherent[i] > 0. {
                     power[i] / incoherent[i]
@@ -505,7 +512,13 @@ fn run(
                 "curvature_uncorrected_unit_source_power",
                 synth_ref
                     .iter()
-                    .map(|x| x.norm_sqr() / sw.powi(2))
+                    .map(|x| {
+                        if fine {
+                            f64::NAN
+                        } else {
+                            x.norm_sqr() / sw.powi(2)
+                        }
+                    })
                     .collect(),
             ),
         ] {
