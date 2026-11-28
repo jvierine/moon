@@ -60,3 +60,9 @@ required-features = ["plot"]
 [[bin]]
 name = "focus-regions"
 required-features = ["mpi"]
+[[bin]]
+name = "scattering-hour"
+required-features = ["mpi"]
+[[bin]]
+name = "plot-regions"
+required-features = ["plot"]

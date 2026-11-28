@@ -4,12 +4,21 @@ use rustplotlib::*;
 use std::path::Path;
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
-    let dir = Path::new(&a[1]).join("full-20m");
-    let h = hdf5::File::open(dir.join("scattering-law.h5"))?;
+    let hourly = a.iter().any(|v| v == "--hour");
+    let dir = Path::new(&a[1]).join(if hourly { "full-hour" } else { "full-20m" });
+    let h = hdf5::File::open(dir.join(if hourly {
+        "empirical-profile.h5"
+    } else {
+        "scattering-law.h5"
+    }))?;
     let theta = read_vec(&h, "incidence_angle_rad")?;
     let empirical = read_vec(&h, "empirical_relative_scattering")?;
     let noise = read_vec(&h, "noise_per_unit_jacobian")?;
-    let cv = read_vec(&h, "held_out_sector_angle_residual_db")?;
+    let cv = if hourly {
+        vec![]
+    } else {
+        read_vec(&h, "held_out_sector_angle_residual_db")?
+    };
     let profile = EmpiricalProfile::new(theta.clone(), empirical.clone())?;
     let reference = profile.value(45f64.to_radians()).unwrap();
     let mut f = Figure::new(IntendedUse::ArticleWide);
@@ -19,12 +28,22 @@ fn main() -> Result<()> {
     for axis in 0..2 {
         let mut ax = Axes::new(
             [0., 90.],
-            if axis == 0 { [-50., 40.] } else { [-10., 10.] },
+            if axis == 0 {
+                [-50., 40.]
+            } else if hourly {
+                [-20., 80.]
+            } else {
+                [-10., 10.]
+            },
             "Spherical incidence angle (degrees)",
             if axis == 0 {
                 "Relative scattering (dB)"
             } else {
-                "Held-out sector residual (dB)"
+                if hourly {
+                    "Mean decoded signal / noise (dB)"
+                } else {
+                    "Held-out sector residual (dB)"
+                }
             },
         );
         ax.xticks = vec![0., 15., 30., 45., 60., 75., 90.];
@@ -42,7 +61,11 @@ fn main() -> Result<()> {
                         let t = theta[0] + (theta.last().unwrap() - theta[0]) * i as f64 / 2000.;
                         [
                             t.to_degrees(),
-                            10. * (profile.value(t).unwrap() / reference).log10(),
+                            10. * (profile
+                                .value(t.clamp(theta[0], *theta.last().unwrap()))
+                                .unwrap()
+                                / reference)
+                                .log10(),
                         ]
                     })
                     .collect(),
@@ -74,6 +97,16 @@ fn main() -> Result<()> {
                 entry("Interpolation", "#888888", "3,3"),
                 entry("Noise equivalent", "#bbbbbb", "2,4"),
             ]));
+        } else if hourly {
+            panel.push(Layer::Line(Line::new(
+                theta
+                    .iter()
+                    .zip(&empirical)
+                    .zip(&noise)
+                    .map(|((t, s), n)| [t.to_degrees(), 10. * (s / n).log10()])
+                    .collect(),
+                "#000000",
+            )));
         } else {
             for s in 0..8 {
                 let points = cv
@@ -92,11 +125,23 @@ fn main() -> Result<()> {
         f.panels.push(panel);
     }
     f.heading(
-        "Measured angular scattering profile",
-        Some("The measured means define the model; no imposed limb tail"),
+        if hourly {
+            "One-hour measured angular scattering profile"
+        } else {
+            "Measured angular scattering profile"
+        },
+        Some(if hourly {
+            "2026-11-27 19:00–20:00 UTC; measured means define the model"
+        } else {
+            "The measured means define the model; no imposed limb tail"
+        }),
     )?;
     f.labels.push(Label::new(
-        "Eight held-out Doppler sectors; residuals include real regional backscatter variations",
+        if hourly {
+            "Full-Moon hourly echoes; empirical interpolation; no imposed analytic limb tail"
+        } else {
+            "Eight held-out Doppler sectors; residuals include real regional backscatter variations"
+        },
         110.,
         124.,
     ));
