@@ -71,16 +71,21 @@ fn directions(path: &Path, centre: &[f64], utc: &[f64]) -> Result<Vec<([f64; 2],
 fn arrow_pair(panel: &mut Panel, xe: &[f64], ye: &[f64], dirs: ([f64; 2], [f64; 2]), labels: [&str; 2], margin: f64) {
     let span = xe[xe.len() - 1] - xe[0];
     let length = 0.08 * span;
-    let inset = 1.6 * length + margin;
+    let inset = 2.2 * length + margin;
     let mean = [dirs.0[0] + dirs.1[0], dirs.0[1] + dirs.1[1]];
     let x = if mean[0] < 0. { xe[0] + inset } else { xe[xe.len() - 1] - inset };
     let y = if mean[1] < 0. { ye[0] + inset } else { ye[ye.len() - 1] - inset };
-    arrow(panel, [x, y], dirs.0, length, labels[0]);
-    arrow(panel, [x, y], dirs.1, length, labels[1]);
+    // Labels are pushed apart along the difference of the two directions, so near-parallel
+    // arrows still get separate labels.
+    let d = [dirs.0[0] - dirs.1[0], dirs.0[1] - dirs.1[1]];
+    let n = d[0].hypot(d[1]);
+    let away = if n > 0.2 { [d[0] / n, d[1] / n] } else { [-dirs.0[1], dirs.0[0]] };
+    arrow(panel, [x, y], dirs.0, length, labels[0], away);
+    arrow(panel, [x, y], dirs.1, length, labels[1], [-away[0], -away[1]]);
 }
 
 /// A thin arrow with a filled head, in data coordinates, plus its label.
-fn arrow(panel: &mut Panel, origin: [f64; 2], dir: [f64; 2], length: f64, label: &str) {
+fn arrow(panel: &mut Panel, origin: [f64; 2], dir: [f64; 2], length: f64, label: &str, away: [f64; 2]) {
     let tip = [origin[0] + length * dir[0], origin[1] + length * dir[1]];
     let mut shaft = Line::new(vec![origin, tip], "#ffffff");
     shaft.width_pt = 0.7;
@@ -95,7 +100,10 @@ fn arrow(panel: &mut Panel, origin: [f64; 2], dir: [f64; 2], length: f64, label:
     tri.width_pt = 0.4;
     tri.fill = Some("#ffffff".into());
     panel.push(Layer::Line(tri));
-    let at = [tip[0] + 0.6 * length * dir[0], tip[1] + 0.6 * length * dir[1]];
+    let at = [
+        tip[0] + 0.5 * length * (dir[0] + away[0]),
+        tip[1] + 0.5 * length * (dir[1] + away[1]),
+    ];
     panel.label_at(label.to_string(), at).color = "#ffffff".into();
 }
 
