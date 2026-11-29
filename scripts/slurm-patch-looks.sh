@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=moon-patch-looks
 #SBATCH --nodes=1
-#SBATCH --ntasks=96
-#SBATCH --mem=120G
+#SBATCH --ntasks=64
+#SBATCH --mem=140G
 #SBATCH --time=04:00:00
 # One centred patch with 15 retained 30-minute looks, then per-look frames and an MP4.
+# 64 ranks read exactly two of the 128 one-gigabyte echo shards each; 96 ranks are no faster.
 # Usage: sbatch [-w node] scripts/slurm-patch-looks.sh ROOT OUT NAME LON LAT LAW [--sphere]
 set -euo pipefail
 root=${1:?product root}
@@ -19,7 +20,7 @@ export LOLA_DEM_DIR=${LOLA_DEM_DIR:-/gpfs/pub/data_other/juha/moon/20261127/dem}
 (cd "$LOLA_DEM_DIR" && sha256sum -c --quiet ldem_64.sha256)
 mkdir -p "$out"
 start=$(date +%s)
-mpirun -launcher slurm -bind-to core -np "${SLURM_NTASKS:-96}" \
+mpirun -launcher slurm -bind-to core -np "${SLURM_NTASKS:-64}" \
   target/release/focus-patch-looks "$root" --centre "$lon" "$lat" \
   --law "$law" --out "$out" --name "$name" "$@"
 echo "focus $name: $(( $(date +%s) - start )) s"
