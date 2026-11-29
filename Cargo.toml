@@ -73,3 +73,7 @@ required-features = ["mpi"]
 [[bin]]
 name = "plot-patch-looks"
 required-features = ["plot"]
+
+[[bin]]
+name = "stitch-full500-partial"
+path = "src/bin/stitch-full500-partial.rs"

@@ -114,8 +114,12 @@ fn main() -> Result<()> {
     let (xe, ye) = (edges(&east), edges(&north));
     let unit = if raw { "uncorrected" } else { "scattering-normalized" };
     let cell = (east[1] - east[0]).abs();
+    // Products pooled from a finer focusing grid say so; plain patches are point samples.
+    let pooled = h.attr("power_pooling").is_ok();
     let display = if block > 1 {
         format!("; {block}$\\times${block} power average, {cell:.1} km cells")
+    } else if pooled {
+        format!("; power pooled into {cell:.1} km cells")
     } else {
         String::new()
     };
