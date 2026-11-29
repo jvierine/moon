@@ -66,6 +66,19 @@ fn directions(path: &Path, centre: &[f64], utc: &[f64]) -> Result<Vec<([f64; 2],
     Ok(out)
 }
 
+/// Draw both arrows from a common origin set back from the corner they point toward, so the
+/// arrows and their labels stay inside the panel.
+fn arrow_pair(panel: &mut Panel, xe: &[f64], ye: &[f64], dirs: ([f64; 2], [f64; 2]), labels: [&str; 2], margin: f64) {
+    let span = xe[xe.len() - 1] - xe[0];
+    let length = 0.08 * span;
+    let inset = 1.6 * length + margin;
+    let mean = [dirs.0[0] + dirs.1[0], dirs.0[1] + dirs.1[1]];
+    let x = if mean[0] < 0. { xe[0] + inset } else { xe[xe.len() - 1] - inset };
+    let y = if mean[1] < 0. { ye[0] + inset } else { ye[ye.len() - 1] - inset };
+    arrow(panel, [x, y], dirs.0, length, labels[0]);
+    arrow(panel, [x, y], dirs.1, length, labels[1]);
+}
+
 /// A thin arrow with a filled head, in data coordinates, plus its label.
 fn arrow(panel: &mut Panel, origin: [f64; 2], dir: [f64; 2], length: f64, label: &str) {
     let tip = [origin[0] + length * dir[0], origin[1] + length * dir[1]];
@@ -82,7 +95,7 @@ fn arrow(panel: &mut Panel, origin: [f64; 2], dir: [f64; 2], length: f64, label:
     tri.width_pt = 0.4;
     tri.fill = Some("#ffffff".into());
     panel.push(Layer::Line(tri));
-    let at = [tip[0] + 0.35 * length * dir[0], tip[1] + 0.35 * length * dir[1]];
+    let at = [tip[0] + 0.6 * length * dir[0], tip[1] + 0.6 * length * dir[1]];
     panel.label_at(label.to_string(), at).color = "#ffffff".into();
 }
 
@@ -227,10 +240,7 @@ fn main() -> Result<()> {
         let mut panel = Panel::new(Rect::new(22., 22., 114., 114.), ax);
         panel.push(Layer::Pcolormesh(Field::new(xe.clone(), ye.clone(), frame(k), sc)?));
         if let Some(a) = &arrows {
-            let span = xe[xe.len() - 1] - xe[0];
-            let o = [xe[0] + 0.14 * span, ye[0] + 0.14 * span];
-            arrow(&mut panel, o, a[k].0, 0.09 * span, "range");
-            arrow(&mut panel, o, a[k].1, 0.09 * span, "Doppler");
+            arrow_pair(&mut panel, &xe, &ye, a[k], ["range", "Doppler"], 0.07 * (xe[xe.len() - 1] - xe[0]));
         }
         fig.panels.push(panel);
         let mut bar = Colorbar::new(
@@ -278,10 +288,7 @@ fn main() -> Result<()> {
         );
         panel.push(Layer::Pcolormesh(Field::new(xe.clone(), ye.clone(), frame(k), sc)?));
         if let Some(a) = &arrows {
-            let span = xe[xe.len() - 1] - xe[0];
-            let o = [xe[0] + 0.2 * span, ye[0] + 0.2 * span];
-            arrow(&mut panel, o, a[k].0, 0.12 * span, "r");
-            arrow(&mut panel, o, a[k].1, 0.12 * span, "D");
+            arrow_pair(&mut panel, &xe, &ye, a[k], ["r", "D"], 0.06 * (xe[xe.len() - 1] - xe[0]));
         }
         fig.panels.push(panel);
         fig.labels.push(Label::new(
