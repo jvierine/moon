@@ -115,9 +115,10 @@ fn main() -> Result<()> {
     let cols = 5;
     let rows = looks.div_ceil(cols);
     let size = 52.;
+    let gap = 16.;
     let mut fig = Figure::new(IntendedUse::ArticleWide);
-    fig.width_mm = 24. + cols as f64 * (size + 6.);
-    fig.height_mm = 34. + rows as f64 * (size + 12.) + 14.;
+    fig.width_mm = 30. + cols as f64 * (size + gap);
+    fig.height_mm = 34. + rows as f64 * (size + 16.) + 14.;
     fig.raster_dpi = 200.;
     let sc = fig.scale(Scale::new([lo, hi], Normalization::Linear, power_colormap())?);
     for k in 0..looks {
@@ -131,19 +132,19 @@ fn main() -> Result<()> {
         ax.xticks = ticks.clone();
         ax.yticks = ticks.clone();
         let mut panel = Panel::new(
-            Rect::new(18. + c as f64 * (size + 6.), 26. + r as f64 * (size + 12.), size, size),
+            Rect::new(24. + c as f64 * (size + gap), 26. + r as f64 * (size + 16.), size, size),
             ax,
         );
         panel.push(Layer::Pcolormesh(Field::new(xe.clone(), ye.clone(), frame(k), sc)?));
         fig.panels.push(panel);
         fig.labels.push(Label::new(
             format!("{}", &stamp(utc[2 * k])[11..16]),
-            18. + c as f64 * (size + 6.) + size / 2.,
-            24.5 + r as f64 * (size + 12.),
+            24. + c as f64 * (size + gap) + size / 2.,
+            24.5 + r as f64 * (size + 16.),
         ));
     }
     let mut bar = Colorbar::new(
-        Rect::new(18., fig.height_mm - 16., cols as f64 * (size + 6.) - 6., 2.),
+        Rect::new(24., fig.height_mm - 16., cols as f64 * (size + gap) - gap, 2.),
         sc,
         format!("Look power, {unit}, relative to all-look median (dB)"),
         bar_ticks,
