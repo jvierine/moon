@@ -193,8 +193,13 @@ fn main() -> Result<()> {
             .collect()
     };
     let ticks = {
-        let step = 30.;
+        // Up to about five ticks across the patch.
         let e = edges(&east);
+        let width = e[e.len() - 1] - e[0];
+        let step = [10., 20., 30., 50., 100., 200., 250., 500.]
+            .into_iter()
+            .find(|s| width / s <= 5.)
+            .unwrap_or(1000.);
         ((e[0] / step).ceil() as i32..=(e[e.len() - 1] / step).floor() as i32)
             .map(|i| i as f64 * step)
             .collect::<Vec<_>>()
@@ -213,7 +218,7 @@ fn main() -> Result<()> {
     } else if pooled {
         format!("; power pooled into {cell:.1} km cells")
     } else {
-        String::new()
+        format!("; point samples every {cell:.2} km")
     };
     let place = format!(
         "{title}: {:.2}° {}, {:.2}° {}",

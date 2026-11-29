@@ -2,7 +2,9 @@
 //! elevations (default, LOLA_DEM_DIR) or an explicitly requested 1737.4 km sphere (`--sphere`).
 //!
 //! focus-patch-looks ROOT (INDEX | count | --centre LON_DEG LAT_DEG) [--sphere]
-//!     [--law SCATTERING_LAW_H5] [--out DIR] [--name NAME]
+//!     [--law SCATTERING_LAW_H5] [--out DIR] [--name NAME] [--step KM]
+//! --step sets the point spacing of the 241x241 grid (default 0.5 km); each pixel is one
+//! coherently focused point sample, so a coarser step does not integrate more surface.
 //! The polar Fourier Jacobian uses RF wavenumber, not baseband offset.
 use anyhow::{ensure, Result};
 use lunar_sar::{
@@ -37,6 +39,7 @@ struct Options {
     law: Option<std::path::PathBuf>,
     out: Option<std::path::PathBuf>,
     name: Option<String>,
+    step: f64,
 }
 fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> Result<()> {
     let tile = o.tile;
@@ -93,7 +96,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let east_basis = [-lon.sin(), lon.cos(), 0.];
     let north_basis = [-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos()];
     let east: Vec<_> = (0..TILE)
-        .map(|i| (i as f64 - (TILE / 2) as f64) * STEP)
+        .map(|i| (i as f64 - (TILE / 2) as f64) * o.step)
         .collect();
     let north = east.clone();
     let points: Vec<_> = north
@@ -305,7 +308,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                 })
                 .collect::<Vec<_>>(),
         )?;
-        text(&out,"processing",&format!("{surface_model}; CSPICE cached two-way delays evaluated separately per terrain pixel; full 4 MHz inverse-filtered echoes, 64-tap fractional delay, positive RF radial weighting and Hann aperture. Fifteen separate 30-minute looks with 50 percent overlap; no temporal averaging. 500 m map sampling is not a resolution claim. No angular Jacobian or terrain shadowing. Overlapping looks are correlated and must not be treated as independent measurements."))?;
+        text(&out,"processing",&format!("{surface_model}; CSPICE cached two-way delays evaluated separately per terrain pixel; full 4 MHz inverse-filtered echoes, 64-tap fractional delay, positive RF radial weighting and Hann aperture. Fifteen separate 30-minute looks with 50 percent overlap; no temporal averaging. {:.0} m point sampling is not a resolution claim and does not integrate power over the pixel. No angular Jacobian or terrain shadowing. Overlapping looks are correlated and must not be treated as independent measurements.", 1000. * o.step))?;
         save_vec(
             &out,
             "surface_xyz_km",
@@ -341,7 +344,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
 }
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { tile: usize::MAX, centre: None, sphere: false, law: None, out: None, name: None };
+    let mut o = Options { tile: usize::MAX, centre: None, sphere: false, law: None, out: None, name: None, step: STEP };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -359,6 +362,11 @@ fn options() -> Result<Options> {
             "--law" => { o.law = Some(value(i)?.into()); i += 1; }
             "--out" => { o.out = Some(value(i)?.into()); i += 1; }
             "--name" => { o.name = Some(value(i)?); i += 1; }
+            "--step" => {
+                o.step = value(i)?.parse()?;
+                ensure!(o.step > 0. && o.step <= 20., "--step must be in (0, 20] km");
+                i += 1;
+            }
             v => o.tile = v.parse().map_err(|_| anyhow::anyhow!("unrecognised argument {v}"))?,
         }
         i += 1;
