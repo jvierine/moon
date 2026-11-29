@@ -25,7 +25,7 @@ mpirun -launcher slurm -bind-to core -np "${SLURM_NTASKS:-64}" \
   --law "$law" --out "$out" --name "$name" "$@"
 echo "focus $name: $(( $(date +%s) - start )) s"
 frames="$out/$name-frames"
-target/release/plot-patch-looks "$out/$name.h5" "$frames" "${PATCH_TITLE:-Tycho}"
+target/release/plot-patch-looks "$out/$name.h5" "$frames" "${PATCH_TITLE:-Tycho}" --geometry "$root/sector-states.h5"
 /opt/soft/source/ffmpeg-7.0.2-amd64-static/ffmpeg -loglevel error -y -framerate 2 \
   -i "$frames/look-%02d.png" -vf "pad=ceil(iw/2)*2:ceil(ih/2)*2" \
   -c:v libx264 -pix_fmt yuv420p -crf 16 "$out/$name.mp4"

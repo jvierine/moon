@@ -1,16 +1,90 @@
 //! Render every retained 30-minute look of one focus-patch-looks product with one shared
 //! grayscale scale: per-look frames (for an MP4) and a contact sheet of all looks.
 //!
-//! plot-patch-looks PATCH_H5 OUTPUT_DIR [TITLE] [--raw] [--average N]
+//! plot-patch-looks PATCH_H5 OUTPUT_DIR [TITLE] [--raw] [--average N] [--geometry SECTOR_STATES_H5]
 //! The scale is the 1st..99th percentile of supported pixels pooled over all looks, in dB
 //! relative to the pooled median; unsupported pixels are black. No temporal averaging.
 //! --average N averages power over non-overlapping N x N blocks of the focusing grid (a
 //! spatial display multilook that reduces speckle); the cell size grows by N and trailing
 //! rows/columns that do not fill a block are dropped. Complex samples are not combined.
+//! --geometry adds small arrows for the local directions of increasing two-way delay (range)
+//! and increasing Doppler frequency at the patch centre, evaluated at each look's mid-time.
 use anyhow::{ensure, Result};
-use lunar_sar::*;
+use lunar_sar::{
+    cheby::{eval, fit},
+    *,
+};
 use rustplotlib::*;
 use std::path::Path;
+
+#[path = "patch_support/frame.rs"]
+#[allow(dead_code)]
+mod frame;
+use frame::Frame;
+
+const R: f64 = 1737.4;
+const EPOCH: &str = "2026-11-27T16:51:58.952250Z";
+
+/// Unit east/north directions of increasing delay and increasing Doppler frequency at the
+/// patch centre for each look, from the cached 10-minute Chebyshev frame blocks.
+fn directions(path: &Path, centre: &[f64], utc: &[f64]) -> Result<Vec<([f64; 2], [f64; 2])>> {
+    let g = hdf5::File::open(path)?;
+    let raw = read_vec(&g, "frames")?;
+    ensure!(raw.len() == 24 * 13 * 36, "unexpected frame cache shape");
+    let epoch = chrono::DateTime::parse_from_rfc3339(EPOCH)?.timestamp_micros() as f64 * 1e-6;
+    let (lon, lat) = (centre[0].to_radians(), centre[1].to_radians());
+    let up = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+    let east = [-lon.sin(), lon.cos(), 0.];
+    let north = [-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos()];
+    let step = 1.0; // km
+    let at = |b: [f64; 3]| -> [f64; 3] { [0, 1, 2].map(|k| R * up[k] + step * b[k]) };
+    let points = [up.map(|u| R * u), at(east), at(north)];
+    let mut out = Vec::new();
+    for w in utc.chunks_exact(2) {
+        let t = 0.5 * (w[0] + w[1]) - epoch;
+        let block = ((t / 600.) as usize).min(23);
+        let x = ((t - 600. * block as f64 - 300.) / 300.).clamp(-1., 1.);
+        let frames: Vec<_> = raw[block * 13 * 36..(block + 1) * 13 * 36]
+            .chunks_exact(36)
+            .map(|v| Frame { data: v.try_into().unwrap() })
+            .collect();
+        let delays: Vec<[f64; 3]> = frames.iter().map(|f| points.map(|p| f.delay(p))).collect();
+        // Differences against the centre keep full precision in the small spatial gradients.
+        let gradient = |axis: usize| {
+            let c = fit(&delays.iter().map(|d| d[axis] - d[0]).collect::<Vec<_>>());
+            let h = 1e-3;
+            (eval(&c, x), (eval(&c, x + h) - eval(&c, x - h)) / (2. * h))
+        };
+        let ((re, de), (rn, dn)) = (gradient(1), gradient(2));
+        let unit = |v: [f64; 2]| {
+            let n = v[0].hypot(v[1]);
+            [v[0] / n, v[1] / n]
+        };
+        // Doppler frequency is proportional to minus the delay rate.
+        out.push((unit([re, rn]), unit([-de, -dn])));
+    }
+    Ok(out)
+}
+
+/// A thin arrow with a filled head, in data coordinates, plus its label.
+fn arrow(panel: &mut Panel, origin: [f64; 2], dir: [f64; 2], length: f64, label: &str) {
+    let tip = [origin[0] + length * dir[0], origin[1] + length * dir[1]];
+    let mut shaft = Line::new(vec![origin, tip], "#ffffff");
+    shaft.width_pt = 0.7;
+    panel.push(Layer::Line(shaft));
+    let (head, half) = (0.22 * length, 0.09 * length);
+    let base = [tip[0] - head * dir[0], tip[1] - head * dir[1]];
+    let side = [-dir[1] * half, dir[0] * half];
+    let mut tri = Line::new(
+        vec![tip, [base[0] + side[0], base[1] + side[1]], [base[0] - side[0], base[1] - side[1]], tip],
+        "#ffffff",
+    );
+    tri.width_pt = 0.4;
+    tri.fill = Some("#ffffff".into());
+    panel.push(Layer::Line(tri));
+    let at = [tip[0] + 0.35 * length * dir[0], tip[1] + 0.35 * length * dir[1]];
+    panel.label_at(label.to_string(), at).color = "#ffffff".into();
+}
 
 fn edges(c: &[f64]) -> Vec<f64> {
     let step = c[1] - c[0];
@@ -19,9 +93,10 @@ fn edges(c: &[f64]) -> Vec<f64> {
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: plot-patch-looks PATCH_H5 OUTPUT_DIR [TITLE] [--raw] [--average N]";
+    let usage = "usage: plot-patch-looks PATCH_H5 OUTPUT_DIR [TITLE] [--raw] [--average N] [--geometry SECTOR_STATES_H5]";
     let mut raw = false;
     let mut block = 1usize;
+    let mut geometry: Option<std::path::PathBuf> = None;
     let mut positional: Vec<&String> = Vec::new();
     let mut it = a.iter().skip(1);
     while let Some(v) = it.next() {
@@ -30,6 +105,9 @@ fn main() -> Result<()> {
             "--average" => {
                 block = it.next().ok_or_else(|| anyhow::anyhow!("{usage}"))?.parse()?;
                 ensure!(block >= 1, "--average must be at least 1");
+            }
+            "--geometry" => {
+                geometry = Some(it.next().ok_or_else(|| anyhow::anyhow!("{usage}"))?.into());
             }
             f if f.starts_with("--") => anyhow::bail!("unknown option {f}; {usage}"),
             _ => positional.push(v),
@@ -44,6 +122,7 @@ fn main() -> Result<()> {
     let north0 = read_vec(&h, "north_km")?;
     let centre = read_vec(&h, "centre_lon_lat_deg")?;
     let utc = read_vec(&h, "utc_look_start_end_s")?;
+    let arrows = geometry.as_deref().map(|g| directions(g, &centre, &utc)).transpose()?;
     let key = if raw { "look_power" } else { "normalized_look_power" };
     let shape = h.dataset(key)?.shape();
     let (looks, ny0, nx0) = (shape[0], shape[1], shape[2]);
@@ -147,6 +226,12 @@ fn main() -> Result<()> {
         ax.yticks = ticks.clone();
         let mut panel = Panel::new(Rect::new(22., 22., 114., 114.), ax);
         panel.push(Layer::Pcolormesh(Field::new(xe.clone(), ye.clone(), frame(k), sc)?));
+        if let Some(a) = &arrows {
+            let span = xe[xe.len() - 1] - xe[0];
+            let o = [xe[0] + 0.14 * span, ye[0] + 0.14 * span];
+            arrow(&mut panel, o, a[k].0, 0.09 * span, "range");
+            arrow(&mut panel, o, a[k].1, 0.09 * span, "Doppler");
+        }
         fig.panels.push(panel);
         let mut bar = Colorbar::new(
             Rect::new(22., 150., 114., 2.),
@@ -192,6 +277,12 @@ fn main() -> Result<()> {
             ax,
         );
         panel.push(Layer::Pcolormesh(Field::new(xe.clone(), ye.clone(), frame(k), sc)?));
+        if let Some(a) = &arrows {
+            let span = xe[xe.len() - 1] - xe[0];
+            let o = [xe[0] + 0.2 * span, ye[0] + 0.2 * span];
+            arrow(&mut panel, o, a[k].0, 0.12 * span, "r");
+            arrow(&mut panel, o, a[k].1, 0.12 * span, "D");
+        }
         fig.panels.push(panel);
         fig.labels.push(Label::new(
             format!("{}", &stamp(utc[2 * k])[11..16]),
