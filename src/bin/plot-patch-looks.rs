@@ -1,9 +1,12 @@
 //! Render every retained 30-minute look of one focus-patch-looks product with one shared
 //! grayscale scale: per-look frames (for an MP4) and a contact sheet of all looks.
 //!
-//! plot-patch-looks PATCH_H5 OUTPUT_DIR [TITLE] [--raw]
+//! plot-patch-looks PATCH_H5 OUTPUT_DIR [TITLE] [--raw] [--average N]
 //! The scale is the 1st..99th percentile of supported pixels pooled over all looks, in dB
 //! relative to the pooled median; unsupported pixels are black. No temporal averaging.
+//! --average N averages power over non-overlapping N x N blocks of the focusing grid (a
+//! spatial display multilook that reduces speckle); the cell size grows by N and trailing
+//! rows/columns that do not fill a block are dropped. Complex samples are not combined.
 use anyhow::{ensure, Result};
 use lunar_sar::*;
 use rustplotlib::*;
@@ -16,22 +19,62 @@ fn edges(c: &[f64]) -> Vec<f64> {
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
-    ensure!(a.len() >= 3, "usage: plot-patch-looks PATCH_H5 OUTPUT_DIR [TITLE] [--raw]");
-    let raw = a.iter().any(|v| v == "--raw");
-    let positional: Vec<_> = a.iter().skip(1).filter(|v| !v.starts_with("--")).collect();
+    let usage = "usage: plot-patch-looks PATCH_H5 OUTPUT_DIR [TITLE] [--raw] [--average N]";
+    let mut raw = false;
+    let mut block = 1usize;
+    let mut positional: Vec<&String> = Vec::new();
+    let mut it = a.iter().skip(1);
+    while let Some(v) = it.next() {
+        match v.as_str() {
+            "--raw" => raw = true,
+            "--average" => {
+                block = it.next().ok_or_else(|| anyhow::anyhow!("{usage}"))?.parse()?;
+                ensure!(block >= 1, "--average must be at least 1");
+            }
+            f if f.starts_with("--") => anyhow::bail!("unknown option {f}; {usage}"),
+            _ => positional.push(v),
+        }
+    }
+    ensure!(positional.len() >= 2, "{usage}");
     let h = hdf5::File::open(Path::new(positional[0]))?;
     let out = Path::new(positional[1]);
     let title = positional.get(2).map(|s| s.as_str()).unwrap_or("Patch");
     std::fs::create_dir_all(out)?;
-    let east = read_vec(&h, "east_km")?;
-    let north = read_vec(&h, "north_km")?;
+    let east0 = read_vec(&h, "east_km")?;
+    let north0 = read_vec(&h, "north_km")?;
     let centre = read_vec(&h, "centre_lon_lat_deg")?;
     let utc = read_vec(&h, "utc_look_start_end_s")?;
     let key = if raw { "look_power" } else { "normalized_look_power" };
     let shape = h.dataset(key)?.shape();
-    let (looks, ny, nx) = (shape[0], shape[1], shape[2]);
-    ensure!(ny == north.len() && nx == east.len());
-    let power = read_vec(&h, key)?;
+    let (looks, ny0, nx0) = (shape[0], shape[1], shape[2]);
+    ensure!(ny0 == north0.len() && nx0 == east0.len());
+    let power0 = read_vec(&h, key)?;
+    // Block power average: a block is supported only if all of its pixels are supported.
+    let (ny, nx) = (ny0 / block, nx0 / block);
+    ensure!(ny >= 2 && nx >= 2, "--average {block} leaves fewer than 2x2 cells");
+    let centres = |c: &[f64], n: usize| -> Vec<f64> {
+        (0..n).map(|i| c[i * block..(i + 1) * block].iter().sum::<f64>() / block as f64).collect()
+    };
+    let (east, north) = (centres(&east0, nx), centres(&north0, ny));
+    let mut power = vec![f64::NAN; looks * ny * nx];
+    for k in 0..looks {
+        for j in 0..ny {
+            for i in 0..nx {
+                let mut sum = 0.;
+                let mut ok = true;
+                for dj in 0..block {
+                    for di in 0..block {
+                        let p = power0[(k * ny0 + j * block + dj) * nx0 + i * block + di];
+                        ok &= p.is_finite() && p > 0.;
+                        sum += p;
+                    }
+                }
+                if ok {
+                    power[(k * ny + j) * nx + i] = sum / (block * block) as f64;
+                }
+            }
+        }
+    }
     // Text metadata is stored as root attributes; a missing model is an error, not a guess.
     let surface = h.attr("surface_model")?.read_scalar::<hdf5::types::VarLenUnicode>()?.to_string();
     let terrain = if surface.contains("LOLA") {
@@ -70,6 +113,12 @@ fn main() -> Result<()> {
     };
     let (xe, ye) = (edges(&east), edges(&north));
     let unit = if raw { "uncorrected" } else { "scattering-normalized" };
+    let cell = (east[1] - east[0]).abs();
+    let display = if block > 1 {
+        format!("; {block}$\\times${block} power average, {cell:.1} km cells")
+    } else {
+        String::new()
+    };
     let place = format!(
         "{title}: {:.2}° {}, {:.2}° {}",
         centre[1].abs(),
@@ -106,7 +155,7 @@ fn main() -> Result<()> {
         fig.heading(
             place.clone(),
             Some(&format!(
-                "Look {} of {looks}: {} to {}; {terrain}",
+                "Look {} of {looks}: {} to {}; {terrain}{display}",
                 k + 1,
                 stamp(utc[2 * k]),
                 stamp(utc[2 * k + 1])
@@ -156,7 +205,7 @@ fn main() -> Result<()> {
     fig.colorbars.push(bar);
     fig.heading(
         place,
-        Some(&format!("{looks} half-overlapping 30-minute looks, start times UTC; {terrain}")),
+        Some(&format!("{looks} half-overlapping 30-minute looks, start times UTC; {terrain}{display}")),
     )?;
     fig.save(out.join("looks.png"))?;
     println!("{looks} looks; scale {lo:.1}..{hi:.1} dB re median");
