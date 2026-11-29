@@ -14,7 +14,7 @@ hdf5 = { package = "hdf5-metno", version = "0.12" }
 mpi = { version = "0.8", optional = true }
 rustplotlib = { git = "https://github.com/jvierine/rustplotlib", rev = "47483d119344b7f19a105cb88131e8051d94c780", optional = true }
 [features]
-mpi = ["dep:mpi"]
+mpi = ["dep:mpi", "lunar-sar/mpi"]
 plot = ["dep:rustplotlib"]
 [[bin]]
 name = "prepare-tycho300"
@@ -27,4 +27,12 @@ name = "plot-tycho300"
 required-features = ["plot"]
 [[bin]]
 name = "plot-profile300"
+required-features = ["plot"]
+
+[[bin]]
+name = "fit-scattering300"
+required-features = ["mpi"]
+
+[[bin]]
+name = "plot-scattering300"
 required-features = ["plot"]

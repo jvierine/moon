@@ -19,6 +19,15 @@ The quick-look pipeline also provides 128-profile surveys and unfocused range–
 maps. See [the pilot notes](docs/pilot.md). Its initial 1 km products are not the input to
 native-bandwidth focusing.
 
+## Shared native-bandwidth patch processing
+
+The 4 MHz and 300 kHz LFM configurations share the native inverse filter,
+SPICE geometry, terrain backprojection, fractional delays and power pooling.
+Each experiment estimates its own flexible empirical scattering law from its
+native decoded powers. Spatial averaging follows detection; display-cell size
+never sets the complex-voltage bandwidth. See the [300 kHz comparison](experiments/lfm300-tycho/README.md)
+for the configured 26 November pilot and shared entry points.
+
 ## Build and compute
 
 Install Rust, MPI, HDF5 and libclang. Plotting additionally needs LaTeX and dvisvgm.

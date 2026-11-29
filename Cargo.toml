@@ -67,3 +67,11 @@ required-features = ["mpi"]
 [[bin]]
 name = "plot-regions"
 required-features = ["plot"]
+
+[[bin]]
+name = "focus-patch-looks"
+required-features = ["mpi"]
+
+[[bin]]
+name = "decode-patch-echoes"
+required-features = ["mpi"]

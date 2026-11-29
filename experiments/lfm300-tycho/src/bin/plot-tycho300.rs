@@ -10,9 +10,9 @@ fn main() -> Result<()> {
     let all_power = read_vec(
         &h,
         if std::env::var_os("MOON_RAW").is_some() {
-            "power_pooled_500m"
+            "pooled_look_power"
         } else {
-            "normalized_power_pooled_500m"
+            "pooled_normalized_look_power"
         },
     )?;
     let look: usize = std::env::args().nth(3).unwrap_or("0".into()).parse()?;
@@ -26,7 +26,7 @@ fn main() -> Result<()> {
     let utc = |t: f64| {
         chrono::DateTime::from_timestamp(t as i64, 0)
             .unwrap()
-            .format("%H:%M:%S")
+            .format("%H:%M")
             .to_string()
     };
     let _center = read_vec(&h, "centre_lon_lat_deg")?;
@@ -126,7 +126,7 @@ fn main() -> Result<()> {
     fig.panels.push(panel);
     fig.labels.push(Label::new(
         format!(
-            "Tycho: 300 kHz LFM | {}–{} UTC, 26 Nov 2026",
+            "Tycho: 300 kHz; 1 km pixels | {}–{} UTC, 26 Nov 2026",
             utc(times[2 * look]),
             utc(times[2 * look + 1])
         ),

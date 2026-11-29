@@ -1,6 +1,6 @@
 //! Stabilized inverse LFM filter; no detected power or slow-time phase averaging.
+use crate::{reference, Header};
 use anyhow::{ensure, Result};
-use lunar_sar::{reference, Header};
 use num_complex::Complex64 as C;
 use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
@@ -15,6 +15,10 @@ pub struct Deconvolver {
 }
 impl Deconvolver {
     pub fn new(h: &Header) -> Result<Self> {
+        ensure!(
+            (h.fs == 400e3 && h.bandwidth()? == 300e3) || (h.fs == 4e6 && h.bandwidth()? == 4e6),
+            "unsupported native LFM layout"
+        );
         let refcode = reference(h)?;
         let nref = refcode.len();
         let n = (h.ns + nref - 1).next_power_of_two();
@@ -79,32 +83,34 @@ mod tests {
     use super::*;
     #[test]
     fn inverse_preserves_delay_and_complex_amplitude() {
-        let h = Header {
-            utc: 0.,
-            ns: 18000,
-            fs: 400e3,
-            wave: 0,
-            bw: 3,
-            freq: 440e6,
-            front_us: 0.,
-            ipp_us: 63000.,
-            pulse_us: 2000.,
-            az: 0.,
-            el: 0.,
-            code_us: 1999.,
-        };
-        let r = reference(&h).unwrap();
-        let mut x = vec![C::default(); h.ns];
-        let amplitude = C::new(0.4, -0.7);
-        for (i, v) in r.iter().enumerate() {
-            x[1500 + i] = v * amplitude;
+        for (fs, bw, ipp) in [(400e3, 3, 63000.), (4e6, 1, 62000.)] {
+            let h = Header {
+                utc: 0.,
+                ns: 18000,
+                fs,
+                wave: 0,
+                bw,
+                freq: 440e6,
+                front_us: 0.,
+                ipp_us: ipp,
+                pulse_us: 2000.,
+                az: 0.,
+                el: 0.,
+                code_us: 1999.,
+            };
+            let r = reference(&h).unwrap();
+            let mut x = vec![C::default(); h.ns];
+            let amplitude = C::new(0.4, -0.7);
+            for (i, v) in r.iter().enumerate() {
+                x[1500 + i] = v * amplitude;
+            }
+            let d = Deconvolver::new(&h).unwrap();
+            let y = d.apply(&x).unwrap();
+            let peak = (0..y.len())
+                .max_by(|i, j| y[*i].norm_sqr().total_cmp(&y[*j].norm_sqr()))
+                .unwrap();
+            assert_eq!(peak, 1500);
+            assert!((y[1500] - amplitude).norm() < 1e-9);
         }
-        let d = Deconvolver::new(&h).unwrap();
-        let y = d.apply(&x).unwrap();
-        let peak = (0..y.len())
-            .max_by(|i, j| y[*i].norm_sqr().total_cmp(&y[*j].norm_sqr()))
-            .unwrap();
-        assert_eq!(peak, 1500);
-        assert!((y[1500] - amplitude).norm() < 1e-9);
     }
 }

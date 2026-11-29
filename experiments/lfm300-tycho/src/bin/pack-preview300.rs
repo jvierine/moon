@@ -5,8 +5,8 @@ fn main() -> Result<()> {
     let h = hdf5::File::open(&a[1])?;
     let o = hdf5::File::create(&a[2])?;
     for k in [
-        "power_pooled_500m",
-        "normalized_power_pooled_500m",
+        "pooled_look_power",
+        "pooled_normalized_look_power",
         "pooled_east_km",
         "pooled_north_km",
         "centre_lon_lat_deg",
@@ -31,6 +31,6 @@ fn main() -> Result<()> {
             "incomplete aperture {k}"
         );
     }
-    text(&o,"normalization","Per-pulse empirical correction using transferred 27 November law; raw power retained. Linear power pooled after native-bandwidth coherent focus.")?;
+    text(&o,"normalization","Per-pulse correction using the independently measured 300 kHz empirical law; raw power retained. Linear power pooled after native-bandwidth coherent focus.")?;
     Ok(())
 }

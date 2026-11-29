@@ -1,6 +1,6 @@
 //! Locally linear barycentric states for sub-0.1-second light-time iterations.
+use crate::spice::{add, mul, norm, sub, Spice, V};
 use anyhow::Result;
-use lunar_sar::spice::{add, mul, norm, sub, Spice, V};
 #[derive(Clone)]
 pub struct Frame {
     pub data: [f64; 36],
@@ -50,6 +50,9 @@ impl Frame {
         y
     }
     pub fn delay(&self, x: V) -> f64 {
+        self.delay_with_ipp(x, 0.062)
+    }
+    pub fn delay_with_ipp(&self, x: V, ipp: f64) -> f64 {
         let mut q = 0.02;
         let mut tau = 2.38;
         for _ in 0..4 {
@@ -59,16 +62,16 @@ impl Frame {
             for _ in 0..5 {
                 let delta = q + 1.2 - down;
                 target = add(add(self.v(6), mul(self.v(9), delta)), self.rotate(x, delta));
-                down = norm(sub(rx, target)) / lunar_sar::LIGHT;
+                down = norm(sub(rx, target)) / crate::LIGHT;
             }
             let mut up = down;
             for _ in 0..5 {
                 let delta = q + 2.4 - down - up;
                 let tx = add(self.v(30), mul(self.v(33), delta));
-                up = norm(sub(tx, target)) / lunar_sar::LIGHT;
+                up = norm(sub(tx, target)) / crate::LIGHT;
             }
             tau = down + up;
-            q = tau.rem_euclid(0.063);
+            q = tau.rem_euclid(ipp);
         }
         tau
     }

@@ -1,6 +1,6 @@
 # Native 300 kHz Tycho comparison
 
-This bounded pilot adapts the running terrain patch focuser for 26 November 2026,
+This bounded pilot configures the shared terrain patch focuser for 26 November 2026,
 18:00–18:30 UTC: 300 kHz LFM, 400 kHz sampling, 440 MHz carrier, 2 ms pulse,
 63 ms IPP. It rejects changed layouts and retains native-bandwidth complex echoes.
 Other carriers and intervals need their own configuration and geometry.
@@ -13,15 +13,28 @@ validate the three ten-minute geometry blocks, then submit
 `mpirun -np N prepare-tycho300 PRODUCT_DIR` through Slurm to decode the echoes.
 Keep the same MPI rank count for focusing; the decoder writes one shard per rank.
 
-Set `LOLA_DEM_DIR` to the complete, verified LDEM_64 product. Supply the reference
-empirical angular law as `PRODUCT_DIR/scattering-law.h5` (`parameters`: 90 dB nodes).
-Run `mpirun -np N focus-tycho300 PRODUCT_DIR --centre -11.36 -43.31 --out OUTPUT_DIR
---name tycho300`. The first comparison transfers the working 27 November law;
-it does not claim an independently measured 26 November law. Both raw and corrected
-complex sums and power are retained, with propagated squared noise weights.
+Decoding, cached geometry, terrain backprojection, fractional-delay interpolation,
+power pooling and empirical-law fitting are shared Rust library routines. The
+4 MHz entry points are `decode-patch-echoes` and `focus-patch-looks`; the 300 kHz
+entry points select a different `patch_focus::Config` rather than copying the math.
+
+Run `mpirun -np N fit-scattering300 PRODUCT_DIR` on the native 300 kHz echoes.
+This independently estimates the angular law using per-pulse off-Moon noise,
+the stored native inverse-filter response, finite-distance annular area, range
+attenuation and the existing assumed elevation gain. Signed estimates are retained.
+Log-power smoothing uses a curvature penalty of 64 on the degree scale, with no imposed
+limb tail or extrapolation. The central cap remains unsupported. Unknown antenna
+and propagation effects are not independently calibrated by this relative law.
+
+Use the resulting `scattering-law-native.h5` as `PRODUCT_DIR/scattering-law.h5`.
+Set `LOLA_DEM_DIR` to the complete verified LDEM_64 product, then run
+`mpirun -np N focus-tycho300 PRODUCT_DIR`. The result is written separately under
+`tycho-native-law-1km/`; the earlier transferred-law comparison remains intact.
+Both raw and corrected complex sums and power are retained, with propagated
+squared noise weights. `plot-scattering300 PRODUCT_DIR` shows the measured law.
 
 The 200 km patch is evaluated at 250 m point spacing. Separate point powers are
-averaged in 2×2 groups for the 500 m preview; complex voltages are never averaged
+averaged in 4×4 groups for the 1 km preview; complex voltages are never averaged
 spatially or low-pass filtered to set that display scale. This is a spatially sampled
 preview, not a convergence claim for cell-integrated power or the narrow Doppler
 response. Native nominal slant-range resolution is about 500 m before taper
