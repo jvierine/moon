@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lunar radar sphere</title>
+<style>
+body{margin:0;background:#101417;color:#edf0f2;font:16px system-ui}
+main{max-width:1400px;margin:auto;padding:clamp(.7rem,2vw,1.5rem)}
+h1{font-weight:550;margin:0 0 .35rem}
+canvas{display:block;width:100%;height:min(73vh,820px);touch-action:none;cursor:grab;background:#080a0c}
+canvas:active{cursor:grabbing}
+.controls{display:flex;align-items:center;flex-wrap:wrap;gap:.55rem 1rem;margin:.9rem 0}
+input,select,button{font:inherit;color:inherit;background:#202930;border:1px solid #52606a;border-radius:.25rem;padding:.28rem .45rem}
+input{width:6.5ch}button{cursor:pointer}
+p{color:#b8c1c9;margin:.65rem 0}
+.scale{height:.55rem;border-radius:.15rem;margin-top:.65rem}
+.scale-labels{display:flex;justify-content:space-between;color:#d2dae0;font-size:.85rem}
+#limits-error{color:#ffc28b}
+</style>
+<main>
+<h1>Lunar radar sphere</h1>
+<p>All nine Doppler sectors · 27 November 2026 · 16:52–20:52 UTC</p>
+<div class="controls">
+  <button id="zoom-out" aria-label="Zoom out">−</button>
+  <button id="zoom-in" aria-label="Zoom in">+</button>
+  <button id="reset">Reset view</button>
+  <label>Min (dB) <input id="min" type="number" step="0.5" value="23.25"></label>
+  <label>Max (dB) <input id="max" type="number" step="0.5" value="42.30"></label>
+  <label>Palette <select id="palette"><option>Grayscale</option><option>Viridis</option><option>Magma</option><option>Ice</option></select></label>
+  <button id="reset-colors">Reset colors</button>
+  <span id="limits-error" role="status"></span>
+</div>
+<canvas aria-label="Interactive lunar radar sphere"></canvas>
+<div class="scale" id="scale"></div>
+<div class="scale-labels"><span id="scale-min"></span><span id="scale-max"></span></div>
+<p id="status" role="status">Loading the lunar sphere…</p>
+</main>
+<script type="module" src="viewer.js"></script>

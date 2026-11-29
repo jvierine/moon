@@ -148,3 +148,18 @@ profile transfer; their residuals include real regional variations. This is not 
 independent-pixel confidence interval. The unresolvable central cap must remain an
 explicit nuisance component in the full-Moon inverse problem, not be assigned zero
 scattering merely because the displayed normalized map masks it.
+
+For terrain-aware focusing, fetch the global LOLA LDEM_64 radar geometry
+input with `scripts/download-lola.sh "$run_root/dem"`. The optional second
+argument `mit` selects the LOLA Data Node mirror. The script keeps partial
+downloads separate, checks the label and expected raster size, and records
+local SHA-256 fingerprints. Keep downloaded products outside Git.
+Use the same aperture and pixel grid with and without `--dem` for a matched
+comparison. The terrain reader applies the radial elevations to the phase
+and delay geometry.
+
+The lunar sphere viewer is under `web/lunar`. Build its WebAssembly mesh
+with `rustc --target wasm32-unknown-unknown --crate-type cdylib -O
+web/lunar/sphere.rs -o web/lunar/sphere.wasm`. Serve the viewer alongside
+a `power-db.bin` texture exported by the `export-pilot-sphere` experiment.
+The texture is a display product and stays outside Git.

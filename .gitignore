@@ -15,3 +15,9 @@
 __pycache__/
 *.pyc
 .DS_Store
+/experiments/healpix-hour/target/
+/web/lunar/sphere.wasm
+/web/lunar/power-db.bin
+/web/lunar/coverage.bin
+ldem_*.img
+ldem_*.img.*

@@ -70,6 +70,18 @@ pub fn weights(angle: &[f64], signal: &[f64], db: &[f64]) -> Vec<f64> {
         .collect()
 }
 pub fn fit(angle: &[f64], signal: &[f64]) -> (Vec<f64>, f64) {
+    fit_with_penalty(angle, signal, 100.)
+}
+
+pub fn fit_with_penalty(angle: &[f64], signal: &[f64], lambda: f64) -> (Vec<f64>, f64) {
+    fit_with_curvature_weights(angle, signal, |_| lambda)
+}
+
+pub fn fit_with_curvature_weights(
+    angle: &[f64],
+    signal: &[f64],
+    penalty: impl Fn(usize) -> f64,
+) -> (Vec<f64>, f64) {
     let n = signal.len();
     let y: Vec<_> = signal
         .iter()
@@ -93,7 +105,7 @@ pub fn fit(angle: &[f64], signal: &[f64]) -> (Vec<f64>, f64) {
             let ds = [1., -2., 1.];
             for j in 0..3 {
                 for k in 0..3 {
-                    a[inds[j]][inds[k]] += 100. * ds[j] * ds[k];
+                    a[inds[j]][inds[k]] += penalty(i) * ds[j] * ds[k];
                 }
             }
         }

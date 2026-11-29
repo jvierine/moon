@@ -65,6 +65,67 @@ required-features = ["plot"]
 [[bin]]
 name = "focus-globe-normalized"
 required-features = ["mpi"]
+[[bin]]
+name = "equator-motion"
+required-features = ["plot"]
+
+[[bin]]
+name = "decode-experiment"
+required-features = ["mpi"]
+
+[[bin]]
+name = "focus-patch-normalized"
+required-features = ["mpi"]
+[[bin]]
+name = "focus-layout"
+required-features = ["plot"]
+
+[[bin]]
+name = "native-rd"
+required-features = ["mpi"]
+
+[[bin]]
+name = "sector-rd"
+required-features = ["mpi"]
+
+[[bin]]
+name = "plot-sector"
+required-features = ["plot"]
+
+[[bin]]
+name = "sector-rd-inner"
+required-features = ["mpi"]
+[[bin]]
+name = "plot-sector-inner"
+required-features = ["plot"]
+
+[[bin]]
+name = "all-sector-rd"
+required-features = ["mpi"]
+
+[[bin]]
+name = "plot-all-sectors"
+required-features = ["plot"]
+
+[[bin]]
+name = "encode-gray"
+required-features = ["plot"]
+
+[[bin]]
+name = "build-sector-mpi"
+required-features = ["mpi"]
+
+[[bin]]
+name = "build-sector-km-mpi"
+required-features = ["mpi"]
+
+[[bin]]
+name = "audit-law-rings"
+required-features = ["plot"]
+
+[[bin]]
+name = "compare-ring-profiles"
+required-features = ["plot"]
 
 [[bin]]
 name = "focus-globe-dense"

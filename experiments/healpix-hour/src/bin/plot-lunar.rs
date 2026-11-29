@@ -14,6 +14,108 @@ fn median(mut x: Vec<f64>) -> f64 {
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     let p = Path::new(&a[1]);
+    if a.get(2).map(String::as_str) == Some("--audit") {
+        let geometry = hdf5::File::open(p.join("geometry-rust.h5"))?;
+        let gt = read_vec(&geometry, "utc_s")?;
+        let gc = read_vec(&geometry, "center_delay_s")?;
+        let gn = read_vec(&geometry, "near_delay_s")?;
+        let law = hdf5::File::open(&a[3])?;
+        let nodes = read_vec(&law, "parameters")?;
+        let reference = scatter::law(45., &nodes);
+        let interpolate = |y: &[f64], t: f64| {
+            let k = gt
+                .partition_point(|v| *v < t)
+                .saturating_sub(1)
+                .min(gt.len() - 2);
+            let f = (t - gt[k]) / (gt[k + 1] - gt[k]);
+            y[k] + f * (y[k + 1] - y[k])
+        };
+        let mut summary = Vec::new();
+        let mut profiles = Vec::new();
+        for frame in 0..24 {
+            let h = hdf5::File::open(p.join(format!("animation-native-limb/map-{frame:03}.h5")))?;
+            let r = read_vec(&h, "range_from_predicted_leading_edge_km")?;
+            let d = read_vec(&h, "doppler_hz")?;
+            let power = read_vec(&h, "power")?;
+            let ts = read_vec(&h, "utc_extent_s")?;
+            let mid = (ts[0] + ts[1]) * 0.5;
+            let noise = reference_noise(&h, &r, d.len(), &power)?;
+            let area = lunar_areas(&p, &h, &r, &d)?;
+            let distance = interpolate(&gc, mid) * LIGHT / 2.;
+            let leading = interpolate(&gn, mid) * LIGHT / 2.;
+            let limb = (distance * distance - 1737.4f64.powi(2)).sqrt() - leading;
+            let mut total = 0.;
+            let mut total_area = 0.;
+            let mut density = Vec::new();
+            let mut edge = 0f64;
+            for (k, rr) in r.iter().enumerate() {
+                let range = leading + rr;
+                let mu = (((distance - range) * (distance + range) - 1737.4f64.powi(2))
+                    / (2. * 1737.4 * range))
+                    .clamp(0., 1.);
+                let gain = reference / scatter::law(mu.acos().to_degrees().clamp(3., 90.), &nodes);
+                let row = &power[k * d.len()..(k + 1) * d.len()];
+                let integrated = row.iter().filter(|v| v.is_finite()).sum::<f64>() / d.len() as f64;
+                profiles.push(integrated / (noise * gain));
+                if *rr > 1600. && integrated / (noise * gain) > 1.5 {
+                    edge = *rr;
+                }
+                if *rr < 200. || *rr > 1400. {
+                    continue;
+                }
+                for (j, v) in row.iter().enumerate() {
+                    let ar = area[k * d.len() + j];
+                    if ar > 1. && v.is_finite() {
+                        let excess = v - noise * gain;
+                        total += excess;
+                        total_area += ar;
+                        if excess > 0. {
+                            density.push(excess / ar);
+                        }
+                    }
+                }
+            }
+            let med = median(density);
+            println!("{frame:02} UTC{:.3} noise{noise:.4} mean_density{:.4} median_density{med:.4} limb{limb:.3} edge{edge:.1}",mid.rem_euclid(86400.)/3600.,total/total_area);
+            summary.extend([mid, noise, total / total_area, med, limb, edge]);
+        }
+        let out = hdf5::File::create(p.join("rd-brightness-audit.h5"))?;
+        out.new_dataset::<f64>()
+            .shape((24, 6))
+            .create("summary")?
+            .write_raw(&summary)?;
+        out.new_dataset::<f64>()
+            .shape((24, 2351))
+            .create("range_power_over_noise")?
+            .write_raw(&profiles)?;
+        text(&out,"columns","UTC seconds, unscaled noise, total excess power / summed area for range200..1400km, median positive excess power/area, predicted limb km, last range with Doppler-mean power/noise>1.5")?;
+        return Ok(());
+    }
+    if a.get(2).map(String::as_str) == Some("--moon-iqr") {
+        let mut moon = Vec::new();
+        for i in 0..24 {
+            let h = hdf5::File::open(p.join(format!("map-{i:03}.h5")))?;
+            let r = read_vec(&h, "range_from_predicted_leading_edge_km")?;
+            let doppler = read_vec(&h, "doppler_hz")?;
+            let power = read_vec(&h, "power")?;
+            let noise = reference_noise(&h, &r, doppler.len(), &power)?;
+            let areas = lunar_areas(&p, &h, &r, &doppler)?;
+            for (v, area) in power.into_iter().zip(areas) {
+                if area > 0. && v.is_finite() && v > 0. {
+                    moon.push(10. * (v / (noise * area)).log10());
+                }
+            }
+        }
+        moon.sort_unstable_by(f64::total_cmp);
+        anyhow::ensure!(!moon.is_empty(), "empty lunar IQR mask");
+        println!(
+            "{:.4} {:.4}",
+            moon[moon.len() / 100],
+            moon[99 * moon.len() / 100]
+        );
+        return Ok(());
+    }
+
     #[cfg(feature = "mpi")]
     if a.get(2).map(String::as_str) == Some("--mpi-animation") {
         use mpi::traits::*;
@@ -404,21 +506,112 @@ fn range_doppler(p: &Path) -> Result<()> {
         &p.join("range-doppler-rust.png"),
     )
 }
-fn range_doppler_file(_p: &Path, input: &Path, output: &Path) -> Result<()> {
-    let h = hdf5::File::open(input)?;
-    let r = read_vec(&h, "range_from_predicted_leading_edge_km")?;
-    let d = read_vec(&h, "doppler_hz")?;
-    let power = read_vec(&h, "power")?;
-    let times = read_vec(&h, "utc_extent_s")?;
-    let nf = d.len();
+fn reference_noise(h: &hdf5::File, r: &[f64], nf: usize, power: &[f64]) -> Result<f64> {
     let mut off = vec![];
     for (i, rr) in r.iter().enumerate() {
         if *rr > 1900. && *rr < 2200. {
             off.extend_from_slice(&power[i * nf..(i + 1) * nf]);
         }
     }
-    let noise = median(off);
-    let db: Vec<_> = power.iter().map(|v| 10. * (v / noise).log10()).collect();
+    Ok(median(off)
+        / if h.link_exists("off_moon_power_gain") {
+            read_vec(h, "off_moon_power_gain")?[0]
+        } else {
+            1.
+        })
+}
+fn lunar_areas(root: &Path, h: &hdf5::File, ranges: &[f64], doppler: &[f64]) -> Result<Vec<f64>> {
+    let root = if root.join("geometry-rust.h5").exists() {
+        root
+    } else {
+        root.parent().unwrap()
+    };
+    let geometry = hdf5::File::open(root.join("geometry-rust.h5"))?;
+    let motion = hdf5::File::open(root.join("equator-motion.h5"))?;
+    let times = read_vec(h, "utc_extent_s")?;
+    let mid = (times[0] + times[1]) * 0.5;
+    let gtime = read_vec(&geometry, "utc_s")?;
+    let centre = read_vec(&geometry, "center_delay_s")?;
+    let leading = read_vec(&geometry, "near_delay_s")?;
+    let interpolate = |x: &[f64], y: &[f64], t: f64| {
+        let k = x
+            .partition_point(|v| *v < t)
+            .saturating_sub(1)
+            .min(x.len() - 2);
+        let f = ((t - x[k]) / (x[k + 1] - x[k])).clamp(0., 1.);
+        y[k] + f * (y[k + 1] - y[k])
+    };
+    let d = interpolate(&gtime, &centre, mid) * LIGHT / 2.;
+    let front = interpolate(&gtime, &leading, mid) * LIGHT / 2.;
+    let hour = mid.rem_euclid(86400.) / 3600.;
+    let halfspan = interpolate(
+        &read_vec(&motion, "utc_hour")?,
+        &read_vec(&motion, "full_doppler_width_hz")?,
+        hour,
+    ) / 2.;
+    let radius = 1737.4;
+    let limb = (d * d - radius * radius).sqrt();
+    let df = doppler[1] - doppler[0];
+    let mut areas = Vec::with_capacity(ranges.len() * doppler.len());
+    for &rr in ranges {
+        let lo = (front + rr - 0.5).max(d - radius);
+        let hi = (front + rr + 0.5).min(limb);
+        for &fd in doppler {
+            let mut area = 0.;
+            if hi > lo {
+                let dr = (hi - lo) / 16.;
+                for k in 0..16 {
+                    let r = lo + (k as f64 + 0.5) * dr;
+                    let mu = ((d - r) * (d + r) + radius * radius) / (2. * d * radius);
+                    let width = halfspan * (1. - mu * mu).max(0.).sqrt();
+                    if width > 0. {
+                        let angle = |f: f64| (f / width).clamp(-1., 1.).asin();
+                        area +=
+                            2. * radius * r / d * dr * (angle(fd + df / 2.) - angle(fd - df / 2.));
+                    }
+                }
+            }
+            areas.push(area);
+        }
+    }
+    if std::env::var_os("LUNAR_LIMB_EXTEND").is_some() {
+        let boundary = limb - front;
+        for j in 0..doppler.len() {
+            if let Some(k) = (0..ranges.len())
+                .rev()
+                .find(|k| ranges[*k] <= boundary && areas[*k * doppler.len() + j] > 0.)
+            {
+                let last = areas[k * doppler.len() + j];
+                for (i, rr) in ranges.iter().enumerate() {
+                    if *rr > boundary && *rr <= boundary + 50. {
+                        areas[i * doppler.len() + j] = last;
+                    }
+                }
+            }
+        }
+    }
+    Ok(areas)
+}
+fn range_doppler_file(p: &Path, input: &Path, output: &Path) -> Result<()> {
+    let h = hdf5::File::open(input)?;
+    let r = read_vec(&h, "range_from_predicted_leading_edge_km")?;
+    let d = read_vec(&h, "doppler_hz")?;
+    let power = read_vec(&h, "power")?;
+    let times = read_vec(&h, "utc_extent_s")?;
+    let nf = d.len();
+    let noise = reference_noise(&h, &r, nf, &power)?;
+    let areal = std::env::var_os("LUNAR_RD_AREA").is_some();
+    let db: Vec<_> = if areal {
+        let areas = lunar_areas(p, &h, &r, &d)?;
+        power
+            .iter()
+            .zip(areas)
+            .map(|(v, a)| 10. * (v / (noise * if a > 0. { a } else { 1. })).log10())
+            .collect()
+    } else {
+        power.iter().map(|v| 10. * (v / noise).log10()).collect()
+    };
+
     let peak = db
         .iter()
         .copied()
@@ -433,8 +626,18 @@ fn range_doppler_file(_p: &Path, input: &Path, output: &Path) -> Result<()> {
     f.width_mm = 220.;
     f.height_mm = 170.;
     f.raster_dpi = 180.;
+    let limits = if let Ok(v) = std::env::var("LUNAR_RD_IQR") {
+        let m: Vec<f64> = v
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()?;
+        anyhow::ensure!(m.len() == 2 && m[0] < m[1], "invalid lunar IQR");
+        [m[0], m[1]]
+    } else {
+        [-3., 45.]
+    };
     let sc = f.scale(Scale::new(
-        [-3., 45.],
+        limits,
         Normalization::Linear,
         ColorMap::new(vec![[0., 0., 0.], [1., 1., 1.]])?,
     )?);
@@ -452,7 +655,14 @@ fn range_doppler_file(_p: &Path, input: &Path, output: &Path) -> Result<()> {
         } else {
             [-6., 6.]
         },
-        [-100., 2050.],
+        [
+            -100.,
+            if std::env::var_os("LUNAR_LIMB_EXTEND").is_some() {
+                1783.
+            } else {
+                2050.
+            },
+        ],
         "Doppler relative to bulk Moon (Hz)",
         "Slant range beyond predicted leading edge (km)",
     );
@@ -472,13 +682,24 @@ fn range_doppler_file(_p: &Path, input: &Path, output: &Path) -> Result<()> {
     let mut cb = Colorbar::new(
         Rect::new(26., 149., 176., 2.),
         sc,
-        "Power / off-Moon background (dB)",
-        vec![0., 15., 30., 45.],
+        if areal {
+            "Power density re background per square km (dB)"
+        } else {
+            "Power / off-Moon background (dB)"
+        },
+        if limits == [-3., 45.] {
+            vec![0., 15., 30., 45.]
+        } else {
+            (limits[0].ceil() as i32..=limits[1].floor() as i32)
+                .step_by(2)
+                .map(f64::from)
+                .collect()
+        },
     );
     cb.horizontal = true;
     f.colorbars.push(cb);
     f.labels.push(Label::new(
-        "1 km nominal range resolution; 0.02 Hz power bins; bulk motion removed",
+        "1 km display bins; 0.02 Hz power bins; bulk motion removed",
         112.,
         168.,
     ));

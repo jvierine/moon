@@ -361,3 +361,5 @@ pub mod deconvolve;
 pub mod scatter;
 
 pub mod frame;
+
+pub mod power_response;
