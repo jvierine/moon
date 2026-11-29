@@ -35,7 +35,7 @@ fn main() -> Result<()> {
     // Text metadata is stored as root attributes; a missing model is an error, not a guess.
     let surface = h.attr("surface_model")?.read_scalar::<hdf5::types::VarLenUnicode>()?.to_string();
     let terrain = if surface.contains("LOLA") {
-        "LOLA LDEM_64 surface"
+        "LOLA LDEM\\_64 surface"
     } else if surface.contains("sphere") {
         "spherical surface"
     } else {
