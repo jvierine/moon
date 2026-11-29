@@ -1,0 +1,30 @@
+[package]
+name = "moon-lfm300-tycho"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+[dependencies]
+lunar-sar = { path = "../.." }
+anyhow = "1"
+chrono = "0.4"
+serde_json = "1"
+num-complex = "0.4"
+rustfft = "6.4"
+hdf5 = { package = "hdf5-metno", version = "0.12" }
+mpi = { version = "0.8", optional = true }
+rustplotlib = { git = "https://github.com/jvierine/rustplotlib", rev = "47483d119344b7f19a105cb88131e8051d94c780", optional = true }
+[features]
+mpi = ["dep:mpi"]
+plot = ["dep:rustplotlib"]
+[[bin]]
+name = "prepare-tycho300"
+required-features = ["mpi"]
+[[bin]]
+name = "focus-tycho300"
+required-features = ["mpi"]
+[[bin]]
+name = "plot-tycho300"
+required-features = ["plot"]
+[[bin]]
+name = "plot-profile300"
+required-features = ["plot"]
