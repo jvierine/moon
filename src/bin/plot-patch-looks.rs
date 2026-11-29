@@ -32,12 +32,15 @@ fn main() -> Result<()> {
     let (looks, ny, nx) = (shape[0], shape[1], shape[2]);
     ensure!(ny == north.len() && nx == east.len());
     let power = read_vec(&h, key)?;
-    let surface: String = h
-        .dataset("surface_model")
-        .and_then(|d| d.read_scalar::<hdf5::types::VarLenUnicode>())
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    let terrain = if surface.contains("LOLA") { "LOLA LDEM_64 surface" } else { "spherical surface" };
+    // Text metadata is stored as root attributes; a missing model is an error, not a guess.
+    let surface = h.attr("surface_model")?.read_scalar::<hdf5::types::VarLenUnicode>()?.to_string();
+    let terrain = if surface.contains("LOLA") {
+        "LOLA LDEM_64 surface"
+    } else if surface.contains("sphere") {
+        "spherical surface"
+    } else {
+        anyhow::bail!("unrecognised surface model: {surface}")
+    };
 
     let mut pooled: Vec<f64> = power.iter().copied().filter(|v| v.is_finite() && *v > 0.).collect();
     ensure!(!pooled.is_empty(), "no supported pixels");
