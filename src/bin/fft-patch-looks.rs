@@ -4,6 +4,7 @@
 //!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM] [--phase CORRECTION_H5]
 //!     [--look-seconds L] [--cell-km C] [--time-offset S]
 //! --time-offset evaluates the reference geometry at pulse time + S seconds (time-tag bias).
+//! --delay-bias D adds D seconds of instrumental group delay to the echo position only.
 //! --cell-km sets the output cell (default 0.5 km; 240 cells, so the patch is 240 C wide).
 //!
 //! Looks are Hann windows of L seconds (default 1800) starting every L/2 seconds.
@@ -73,6 +74,7 @@ struct Options {
     look_s: f64,
     cell_km: f64,
     time_offset: f64,
+    delay_bias: f64,
 }
 
 /// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
@@ -411,7 +413,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             ensure!(el.sin() > 0., "nonvisible station elevation");
             let amp0 = el.sin().powf(-1.37) * gain(mu0);
             let delay0 = tau0.rem_euclid(IPP);
-            let n0 = (delay0 - gate[i]) * FS;
+            // Instrumental group-delay bias moves the echo in fast time but not the carrier phase.
+            let n0 = (delay0 + o.delay_bias - gate[i]) * FS;
             let start = n0.round() as i64 - (nw / 2) as i64;
             if target.is_some() {
                 // Band-limited unit echo at the scatterer's exact delay and carrier phase.
@@ -567,6 +570,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         save_vec(&out, "range_delay_s_per_km", &looks.iter().map(|l| l.delay_per_km).collect::<Vec<_>>())?;
         save_vec(&out, "look_seconds", &[len])?;
         save_vec(&out, "time_offset_s", &[o.time_offset])?;
+        save_vec(&out, "delay_bias_s", &[o.delay_bias])?;
         save_vec(&out, "phase_correction_applied", &[if o.phase.is_some() { 1. } else { 0. }])?;
         save_vec(&out, "fold_phase_rms_rad_at_10km", &looks.iter().map(|l| l.fold_phase_rms).collect::<Vec<_>>())?;
         save_vec(&out, "scattering_law_parameters", &law)?;
@@ -595,7 +599,7 @@ fn terrain_label(dir: &std::ffi::OsStr) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5, time_offset: 0. };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5, time_offset: 0., delay_bias: 0. };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -616,6 +620,10 @@ fn options() -> Result<Options> {
             }
             "--name" => {
                 o.name = Some(value(i)?);
+                i += 1;
+            }
+            "--delay-bias" => {
+                o.delay_bias = value(i)?.parse()?;
                 i += 1;
             }
             "--time-offset" => {

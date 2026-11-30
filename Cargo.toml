@@ -133,3 +133,7 @@ path = "src/bin/bias-from-lroc.rs"
 [[bin]]
 name = "fit-bias-model"
 path = "src/bin/fit-bias-model.rs"
+
+[[bin]]
+name = "linear-phase"
+path = "src/bin/linear-phase.rs"
