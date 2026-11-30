@@ -213,7 +213,7 @@ fn main() -> Result<()> {
             .collect::<Vec<_>>()
     };
     let bar_ticks: Vec<f64> = {
-        let step = if hi - lo > 12. { 4. } else { 2. };
+        let step = [1., 2., 4., 5., 10., 20., 50.].into_iter().find(|s| (hi - lo) / s <= 7.).unwrap_or(100.);
         ((lo / step).ceil() as i32..=(hi / step).floor() as i32).map(|x| step * x as f64).collect()
     };
     let (xe, ye) = (edges(&east), edges(&north));
