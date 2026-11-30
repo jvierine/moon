@@ -86,3 +86,7 @@ required-features = ["mpi"]
 [[bin]]
 name = "psf-report"
 path = "src/bin/psf-report.rs"
+
+[[bin]]
+name = "compare-patch-looks"
+path = "src/bin/compare-patch-looks.rs"
