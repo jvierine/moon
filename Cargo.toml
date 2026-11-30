@@ -112,3 +112,16 @@ required-features = ["mpi"]
 [[bin]]
 name = "fit-site-offsets"
 path = "src/bin/fit-site-offsets.rs"
+
+[[bin]]
+name = "lroc-patch"
+path = "src/bin/lroc-patch.rs"
+
+[[bin]]
+name = "register-lroc"
+path = "src/bin/register-lroc.rs"
+
+[[bin]]
+name = "plot-lroc"
+path = "src/bin/plot-lroc.rs"
+required-features = ["plot"]
