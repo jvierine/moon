@@ -108,3 +108,7 @@ required-features = ["plot"]
 name = "autofocus-sharpness"
 path = "src/bin/autofocus-sharpness.rs"
 required-features = ["mpi"]
+
+[[bin]]
+name = "fit-site-offsets"
+path = "src/bin/fit-site-offsets.rs"
