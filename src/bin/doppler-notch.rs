@@ -163,7 +163,7 @@ fn main() -> Result<()> {
     println!("stripe orientation per look (deg from east): {}", angles.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" "));
     let o = hdf5::File::create(&a[2])?;
     o.new_dataset::<f64>().shape((looks, n, n)).create("normalized_look_power")?.write_raw(&out)?;
-    for name in ["east_km", "north_km", "centre_lon_lat_deg", "utc_look_start_end_s", "range_axis_east_north", "doppler_rate_rad_per_km_s", "range_delay_s_per_km"] {
+    for name in ["east_km", "north_km", "centre_lon_lat_deg", "utc_look_start_end_s", "range_axis_east_north", "doppler_rate_rad_per_km_s", "range_delay_s_per_km", "fold_phase_rms_rad_at_10km", "time_offset_s", "delay_bias_s"] {
         if let Ok(v) = read_vec(&h, name) {
             save_vec(&o, name, &v)?;
         }

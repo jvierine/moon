@@ -4,8 +4,8 @@
 //! Every patch-NNNNN.h5 contributes the mean linear power of its looks, in dB: each map pixel
 //! within the patch disc is mapped to azimuthal-equidistant offsets from the patch centre on the
 //! 1737.4 km sphere and samples the patch grid bilinearly. Cells
-//! are blended with weight cos^2(pi r / (2 R_p)) for distance r from the patch centre within
-//! R_p = half the patch width, times 0.2 for patches whose worst height-fold phase error at
+//! are blended over the whole square patch with weight cos^2(pi x / (2 h)) cos^2(pi y / (2 h))
+//! for east/north offsets x, y and half-width h, times 0.2 for patches whose worst height-fold phase error at
 //! 10 km exceeds RAD (default 3 rad; near the Doppler equator). The map is simple cylindrical
 //! at P pixels per degree (default 60) over longitudes L0..L1 (default -110..110) and all
 //! latitudes; it stores the weighted mean dB and the summed weight.
@@ -57,7 +57,7 @@ fn main() -> Result<()> {
         let dx = east[1] - east[0];
         // Pull: every map pixel within the patch disc samples the grid bilinearly, so no
         // pixel is skipped where map pixels are finer than patch cells (high latitudes).
-        let dlat = (half / R).to_degrees();
+        let dlat = (std::f64::consts::SQRT_2 * half / R).to_degrees();
         let (la0, la1) = ((c[1] - dlat).max(-90.), (c[1] + dlat).min(90.));
         let (lo0, lo1) = if la0 <= -89.5 || la1 >= 89.5 {
             (lr[0], lr[1])
@@ -79,7 +79,7 @@ fn main() -> Result<()> {
                     let cth = (0..3).map(|k| q[k] * up[k]).sum::<f64>().clamp(-1., 1.);
                     let th = cth.acos();
                     let r = R * th;
-                    if r >= half || cth <= 0. {
+                    if cth <= 0. {
                         continue;
                     }
                     let sc = if th > 1e-12 { r / th.sin() } else { R };
@@ -104,7 +104,11 @@ fn main() -> Result<()> {
                     if ws < 0.5 {
                         continue;
                     }
-                    let w = quality * (std::f64::consts::FRAC_PI_2 * r / half).cos().powi(2);
+                    if x.abs() >= half || y.abs() >= half {
+                        continue;
+                    }
+                    let hp = std::f64::consts::FRAC_PI_2 / half;
+                    let w = quality * ((hp * x).cos() * (hp * y).cos()).powi(2);
                     let k = iy * nx + ix;
                     sum[k] += (w * s / ws) as f32;
                     wts[k] += w as f32;
