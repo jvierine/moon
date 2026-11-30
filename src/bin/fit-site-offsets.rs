@@ -6,7 +6,10 @@
 //! Doppler error df_k = fc <dg/dt>_k . dp, with g the delay gradient (s/km) at the site and
 //! <.>_k the Hann average over look k. Two fits are reported:
 //!   per site: a free 3-D offset (east, north, up) per site, 3 sigma outlier rejection;
-//!   global:   one small rotation eps of the lunar body frame, dp = eps x r, for all sites.
+//!   global:   one small rotation eps of the lunar body frame, dp = eps x r, for all sites;
+//!   planar:   per look, df = c + alpha x + beta y over sites, with (x, y) the site position
+//!             on the sky plane (perpendicular to the mid-observation line of sight, km).
+//!             The planar model is written per site as a Doppler correction series.
 use anyhow::{ensure, Result};
 use lunar_sar::{
     cheby::{eval, fit},
@@ -200,7 +203,55 @@ fn main() -> Result<()> {
         dot(eps, eps).sqrt() * 1e3, dot(eps, eps).sqrt().to_degrees() * 60.,
         (b2 / n).sqrt() * 1e3, (a2 / n).sqrt() * 1e3, rows.len()
     );
+    // Planar per-look model across the disk, robust to outlier looks via the per-site masks.
+    let mid = &blocks[12][6];
+    let los = {
+        let v = mid.view();
+        let n = dot(v, v).sqrt();
+        v.map(|x| x / n)
+    };
+    let ex = {
+        let z = [0., 0., 1.];
+        let c = cross(z, los);
+        let n = dot(c, c).sqrt();
+        c.map(|x| x / n)
+    };
+    let ey = cross(los, ex);
+    let sky: Vec<(f64, f64)> = sites.iter().map(|s| (dot(s.r, ex), dot(s.r, ey))).collect();
+    let mut planar = vec![[0.; 3]; nl];
+    let (mut before, mut after, mut count) = (0., 0., 0.);
+    let mut site_fit = vec![vec![0.; nl]; sites.len()];
+    for k in 0..nl {
+        let rows: Vec<(V, f64)> = sites
+            .iter()
+            .enumerate()
+            .filter(|(si, _)| keep[*si][k])
+            .map(|(si, s)| ([1., sky[si].0 / 1000., sky[si].1 / 1000.], s.df[k] - median[k]))
+            .collect();
+        let p = lsq3(&rows);
+        planar[k] = p;
+        for (si, s) in sites.iter().enumerate() {
+            let model = p[0] + p[1] * sky[si].0 / 1000. + p[2] * sky[si].1 / 1000.;
+            site_fit[si][k] = model;
+            if keep[si][k] {
+                let y = s.df[k] - median[k];
+                before += y * y;
+                after += (y - model).powi(2);
+                count += 1.;
+            }
+        }
+    }
+    println!("planar per-look model: rms {:.3} -> {:.3} mHz over {} site-looks", (before / count).sqrt() * 1e3, (after / count).sqrt() * 1e3, count);
+    println!("{:>18}  {:>8} {:>8}  {:>9} {:>9}", "site", "x_km", "y_km", "rms_mHz", "after_mHz");
+    for (si, s) in sites.iter().enumerate() {
+        let n = keep[si].iter().filter(|&&b| b).count() as f64;
+        let b: f64 = (0..nl).filter(|&k| keep[si][k]).map(|k| (s.df[k] - median[k]).powi(2)).sum();
+        let a2: f64 = (0..nl).filter(|&k| keep[si][k]).map(|k| (s.df[k] - median[k] - site_fit[si][k]).powi(2)).sum();
+        println!("{:>18}  {:8.0} {:8.0}  {:9.3} {:9.3}", s.name, sky[si].0, sky[si].1, (b / n).sqrt() * 1e3, (a2 / n).sqrt() * 1e3);
+    }
     let f = hdf5::File::create(&a[2])?;
+    save_vec(&f, "planar_c_alpha_beta_hz_per_1000km", &planar.iter().flatten().copied().collect::<Vec<_>>())?;
+    save_vec(&f, "sky_axes_x_y", &[ex, ey].iter().flatten().copied().collect::<Vec<_>>())?;
     save_vec(&f, "site_offsets_east_north_up_km", &offsets.iter().flatten().copied().collect::<Vec<_>>())?;
     save_vec(&f, "global_rotation_rad", &eps)?;
     save_vec(&f, "median_doppler_error_hz", &median)?;
