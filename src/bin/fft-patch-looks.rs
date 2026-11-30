@@ -2,6 +2,9 @@
 //!
 //! fft-patch-looks ROOT --centre LON_DEG LAT_DEG [--law SCATTERING_LAW_H5] [--out DIR]
 //!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM] [--phase CORRECTION_H5]
+//!     [--look-seconds L]
+//!
+//! Looks are Hann windows of L seconds (default 1800) starting every L/2 seconds.
 //!
 //! --phase adds a common per-pulse phase psi(utc) (datasets utc_s, phase_rad) after motion
 //! compensation, e.g. an estimated ionospheric or clock phase.
@@ -45,7 +48,7 @@ const R: f64 = 1737.4;
 const FC: f64 = 440e6;
 const FS: f64 = 4e6;
 const IPP: f64 = 0.062;
-const LOOKS: usize = 15;
+const SPAN_S: f64 = 14400.; // observation length after the epoch
 const CELLS: usize = 240;
 const CELL_KM: f64 = 0.5;
 const STEP_KM: f64 = 1.0; // finite-difference step for the delay gradient
@@ -66,6 +69,7 @@ struct Options {
     sub: usize,
     simulate: Option<(f64, f64)>,
     phase: Option<PathBuf>,
+    look_s: f64,
 }
 
 /// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
@@ -106,10 +110,11 @@ impl Look {
     }
 }
 
-fn hann(t: f64, look: usize) -> f64 {
-    let age = t - look as f64 * 900.;
-    if (0. ..=1800.).contains(&age) {
-        0.5 - 0.5 * (std::f64::consts::TAU * age / 1800.).cos()
+/// Hann weight of look `look` for looks of length `len` seconds starting every len/2.
+fn hann(t: f64, look: usize, len: f64) -> f64 {
+    let age = t - look as f64 * 0.5 * len;
+    if (0. ..=len).contains(&age) {
+        0.5 - 0.5 * (std::f64::consts::TAU * age / len).cos()
     } else {
         0.
     }
@@ -212,10 +217,12 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let geo = Geometry { coef };
 
     // Per-look imaging plane from the gradient history inside each Hann window.
-    let mut looks = [Look::default(); LOOKS];
+    let len = o.look_s;
+    let nlooks = ((SPAN_S - len) / (0.5 * len)).floor() as usize + 1;
+    let mut looks = vec![Look::default(); nlooks];
     for (k, lk) in looks.iter_mut().enumerate() {
-        let ts: Vec<f64> = (0..=360).map(|i| 900. * k as f64 + 5. * i as f64).collect();
-        let gs: Vec<(f64, V)> = ts.iter().map(|&t| (hann(t, k), geo.at(t).1)).collect();
+        let ts: Vec<f64> = (0..=360).map(|i| 0.5 * len * k as f64 + len * i as f64 / 360.).collect();
+        let gs: Vec<(f64, V)> = ts.iter().map(|&t| (hann(t, k, len), geo.at(t).1)).collect();
         let (mut s11, mut s12, mut s22, mut r1, mut r2, mut me, mut mn, mut sw) = (0., 0., 0., 0., 0., 0., 0., 0.);
         for &(w, g) in &gs {
             s11 += w * g[0] * g[0];
@@ -251,7 +258,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         // Cross-range wavenumber rate (rad/km/s): a cross-range image shift dy corresponds to a
         // Doppler offset doppler_rate * dy / (2 pi) Hz. Range shift dx is a delay dx * delay_per_km.
         let (mut st, mut stt, mut sy, mut sty) = (0., 0., 0., 0.);
-        let tm = 900. * k as f64 + 900.;
+        let tm = 0.5 * len * k as f64 + 0.5 * len;
         for (&t, &(w, g)) in ts.iter().zip(&gs) {
             let y = g[0] * lk.yh[0] + g[1] * lk.yh[1];
             st += w * (t - tm);
@@ -272,7 +279,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let axis: Vec<f64> = (0..side).map(|i| -0.5 * CELLS as f64 * CELL_KM + (i as f64 + 0.5) * fine).collect();
     let mut offsets: Vec<V> = Vec::new();
     let mut surface: Vec<V> = Vec::new();
-    let mut bbox = vec![0f64; 4 * LOOKS];
+    let mut bbox = vec![0f64; 4 * nlooks];
     let mut span = [0f64; 1];
     if rank0 {
         offsets.reserve(side * side);
@@ -357,7 +364,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         None => None,
     };
     let mut grids: Vec<nufft::Grid> = looks.iter().map(|l| nufft::Grid::new(l.nx, l.ny, l.dx, l.dy)).collect();
-    let mut wsum = vec![0f64; LOOKS];
+    let mut wsum = vec![0f64; nlooks];
     let mut planner = FftPlanner::new();
     let fwd = planner.plan_fft_forward(nw);
     let mut win = vec![C::default(); nw];
@@ -431,9 +438,9 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                 phi0 += interp(ct, cv, utc);
             }
             let shift = (start as f64 - n0) / FS;
-            let latest = (t / 900.) as usize;
-            for look in latest.saturating_sub(1)..=latest.min(LOOKS - 1) {
-                let w = hann(t, look);
+            let latest = (t / (0.5 * len)) as usize;
+            for look in latest.saturating_sub(1)..=latest.min(nlooks - 1) {
+                let w = hann(t, look, len);
                 if w <= 0. {
                     continue;
                 }
@@ -459,16 +466,16 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     }
     let mut total_used = 0usize;
     world.all_reduce_into(&used, &mut total_used, SystemOperation::sum());
-    let mut wtotal = vec![0f64; LOOKS];
+    let mut wtotal = vec![0f64; nlooks];
     world.all_reduce_into(&wsum[..], &mut wtotal[..], SystemOperation::sum());
     if rank0 {
         println!("{total_used} pulses gridded in {:.0} s", t_read.elapsed().as_secs_f64());
     }
 
-    let mut power = vec![f64::NAN; LOOKS * CELLS * CELLS];
+    let mut power = vec![f64::NAN; nlooks * CELLS * CELLS];
     let half_box = 120usize; // fine samples either side of a simulated target
     let mut psf: Vec<f64> = Vec::new();
-    let mut layover = vec![0f64; 2 * LOOKS];
+    let mut layover = vec![0f64; 2 * nlooks];
     for (k, lk) in looks.iter().enumerate() {
         let mut sum = vec![0f32; grids[k].as_f32().len()];
         world.all_reduce_into(grids[k].as_f32(), &mut sum[..], SystemOperation::sum());
@@ -479,7 +486,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         drop(sum);
         let img = upsample(&grids[k].image(), lk.nx, lk.ny);
         let (mx, my) = (2 * lk.nx, 2 * lk.ny);
-        let tm = 900. * k as f64 + 900.;
+        let tm = 0.5 * len * k as f64 + 0.5 * len;
         let (_, _, mu0) = geo.at(tm);
         let g0 = gain(mu0);
         let view = &mid_frames[((tm / 600.) as usize).min(mid_frames.len() - 1)];
@@ -541,24 +548,25 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         std::fs::create_dir_all(&dir)?;
         let temp = dir.join(format!("{stem}.tmp.h5"));
         let out = hdf5::File::create(&temp)?;
-        out.new_dataset::<f64>().shape((LOOKS, CELLS, CELLS)).create("normalized_look_power")?.write_raw(&power)?;
+        out.new_dataset::<f64>().shape((nlooks, CELLS, CELLS)).create("normalized_look_power")?.write_raw(&power)?;
         let cells: Vec<f64> = (0..CELLS).map(|i| -0.5 * CELLS as f64 * CELL_KM + (i as f64 + 0.5) * CELL_KM).collect();
         save_vec(&out, "east_km", &cells)?;
         save_vec(&out, "north_km", &cells)?;
         save_vec(&out, "centre_lon_lat_deg", &[lon.to_degrees(), lat.to_degrees()])?;
-        let utc: Vec<f64> = (0..LOOKS).flat_map(|k| [epoch + 900. * k as f64, epoch + 900. * k as f64 + 1800.]).collect();
+        let utc: Vec<f64> = (0..nlooks).flat_map(|k| [epoch + 0.5 * len * k as f64, epoch + 0.5 * len * k as f64 + len]).collect();
         save_vec(&out, "utc_look_start_end_s", &utc)?;
         save_vec(&out, "height_fold_a_b", &layover)?;
         save_vec(&out, "grid_spacing_km", &looks.iter().flat_map(|l| [l.dx, l.dy]).collect::<Vec<_>>())?;
         save_vec(&out, "range_axis_east_north", &looks.iter().flat_map(|l| l.xh).collect::<Vec<_>>())?;
         save_vec(&out, "doppler_rate_rad_per_km_s", &looks.iter().map(|l| l.doppler_rate).collect::<Vec<_>>())?;
         save_vec(&out, "range_delay_s_per_km", &looks.iter().map(|l| l.delay_per_km).collect::<Vec<_>>())?;
+        save_vec(&out, "look_seconds", &[len])?;
         save_vec(&out, "phase_correction_applied", &[if o.phase.is_some() { 1. } else { 0. }])?;
         save_vec(&out, "fold_phase_rms_rad_at_10km", &looks.iter().map(|l| l.fold_phase_rms).collect::<Vec<_>>())?;
         save_vec(&out, "scattering_law_parameters", &law)?;
         if let Some((sx, sy)) = o.simulate {
             let w = 2 * half_box + 1;
-            out.new_dataset::<f64>().shape((LOOKS, w, w)).create("simulated_fine_power")?.write_raw(&psf)?;
+            out.new_dataset::<f64>().shape((nlooks, w, w)).create("simulated_fine_power")?.write_raw(&psf)?;
             save_vec(&out, "simulated_target_east_north_km", &[sx, sy])?;
             save_vec(&out, "simulated_fine_spacing_km", &[fine])?;
             text(&out, "simulation", "Unit point scatterer synthesised with its own exact delay and carrier phase; fine power is centred on the nominal target sample.")?;
@@ -566,7 +574,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         text(&out, "surface_model", "Bilinearly interpolated LOLA LDEM_64 radial surface in Moon_ME (DE440 ME421-aligned frame)")?;
         text(&out, "terrain_label", &terrain_label(&dem_dir))?;
         text(&out, "power_pooling", &format!("Each 500 m square averages {} image samples spaced 500/{} m in linear power within its own look. Cells require support at all samples.", o.sub * o.sub, o.sub))?;
-        text(&out, "processing", "Centre-referenced motion compensation: each pulse is shifted and phase-rotated to remove the exact CSPICE two-way delay and carrier phase of the LOLA patch-centre point. Residual delays are linearised in the 3-D offset from the centre; height is folded into the imaging plane per look by a least-squares fit of the up-gradient to the east/north gradients. Samples at k = 2 pi (fc + fd + f) g(t) are gridded with a Kaiser-Bessel NUFFT (oversampling 2, width 6), imaged, upsampled twofold and bilinearly read out at LOLA surface points. Full 4 MHz inverse-filtered echoes with the positive RF radial weighting, Hann 30-minute looks with 50 percent overlap, no temporal averaging. Scattering normalization uses the centre incidence per pulse and a per-pixel incidence ratio at each look's mid-time. Image sampling is not a resolution claim.")?;
+        text(&out, "processing", "Centre-referenced motion compensation: each pulse is shifted and phase-rotated to remove the exact CSPICE two-way delay and carrier phase of the LOLA patch-centre point. Residual delays are linearised in the 3-D offset from the centre; height is folded into the imaging plane per look by a least-squares fit of the up-gradient to the east/north gradients. Samples at k = 2 pi (fc + fd + f) g(t) are gridded with a Kaiser-Bessel NUFFT (oversampling 2, width 6), imaged, upsampled twofold and bilinearly read out at LOLA surface points. Full 4 MHz inverse-filtered echoes with the positive RF radial weighting, Hann looks with 50 percent overlap (length in look_seconds), no temporal averaging. Scattering normalization uses the centre incidence per pulse and a per-pixel incidence ratio at each look's mid-time. Image sampling is not a resolution claim.")?;
         text(&out, "scattering_law_source", &law_path.to_string_lossy())?;
         drop(out);
         std::fs::rename(&temp, dir.join(format!("{stem}.h5")))?;
@@ -581,7 +589,7 @@ fn terrain_label(dir: &std::ffi::OsStr) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800. };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -602,6 +610,11 @@ fn options() -> Result<Options> {
             }
             "--name" => {
                 o.name = Some(value(i)?);
+                i += 1;
+            }
+            "--look-seconds" => {
+                o.look_s = value(i)?.parse()?;
+                ensure!((60. ..=7200.).contains(&o.look_s), "--look-seconds must be 60..7200");
                 i += 1;
             }
             "--phase" => {

@@ -1,4 +1,4 @@
-//! Render every retained 30-minute look of one focus-patch-looks product with one shared
+//! Render every retained look of one focus-patch-looks product with one shared
 //! grayscale scale: per-look frames (for an MP4) and a contact sheet of all looks.
 //!
 //! plot-patch-looks PATCH_H5 OUTPUT_DIR [TITLE] [--raw] [--average N] [--geometry SECTOR_STATES_H5]
@@ -276,7 +276,7 @@ fn main() -> Result<()> {
         fig.save(out.join(format!("look-{:02}.png", k + 1)))?;
     }
 
-    let cols = 5;
+    let cols = if looks > 15 { 8 } else { 5 };
     let rows = looks.div_ceil(cols);
     let size = 52.;
     let gap = 16.;
@@ -320,7 +320,7 @@ fn main() -> Result<()> {
     fig.colorbars.push(bar);
     fig.heading(
         place,
-        Some(&format!("{looks} half-overlapping 30-minute looks, start times UTC; {terrain}{display}")),
+        Some(&format!("{looks} half-overlapping {:.0}-minute looks, start times UTC; {terrain}{display}", (utc[1] - utc[0]) / 60.)),
     )?;
     fig.save(out.join("looks.png"))?;
     println!("{looks} looks; scale {lo:.1}..{hi:.1} dB re median");

@@ -1,6 +1,8 @@
 //! Combine look-drift Doppler errors from several patches into one common phase correction.
 //!
-//! phase-from-drift OUT_H5 DRIFT_H5...
+//! phase-from-drift OUT_H5 [--base PREVIOUS_PHASE_H5] DRIFT_H5...
+//! With --base, the drift was measured on images already corrected by PREVIOUS_PHASE_H5 and
+//! the new increment is added to it.
 //! The per-look Doppler errors are averaged over patches, interpolated linearly between look
 //! centres (held constant beyond the first and last), and integrated in time: the correction
 //! psi(t) = -2 pi integral df dt is added to every motion-compensated pulse by
@@ -11,9 +13,16 @@ use lunar_sar::{interp, read_vec, save_vec, text};
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     ensure!(a.len() >= 3, "usage: phase-from-drift OUT_H5 DRIFT_H5...");
+    let (base, inputs) = if a[2] == "--base" {
+        ensure!(a.len() >= 5, "--base needs a file and at least one drift file");
+        let h = hdf5::File::open(&a[3])?;
+        (Some((read_vec(&h, "utc_s")?, read_vec(&h, "phase_rad")?)), &a[4..])
+    } else {
+        (None, &a[2..])
+    };
     let mut centres: Option<Vec<f64>> = None;
     let mut sum: Vec<f64> = Vec::new();
-    for p in &a[2..] {
+    for p in inputs {
         let h = hdf5::File::open(p)?;
         let t = read_vec(&h, "centre_utc_s")?;
         let df = read_vec(&h, "doppler_error_hz")?;
@@ -29,7 +38,7 @@ fn main() -> Result<()> {
         }
     }
     let t = centres.unwrap();
-    let n = (a.len() - 2) as f64;
+    let n = inputs.len() as f64;
     let mut df: Vec<f64> = sum.iter().map(|v| v / n).collect();
     let mean = df.iter().sum::<f64>() / df.len() as f64;
     df.iter_mut().for_each(|v| *v -= mean);
@@ -41,12 +50,22 @@ fn main() -> Result<()> {
         let f = |x: f64| interp(&t, &df, x.clamp(t[0], t[t.len() - 1]));
         phase[i] = phase[i - 1] - std::f64::consts::TAU * 0.5 * (f(grid[i - 1]) + f(grid[i]));
     }
+    let increment_span = phase.iter().cloned().fold(f64::MIN, f64::max) - phase.iter().cloned().fold(f64::MAX, f64::min);
+    if let Some((bt, bv)) = &base {
+        for (p, &t) in phase.iter_mut().zip(&grid) {
+            *p += interp(bt, bv, t);
+        }
+    }
+    println!("increment span {increment_span:.1} rad");
     let f = hdf5::File::create(&a[1])?;
     save_vec(&f, "utc_s", &grid)?;
     save_vec(&f, "phase_rad", &phase)?;
     save_vec(&f, "look_centre_utc_s", &t)?;
     save_vec(&f, "doppler_error_hz", &df)?;
-    text(&f, "sources", &a[2..].join(", "))?;
+    text(&f, "sources", &inputs.join(", "))?;
+    if base.is_some() {
+        text(&f, "base", &a[3])?;
+    }
     text(&f, "method", "Map drift: mean per-look Doppler error over patches, mean removed, linearly interpolated between look centres and integrated; psi = -2 pi integral df dt.")?;
     for (tc, v) in t.iter().zip(&df) {
         println!("{}  {:8.3} mHz", &lunar_sar::stamp(*tc)[11..19], v * 1e3);
