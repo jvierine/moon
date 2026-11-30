@@ -90,3 +90,11 @@ path = "src/bin/psf-report.rs"
 [[bin]]
 name = "compare-patch-looks"
 path = "src/bin/compare-patch-looks.rs"
+
+[[bin]]
+name = "look-drift"
+path = "src/bin/look-drift.rs"
+
+[[bin]]
+name = "phase-from-drift"
+path = "src/bin/phase-from-drift.rs"

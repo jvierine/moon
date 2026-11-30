@@ -1,7 +1,10 @@
 //! Patch imaging by centre-referenced motion compensation and a 2-D non-uniform FFT.
 //!
 //! fft-patch-looks ROOT --centre LON_DEG LAT_DEG [--law SCATTERING_LAW_H5] [--out DIR]
-//!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM]
+//!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM] [--phase CORRECTION_H5]
+//!
+//! --phase adds a common per-pulse phase psi(utc) (datasets utc_s, phase_rad) after motion
+//! compensation, e.g. an estimated ionospheric or clock phase.
 //!
 //! --simulate replaces the recorded echoes with a unit point scatterer on the LOLA surface at
 //! the given patch offset, synthesised with its own exact nonlinear delay and carrier phase
@@ -62,6 +65,7 @@ struct Options {
     name: Option<String>,
     sub: usize,
     simulate: Option<(f64, f64)>,
+    phase: Option<PathBuf>,
 }
 
 /// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
@@ -92,6 +96,8 @@ struct Look {
     nx: usize,
     ny: usize,
     fold_phase_rms: f64,
+    doppler_rate: f64,
+    delay_per_km: f64,
 }
 impl Look {
     fn plane(&self, d: V) -> (f64, f64) {
@@ -242,6 +248,20 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             res += w * r * r;
         }
         lk.fold_phase_rms = (res / sw).sqrt();
+        // Cross-range wavenumber rate (rad/km/s): a cross-range image shift dy corresponds to a
+        // Doppler offset doppler_rate * dy / (2 pi) Hz. Range shift dx is a delay dx * delay_per_km.
+        let (mut st, mut stt, mut sy, mut sty) = (0., 0., 0., 0.);
+        let tm = 900. * k as f64 + 900.;
+        for (&t, &(w, g)) in ts.iter().zip(&gs) {
+            let y = g[0] * lk.yh[0] + g[1] * lk.yh[1];
+            st += w * (t - tm);
+            stt += w * (t - tm) * (t - tm);
+            sy += w * y;
+            sty += w * (t - tm) * y;
+        }
+        let slope = (sty - st * sy / sw) / (stt - st * st / sw);
+        lk.doppler_rate = std::f64::consts::TAU * FC * slope;
+        lk.delay_per_km = m;
         lk.dx = std::f64::consts::PI / (1.02 * kx);
         lk.dy = (std::f64::consts::PI / (1.02 * ky)).min(2.0);
     }
@@ -326,6 +346,16 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     pointing.sort_by(|a, b| a.0.total_cmp(&b.0));
     pointing.dedup_by(|a, b| a.0 == b.0);
 
+    // Optional common per-pulse phase correction (radians added to every motion-compensated pulse).
+    let correction: Option<(Vec<f64>, Vec<f64>)> = match &o.phase {
+        Some(p) => {
+            let h = hdf5::File::open(p)?;
+            let (t, v) = (read_vec(&h, "utc_s")?, read_vec(&h, "phase_rad")?);
+            ensure!(t.len() == v.len() && t.len() >= 2 && t.windows(2).all(|w| w[1] > w[0]), "bad phase correction");
+            Some((t, v))
+        }
+        None => None,
+    };
     let mut grids: Vec<nufft::Grid> = looks.iter().map(|l| nufft::Grid::new(l.nx, l.ny, l.dx, l.dy)).collect();
     let mut wsum = vec![0f64; LOOKS];
     let mut planner = FftPlanner::new();
@@ -396,7 +426,10 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                 }
             }
             fwd.process(&mut win);
-            let phi0 = std::f64::consts::TAU * (FC * (tau0 - 2.4) + fd[i] * delay0).rem_euclid(1.);
+            let mut phi0 = std::f64::consts::TAU * (FC * (tau0 - 2.4) + fd[i] * delay0).rem_euclid(1.);
+            if let Some((ct, cv)) = &correction {
+                phi0 += interp(ct, cv, utc);
+            }
             let shift = (start as f64 - n0) / FS;
             let latest = (t / 900.) as usize;
             for look in latest.saturating_sub(1)..=latest.min(LOOKS - 1) {
@@ -518,6 +551,9 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         save_vec(&out, "height_fold_a_b", &layover)?;
         save_vec(&out, "grid_spacing_km", &looks.iter().flat_map(|l| [l.dx, l.dy]).collect::<Vec<_>>())?;
         save_vec(&out, "range_axis_east_north", &looks.iter().flat_map(|l| l.xh).collect::<Vec<_>>())?;
+        save_vec(&out, "doppler_rate_rad_per_km_s", &looks.iter().map(|l| l.doppler_rate).collect::<Vec<_>>())?;
+        save_vec(&out, "range_delay_s_per_km", &looks.iter().map(|l| l.delay_per_km).collect::<Vec<_>>())?;
+        save_vec(&out, "phase_correction_applied", &[if o.phase.is_some() { 1. } else { 0. }])?;
         save_vec(&out, "fold_phase_rms_rad_at_10km", &looks.iter().map(|l| l.fold_phase_rms).collect::<Vec<_>>())?;
         save_vec(&out, "scattering_law_parameters", &law)?;
         if let Some((sx, sy)) = o.simulate {
@@ -545,7 +581,7 @@ fn terrain_label(dir: &std::ffi::OsStr) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -566,6 +602,10 @@ fn options() -> Result<Options> {
             }
             "--name" => {
                 o.name = Some(value(i)?);
+                i += 1;
+            }
+            "--phase" => {
+                o.phase = Some(value(i)?.into());
                 i += 1;
             }
             "--sub" => {
