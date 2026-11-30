@@ -33,7 +33,7 @@ fn main() -> Result<()> {
     let mut p = Panel::new(Rect::new(22., 22., 114., 114.), ax);
     p.push(Layer::Pcolormesh(Field::new(xe, ye, v.iter().map(|x| x.clamp(lo, hi)).collect(), sc)?));
     fig.panels.push(p);
-    let title = a.get(2).map(|s| s.as_str()).unwrap_or("Patch");
+    let title = a.get(3).map(|s| s.as_str()).unwrap_or("Patch");
     fig.heading(
         format!("{title}: {:.2}° {}, {:.2}° E", c[1].abs(), if c[1] < 0. { "S" } else { "N" }, c[0].rem_euclid(360.)),
         Some("LROC WAC morphologic mosaic, 100 m, on the patch grid"),
