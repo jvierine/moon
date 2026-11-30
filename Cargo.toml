@@ -82,3 +82,7 @@ path = "src/bin/stitch-full500-partial.rs"
 name = "fft-patch-looks"
 path = "src/bin/fft-patch-looks.rs"
 required-features = ["mpi"]
+
+[[bin]]
+name = "psf-report"
+path = "src/bin/psf-report.rs"
