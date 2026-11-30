@@ -1,20 +1,30 @@
-//! Suppress structure that is smooth along the Doppler direction, such as opposite-hemisphere
-//! returns smeared along Doppler, with a 2-D Fourier notch applied to each look.
+//! Remove long straight stripes of one orientation (opposite-hemisphere returns smeared along
+//! Doppler) from every look, leaving all other structure untouched.
 //!
-//! doppler-notch PATCH_H5 OUT_H5 [--length-km L] [--keep-km K]
-//! Each look's dB image (unsupported cells filled with the median) is mirror-padded to twice
-//! its size and transformed. With d the cross-range (Doppler) axis of the look in the patch
-//! plane and k_d the spatial frequency along it (cycles/km), the strip of components varying
-//! more slowly than about L km along Doppler, w = exp(-(k_d L)^2 / 2) (1 - exp(-(|k| K)^2 / 2)),
-//! is only reduced where its locally smoothed power P exceeds the surface power expected at
-//! the same |k| (median over directions outside the strip): the gain is
-//! 1 - w (1 - min(1, sqrt(P_expected / P))). Surface structure that happens to run along
-//! Doppler, such as rims and shadows, keeps its expected power.
-//! The filtered dB image is converted back to linear power; unsupported cells stay NaN.
+//! doppler-notch PATCH_H5 OUT_H5 [--length-km L] [--width-km W] [--search-deg A]
+//! Per look, on dB power:
+//!  1. Stripe orientation: the angle of the strongest line through the origin of the 2-D power
+//!     spectrum (Hann-windowed, mean removed), relative to the ring-average power, searched
+//!     within +-A degrees (default 25) of the look's Doppler axis. Stripes run perpendicular
+//!     to that spectral line.
+//!  2. Stripe pattern: running median along the stripe direction over L km (default 40),
+//!     which keeps features that are long along the stripes and rejects compact ones such as
+//!     craters, minus its running mean across the stripes over W km (default 12), so that only
+//!     stripe-scale variation across the stripes remains.
+//!  3. The pattern is subtracted in dB; unsupported cells stay NaN.
 use anyhow::{ensure, Result};
 use lunar_sar::{read_vec, save_vec, text};
 use num_complex::Complex64 as C;
 use rustfft::FftPlanner;
+
+fn bilinear(img: &[f64], n: usize, x: f64, y: f64) -> Option<f64> {
+    if x < 0. || y < 0. || x > (n - 1) as f64 || y > (n - 1) as f64 {
+        return None;
+    }
+    let (i, j) = ((x.floor() as usize).min(n - 2), (y.floor() as usize).min(n - 2));
+    let (fx, fy) = (x - i as f64, y - j as f64);
+    Some(img[j * n + i] * (1. - fx) * (1. - fy) + img[j * n + i + 1] * fx * (1. - fy) + img[(j + 1) * n + i] * (1. - fx) * fy + img[(j + 1) * n + i + 1] * fx * fy)
+}
 
 fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
@@ -28,9 +38,10 @@ fn main() -> Result<()> {
             None => default,
         }
     };
-    let length = opt("--length-km", 20.);
-    let keep = opt("--keep-km", 60.);
-    ensure!(a.len() == 3, "usage: doppler-notch PATCH_H5 OUT_H5 [--length-km L] [--keep-km K]");
+    let length = opt("--length-km", 40.);
+    let width = opt("--width-km", 12.);
+    let search = opt("--search-deg", 25.);
+    ensure!(a.len() == 3, "usage: doppler-notch PATCH_H5 OUT_H5 [--length-km L] [--width-km W] [--search-deg A]");
     let h = hdf5::File::open(&a[1])?;
     let ds = h.dataset("normalized_look_power")?;
     let s = ds.shape();
@@ -39,11 +50,11 @@ fn main() -> Result<()> {
     let east = read_vec(&h, "east_km")?;
     let cell = east[1] - east[0];
     let axis = read_vec(&h, "range_axis_east_north")?;
-    let m = 2 * n;
     let mut planner = FftPlanner::<f64>::new();
-    let (f, fi) = (planner.plan_fft_forward(m), planner.plan_fft_inverse(m));
-    let freq = |i: usize| (if i < m / 2 { i as f64 } else { i as f64 - m as f64 }) / (m as f64 * cell);
+    let fft = planner.plan_fft_forward(n);
+    let freq = |i: usize| if i < n / 2 { i as f64 } else { i as f64 - n as f64 };
     let mut out = vec![f64::NAN; p.len()];
+    let mut angles = Vec::new();
     for k in 0..looks {
         let img = &p[k * n * n..(k + 1) * n * n];
         let mut db: Vec<f64> = img.iter().map(|&v| if v.is_finite() && v > 0. { 10. * v.log10() } else { f64::NAN }).collect();
@@ -51,104 +62,105 @@ fn main() -> Result<()> {
         fin.sort_by(f64::total_cmp);
         let med = fin[fin.len() / 2];
         db.iter_mut().filter(|v| !v.is_finite()).for_each(|v| *v = med);
-        // Mirror padding to 2n x 2n.
-        let mut g = vec![C::default(); m * m];
-        for j in 0..m {
-            let jj = if j < n { j } else { m - 1 - j };
-            for i in 0..m {
-                let ii = if i < n { i } else { m - 1 - i };
-                g[j * m + i] = C::new(db[jj * n + ii], 0.);
+
+        // 1. Orientation from the power spectrum.
+        let hann = |i: usize| 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64 + 0.5) / n as f64).cos();
+        let mut g: Vec<C> = (0..n * n).map(|q| C::new((db[q] - med) * hann(q % n) * hann(q / n), 0.)).collect();
+        for row in g.chunks_exact_mut(n) {
+            fft.process(row);
+        }
+        let mut col = vec![C::default(); n];
+        for i in 0..n {
+            for j in 0..n {
+                col[j] = g[j * n + i];
+            }
+            fft.process(&mut col);
+            for j in 0..n {
+                g[j * n + i] = col[j];
             }
         }
-        let mut col = vec![C::default(); m];
-        let fft2 = |g: &mut Vec<C>, col: &mut Vec<C>, forward: bool| {
-            let plan = if forward { &f } else { &fi };
-            for row in g.chunks_exact_mut(m) {
-                plan.process(row);
-            }
-            for i in 0..m {
-                for j in 0..m {
-                    col[j] = g[j * m + i];
-                }
-                plan.process(col);
-                for j in 0..m {
-                    g[j * m + i] = col[j];
-                }
-            }
-        };
-        fft2(&mut g, &mut col, true);
-        // Doppler (cross-range) direction in east/north.
-        let d = [-axis[2 * k + 1], axis[2 * k]];
-        // Strip weight: 1 where the component is smooth along Doppler (and not the largest
-        // scales), falling to 0 away from the strip.
-        let weight = |i: usize, j: usize| {
-            let (kx, ky) = (freq(i), freq(j));
-            let kd = kx * d[0] + ky * d[1];
-            (-(kd * length).powi(2) / 2.).exp() * (1. - (-(kx.hypot(ky) * keep).powi(2) / 2.).exp())
-        };
-        // Locally smoothed power spectrum (5 x 5 bins, periodic).
-        let power: Vec<f64> = g.iter().map(|z| z.norm_sqr()).collect();
-        let mut smooth = vec![0.; m * m];
-        for j in 0..m {
-            for i in 0..m {
-                let mut s = 0.;
-                for dj in -2i64..=2 {
-                    for di in -2i64..=2 {
-                        let jj = (j as i64 + dj).rem_euclid(m as i64) as usize;
-                        let ii = (i as i64 + di).rem_euclid(m as i64) as usize;
-                        s += power[jj * m + ii];
-                    }
-                }
-                smooth[j * m + i] = s / 25.;
-            }
-        }
-        // Expected (surface) power per radial frequency bin: median over directions outside
-        // the strip.
-        let dk = 1. / (m as f64 * cell);
-        let nbins = m;
-        let mut rings: Vec<Vec<f64>> = vec![Vec::new(); nbins];
-        for j in 0..m {
-            for i in 0..m {
-                let (kx, ky) = (freq(i), freq(j));
-                if (kx * d[0] + ky * d[1]).abs() * length > 2. {
-                    let b = ((kx.hypot(ky) / dk).round() as usize).min(nbins - 1);
-                    rings[b].push(smooth[j * m + i]);
-                }
-            }
-        }
-        let expected: Vec<f64> = rings
-            .iter_mut()
-            .map(|r| {
-                if r.is_empty() {
-                    f64::INFINITY
-                } else {
-                    r.sort_by(f64::total_cmp);
-                    r[r.len() / 2]
-                }
-            })
-            .collect();
-        // Attenuate only the excess over the expected surface power inside the strip.
-        for j in 0..m {
-            for i in 0..m {
-                let w = weight(i, j);
-                if w < 1e-3 {
-                    continue;
-                }
-                let (kx, ky) = (freq(i), freq(j));
-                let b = ((kx.hypot(ky) / dk).round() as usize).min(nbins - 1);
-                let ratio = (expected[b] / smooth[j * m + i].max(1e-300)).min(1.);
-                g[j * m + i] *= 1. - w * (1. - ratio.sqrt());
-            }
-        }
-        fft2(&mut g, &mut col, false);
+        let pw: Vec<f64> = g.iter().map(|z| z.norm_sqr()).collect();
+        let mut ring = vec![(0., 0usize); n];
         for j in 0..n {
             for i in 0..n {
-                if img[j * n + i].is_finite() && img[j * n + i] > 0. {
-                    out[k * n * n + j * n + i] = 10f64.powf(g[j * m + i].re / (m * m) as f64 / 10.);
+                let r = freq(i).hypot(freq(j)).round() as usize;
+                if r < n {
+                    ring[r].0 += pw[j * n + i];
+                    ring[r].1 += 1;
                 }
+            }
+        }
+        let ring: Vec<f64> = ring.iter().map(|(s, c)| if *c > 0 { s / *c as f64 } else { 1. }).collect();
+        // Spectral line direction expected along the range axis (stripes along Doppler).
+        let expect = axis[2 * k + 1].atan2(axis[2 * k]);
+        let (mut best, mut best_score) = (expect, f64::MIN);
+        let steps = (2. * search / 0.25) as i64;
+        for st in 0..=steps {
+            let th = expect + (st as f64 * 0.25 - search).to_radians();
+            let (c, sn) = (th.cos(), th.sin());
+            let mut score = 0.;
+            let mut cnt = 0.;
+            for r in 4..(n / 3) {
+                for sign in [-1., 1.] {
+                    let (x, y) = (sign * r as f64 * c, sign * r as f64 * sn);
+                    let (i, j) = ((x.round() as i64).rem_euclid(n as i64) as usize, (y.round() as i64).rem_euclid(n as i64) as usize);
+                    score += pw[j * n + i] / ring[r];
+                    cnt += 1.;
+                }
+            }
+            if score / cnt > best_score {
+                best_score = score / cnt;
+                best = th;
+            }
+        }
+        // Stripes run perpendicular to the spectral line.
+        let line = [best.cos(), best.sin()];
+        let along = [-line[1], line[0]];
+        angles.push(along[1].atan2(along[0]).to_degrees().rem_euclid(180.));
+
+        // 2. Running median along the stripes.
+        let half = (0.5 * length / cell).round() as i64;
+        let mut dmed = vec![f64::NAN; n * n];
+        let mut buf = Vec::with_capacity((2 * half + 1) as usize);
+        for j in 0..n {
+            for i in 0..n {
+                buf.clear();
+                for t in -half..=half {
+                    if let Some(v) = bilinear(&db, n, i as f64 + t as f64 * along[0], j as f64 + t as f64 * along[1]) {
+                        buf.push(v);
+                    }
+                }
+                if buf.len() >= 5 {
+                    let mid = buf.len() / 2;
+                    buf.select_nth_unstable_by(mid, f64::total_cmp);
+                    dmed[j * n + i] = buf[mid];
+                }
+            }
+        }
+        let filled: Vec<f64> = dmed.iter().map(|v| if v.is_finite() { *v } else { med }).collect();
+        // Minus its running mean across the stripes.
+        let hw = (0.5 * width / cell).round() as i64;
+        let mut stripe = vec![0.; n * n];
+        for j in 0..n {
+            for i in 0..n {
+                let (mut s, mut c) = (0., 0.);
+                for t in -hw..=hw {
+                    if let Some(v) = bilinear(&filled, n, i as f64 + t as f64 * line[0], j as f64 + t as f64 * line[1]) {
+                        s += v;
+                        c += 1.;
+                    }
+                }
+                stripe[j * n + i] = filled[j * n + i] - s / c;
+            }
+        }
+        // 3. Subtract.
+        for q in 0..n * n {
+            if img[q].is_finite() && img[q] > 0. {
+                out[k * n * n + q] = 10f64.powf((db[q] - stripe[q]) / 10.);
             }
         }
     }
+    println!("stripe orientation per look (deg from east): {}", angles.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" "));
     let o = hdf5::File::create(&a[2])?;
     o.new_dataset::<f64>().shape((looks, n, n)).create("normalized_look_power")?.write_raw(&out)?;
     for name in ["east_km", "north_km", "centre_lon_lat_deg", "utc_look_start_end_s", "range_axis_east_north", "doppler_rate_rad_per_km_s", "range_delay_s_per_km"] {
@@ -161,7 +173,8 @@ fn main() -> Result<()> {
             text(&o, name, &at.read_scalar::<hdf5::types::VarLenUnicode>()?.to_string())?;
         }
     }
-    save_vec(&o, "doppler_notch_length_keep_km", &[length, keep])?;
-    text(&o, "filter", &format!("2-D Fourier notch on dB power: removes structure smoother than about {length} km along the look's Doppler (cross-range) axis, keeping scales above about {keep} km."))?;
+    save_vec(&o, "doppler_notch_length_keep_km", &[length, width])?;
+    save_vec(&o, "stripe_orientation_deg", &angles)?;
+    text(&o, "filter", &format!("Destriped: per look, stripes of one measured orientation estimated by a {length} km running median along them minus a {width} km running mean across them, subtracted in dB."))?;
     Ok(())
 }
