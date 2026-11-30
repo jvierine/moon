@@ -2,7 +2,8 @@
 //!
 //! autofocus-sharpness ROOT OUT_H5 [--phase PRIOR_H5] [--block-seconds B] [--lambda L]
 //!     [--iterations N] --region LON LAT EAST_KM NORTH_KM [--region ...]
-//!     [--half-km H] [--step-km S] [--time-offset S] [--delay-bias D]
+//!     [--half-km H] [--step-km S] [--time-offset S] [--delay-bias D] [--points POINTS_H5 ...]
+//! --points adds one region per point of a find-points file (patch centre plus offsets).
 //!
 //! One pass over the echoes backprojects every pulse exactly (CSPICE Chebyshev delay per pixel,
 //! LOLA surface, 64-tap fractional delay, full carrier phase, RF Jacobian filter) onto square
@@ -438,6 +439,14 @@ fn options() -> Result<Options> {
             "--time-offset" => { o.time_offset = num(i + 1)?; i += 2; }
             "--delay-bias" => { o.delay_bias = num(i + 1)?; i += 2; }
             "--step-km" => { o.step_km = num(i + 1)?; i += 2; }
+            "--points" => {
+                let h = hdf5::File::open(a.get(i + 1).ok_or_else(|| anyhow::anyhow!("--points FILE"))?)?;
+                let c = read_vec(&h, "centre_lon_lat_deg")?;
+                for (e, n) in read_vec(&h, "east_km")?.into_iter().zip(read_vec(&h, "north_km")?) {
+                    o.regions.push(Region { lon: c[0], lat: c[1], east: e, north: n });
+                }
+                i += 2;
+            }
             "--region" => {
                 o.regions.push(Region { lon: num(i + 1)?, lat: num(i + 2)?, east: num(i + 3)?, north: num(i + 4)? });
                 i += 5;
