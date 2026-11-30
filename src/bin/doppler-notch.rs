@@ -4,10 +4,12 @@
 //! doppler-notch PATCH_H5 OUT_H5 [--length-km L] [--keep-km K]
 //! Each look's dB image (unsupported cells filled with the median) is mirror-padded to twice
 //! its size and transformed. With d the cross-range (Doppler) axis of the look in the patch
-//! plane and k_d the spatial frequency along it (cycles/km), the spectrum is multiplied by
-//!   1 - exp(-(k_d L)^2 / 2) * (1 - exp(-(|k| K)^2 / 2)),
-//! removing components varying more slowly than about L km along Doppler, while keeping
-//! everything at scales longer than about K km in all directions (overall brightness).
+//! plane and k_d the spatial frequency along it (cycles/km), the strip of components varying
+//! more slowly than about L km along Doppler, w = exp(-(k_d L)^2 / 2) (1 - exp(-(|k| K)^2 / 2)),
+//! is only reduced where its locally smoothed power P exceeds the surface power expected at
+//! the same |k| (median over directions outside the strip): the gain is
+//! 1 - w (1 - min(1, sqrt(P_expected / P))). Surface structure that happens to run along
+//! Doppler, such as rims and shadows, keeps its expected power.
 //! The filtered dB image is converted back to linear power; unsupported cells stay NaN.
 use anyhow::{ensure, Result};
 use lunar_sar::{read_vec, save_vec, text};
@@ -77,13 +79,65 @@ fn main() -> Result<()> {
         fft2(&mut g, &mut col, true);
         // Doppler (cross-range) direction in east/north.
         let d = [-axis[2 * k + 1], axis[2 * k]];
+        // Strip weight: 1 where the component is smooth along Doppler (and not the largest
+        // scales), falling to 0 away from the strip.
+        let weight = |i: usize, j: usize| {
+            let (kx, ky) = (freq(i), freq(j));
+            let kd = kx * d[0] + ky * d[1];
+            (-(kd * length).powi(2) / 2.).exp() * (1. - (-(kx.hypot(ky) * keep).powi(2) / 2.).exp())
+        };
+        // Locally smoothed power spectrum (5 x 5 bins, periodic).
+        let power: Vec<f64> = g.iter().map(|z| z.norm_sqr()).collect();
+        let mut smooth = vec![0.; m * m];
+        for j in 0..m {
+            for i in 0..m {
+                let mut s = 0.;
+                for dj in -2i64..=2 {
+                    for di in -2i64..=2 {
+                        let jj = (j as i64 + dj).rem_euclid(m as i64) as usize;
+                        let ii = (i as i64 + di).rem_euclid(m as i64) as usize;
+                        s += power[jj * m + ii];
+                    }
+                }
+                smooth[j * m + i] = s / 25.;
+            }
+        }
+        // Expected (surface) power per radial frequency bin: median over directions outside
+        // the strip.
+        let dk = 1. / (m as f64 * cell);
+        let nbins = m;
+        let mut rings: Vec<Vec<f64>> = vec![Vec::new(); nbins];
         for j in 0..m {
             for i in 0..m {
                 let (kx, ky) = (freq(i), freq(j));
-                let kd = kx * d[0] + ky * d[1];
-                let kk = kx.hypot(ky);
-                let notch = (-(kd * length).powi(2) / 2.).exp() * (1. - (-(kk * keep).powi(2) / 2.).exp());
-                g[j * m + i] *= 1. - notch;
+                if (kx * d[0] + ky * d[1]).abs() * length > 2. {
+                    let b = ((kx.hypot(ky) / dk).round() as usize).min(nbins - 1);
+                    rings[b].push(smooth[j * m + i]);
+                }
+            }
+        }
+        let expected: Vec<f64> = rings
+            .iter_mut()
+            .map(|r| {
+                if r.is_empty() {
+                    f64::INFINITY
+                } else {
+                    r.sort_by(f64::total_cmp);
+                    r[r.len() / 2]
+                }
+            })
+            .collect();
+        // Attenuate only the excess over the expected surface power inside the strip.
+        for j in 0..m {
+            for i in 0..m {
+                let w = weight(i, j);
+                if w < 1e-3 {
+                    continue;
+                }
+                let (kx, ky) = (freq(i), freq(j));
+                let b = ((kx.hypot(ky) / dk).round() as usize).min(nbins - 1);
+                let ratio = (expected[b] / smooth[j * m + i].max(1e-300)).min(1.);
+                g[j * m + i] *= 1. - w * (1. - ratio.sqrt());
             }
         }
         fft2(&mut g, &mut col, false);
