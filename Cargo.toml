@@ -158,3 +158,8 @@ path = "src/bin/chip-report.rs"
 [[bin]]
 name = "make-centres"
 path = "src/bin/make-centres.rs"
+
+[[bin]]
+name = "plot-tec"
+path = "src/bin/plot-tec.rs"
+required-features = ["plot"]
