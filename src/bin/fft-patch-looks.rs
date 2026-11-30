@@ -1,0 +1,606 @@
+//! Patch imaging by centre-referenced motion compensation and a 2-D non-uniform FFT.
+//!
+//! fft-patch-looks ROOT --centre LON_DEG LAT_DEG [--law SCATTERING_LAW_H5] [--out DIR]
+//!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM]
+//!
+//! --simulate replaces the recorded echoes with a unit point scatterer on the LOLA surface at
+//! the given patch offset, synthesised with its own exact nonlinear delay and carrier phase
+//! (not the linearised model) at 2 Hz pulse spacing, and also writes the fine power around it.
+//!
+//! Every pulse is shifted and phase-rotated so that the exact nonlinear two-way delay and
+//! carrier phase of the patch centre (LOLA surface point) are removed. The residual delay of a
+//! surface point at offset dp from the centre is then linearised, dtau = g(t).dp, with g the
+//! centre's delay gradient. Each fast-time frequency sample of a pulse is a sample of the
+//! surface reflectivity spectrum at wavenumber k = 2 pi (fc + fd + f) g(t). Height is folded
+//! into the imaging plane per look (g_up ~ a g_east + b g_north), the samples are gridded with
+//! a Kaiser-Bessel NUFFT, and the image is read out at LOLA surface points on a fine grid whose
+//! power is averaged into 0.5 km cells. Weights, phase conventions, the RF Jacobian and the
+//! scattering normalization follow focus-patch-looks; the normalization uses the centre's
+//! incidence per pulse and a per-pixel incidence ratio at each look's mid-time.
+use anyhow::{ensure, Result};
+use lunar_sar::{
+    cheby::{eval, fit},
+    terrain::Terrain,
+    *,
+};
+use mpi::{collective::SystemOperation, traits::*};
+use num_complex::Complex64 as C;
+use rustfft::FftPlanner;
+use std::path::{Path, PathBuf};
+
+#[path = "patch_support/frame.rs"]
+#[allow(dead_code)]
+mod frame;
+#[path = "patch_support/nufft.rs"]
+mod nufft;
+#[path = "patch_support/scatter.rs"]
+#[allow(dead_code)]
+mod scatter;
+use frame::Frame;
+
+const R: f64 = 1737.4;
+const FC: f64 = 440e6;
+const FS: f64 = 4e6;
+const IPP: f64 = 0.062;
+const LOOKS: usize = 15;
+const CELLS: usize = 240;
+const CELL_KM: f64 = 0.5;
+const STEP_KM: f64 = 1.0; // finite-difference step for the delay gradient
+
+type V = [f64; 3];
+fn dot(a: V, b: V) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn add(a: V, b: V, s: f64) -> V {
+    [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]]
+}
+
+struct Options {
+    centre: (f64, f64),
+    law: Option<PathBuf>,
+    out: Option<PathBuf>,
+    name: Option<String>,
+    sub: usize,
+    simulate: Option<(f64, f64)>,
+}
+
+/// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
+struct Geometry {
+    coef: Vec<[Vec<f64>; 5]>,
+}
+impl Geometry {
+    fn at(&self, t: f64) -> (f64, V, f64) {
+        let block = ((t / 600.) as usize).min(self.coef.len() - 1);
+        let x = ((t - 600. * block as f64 - 300.) / 300.).clamp(-1., 1.);
+        let c = &self.coef[block];
+        (eval(&c[0], x), [eval(&c[1], x), eval(&c[2], x), eval(&c[3], x)], eval(&c[4], x))
+    }
+}
+
+/// Per-look imaging plane: height fold, rotation, wavenumber offset and grid.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    a: f64,
+    b: f64,
+    xh: [f64; 2],
+    yh: [f64; 2],
+    k0: f64,
+    dx: f64,
+    dy: f64,
+    xc: f64,
+    yc: f64,
+    nx: usize,
+    ny: usize,
+    fold_phase_rms: f64,
+}
+impl Look {
+    fn plane(&self, d: V) -> (f64, f64) {
+        let (e, n) = (d[0] + self.a * d[2], d[1] + self.b * d[2]);
+        (e * self.xh[0] + n * self.xh[1], e * self.yh[0] + n * self.yh[1])
+    }
+}
+
+fn hann(t: f64, look: usize) -> f64 {
+    let age = t - look as f64 * 900.;
+    if (0. ..=1800.).contains(&age) {
+        0.5 - 0.5 * (std::f64::consts::TAU * age / 1800.).cos()
+    } else {
+        0.
+    }
+}
+
+/// Twofold band-limited upsampling of an nx x ny complex image by zero padding its spectrum.
+fn upsample(img: &[C], nx: usize, ny: usize) -> Vec<C> {
+    let (mx, my) = (2 * nx, 2 * ny);
+    let mut planner = FftPlanner::<f64>::new();
+    let mut g = img.to_vec();
+    let fx = planner.plan_fft_forward(nx);
+    for row in g.chunks_exact_mut(nx) {
+        fx.process(row);
+    }
+    let fy = planner.plan_fft_forward(ny);
+    let mut col = vec![C::default(); ny];
+    for x in 0..nx {
+        for y in 0..ny {
+            col[y] = g[y * nx + x];
+        }
+        fy.process(&mut col);
+        for y in 0..ny {
+            g[y * nx + x] = col[y];
+        }
+    }
+    let mut big = vec![C::default(); mx * my];
+    let fold = |i: usize, n: usize, m: usize| if i < n / 2 { i } else { i + m - n };
+    for y in 0..ny {
+        for x in 0..nx {
+            big[fold(y, ny, my) * mx + fold(x, nx, mx)] = g[y * nx + x] / (nx * ny) as f64;
+        }
+    }
+    let ix = planner.plan_fft_inverse(mx);
+    for row in big.chunks_exact_mut(mx) {
+        ix.process(row);
+    }
+    let iy = planner.plan_fft_inverse(my);
+    let mut col = vec![C::default(); my];
+    for x in 0..mx {
+        for y in 0..my {
+            col[y] = big[y * mx + x];
+        }
+        iy.process(&mut col);
+        for y in 0..my {
+            big[y * mx + x] = col[y];
+        }
+    }
+    big
+}
+
+fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> Result<()> {
+    let t_start = std::time::Instant::now();
+    let rank0 = world.rank() == 0;
+    let epoch = chrono::DateTime::parse_from_rfc3339("2026-11-27T16:51:58.952250Z")?.timestamp_micros() as f64 * 1e-6;
+    let g5 = hdf5::File::open(root.join("sector-states.h5"))?;
+    let raw = read_vec(&g5, "frames")?;
+    ensure!(raw.len() == 24 * 13 * 36);
+    let mids = read_vec(&g5, "mid_frames")?;
+    let mid_frames: Vec<Frame> = mids.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
+    let (lon, lat) = (o.centre.0.to_radians().rem_euclid(std::f64::consts::TAU), o.centre.1.to_radians());
+    let up = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+    let east = [-lon.sin(), lon.cos(), 0.];
+    let north = [-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos()];
+    let dem_dir = std::env::var_os("LOLA_DEM_DIR").ok_or_else(|| anyhow::anyhow!("LOLA_DEM_DIR is required"))?;
+    let terrain = Terrain::open(Path::new(&dem_dir))?;
+    let p0 = terrain.point(up.map(|u| R * u));
+    let on_surface = |x: f64, y: f64| -> V {
+        let radius = x.hypot(y);
+        let theta = radius / R;
+        let scale = if radius > 0. { R * theta.sin() / radius } else { 1. };
+        terrain.point([0, 1, 2].map(|k| R * theta.cos() * up[k] + scale * (x * east[k] + y * north[k])))
+    };
+    // Exact delay history of a simulated scatterer, fitted per block like the centre.
+    let target = o.simulate.map(|(x, y)| on_surface(x, y));
+    let target_delay: Vec<Vec<f64>> = match target {
+        Some(p) => raw
+            .chunks_exact(13 * 36)
+            .map(|block| fit(&block.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }.delay(p)).collect::<Vec<_>>()))
+            .collect(),
+        None => Vec::new(),
+    };
+
+    // Centre delay, gradient and incidence per 10-minute block, fitted on every rank.
+    let basis = [east, north, up];
+    let coef: Vec<[Vec<f64>; 5]> = raw
+        .chunks_exact(13 * 36)
+        .map(|block| {
+            let frames: Vec<Frame> = block.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
+            let tau: Vec<f64> = frames.iter().map(|f| f.delay(p0)).collect();
+            let grad = |axis: usize| -> Vec<f64> {
+                frames
+                    .iter()
+                    .map(|f| (f.delay(add(p0, basis[axis], STEP_KM)) - f.delay(add(p0, basis[axis], -STEP_KM))) / (2. * STEP_KM))
+                    .collect()
+            };
+            let mu: Vec<f64> = frames.iter().map(|f| f.incidence_cos(p0)).collect();
+            [fit(&tau), fit(&grad(0)), fit(&grad(1)), fit(&grad(2)), fit(&mu)]
+        })
+        .collect();
+    let geo = Geometry { coef };
+
+    // Per-look imaging plane from the gradient history inside each Hann window.
+    let mut looks = [Look::default(); LOOKS];
+    for (k, lk) in looks.iter_mut().enumerate() {
+        let ts: Vec<f64> = (0..=360).map(|i| 900. * k as f64 + 5. * i as f64).collect();
+        let gs: Vec<(f64, V)> = ts.iter().map(|&t| (hann(t, k), geo.at(t).1)).collect();
+        let (mut s11, mut s12, mut s22, mut r1, mut r2, mut me, mut mn, mut sw) = (0., 0., 0., 0., 0., 0., 0., 0.);
+        for &(w, g) in &gs {
+            s11 += w * g[0] * g[0];
+            s12 += w * g[0] * g[1];
+            s22 += w * g[1] * g[1];
+            r1 += w * g[0] * g[2];
+            r2 += w * g[1] * g[2];
+            me += w * g[0];
+            mn += w * g[1];
+            sw += w;
+        }
+        let det = s11 * s22 - s12 * s12;
+        ensure!(det.abs() > 0., "degenerate gradient history in look {k}");
+        lk.a = (r1 * s22 - r2 * s12) / det;
+        lk.b = (s11 * r2 - s12 * r1) / det;
+        let (me, mn) = (me / sw, mn / sw);
+        let m = me.hypot(mn);
+        lk.xh = [me / m, mn / m];
+        lk.yh = [-lk.xh[1], lk.xh[0]];
+        lk.k0 = std::f64::consts::TAU * FC * m;
+        let (mut kx, mut ky, mut res) = (0f64, 0f64, 0f64);
+        for &(w, g) in &gs {
+            for f in [FC - 0.5 * FS, FC + 0.5 * FS] {
+                let s = std::f64::consts::TAU * f;
+                kx = kx.max((s * (g[0] * lk.xh[0] + g[1] * lk.xh[1]) - lk.k0).abs());
+                ky = ky.max((s * (g[0] * lk.yh[0] + g[1] * lk.yh[1])).abs());
+            }
+            // Phase error of the height fold for a 10 km height offset.
+            let r = std::f64::consts::TAU * FC * (g[2] - lk.a * g[0] - lk.b * g[1]) * 10.;
+            res += w * r * r;
+        }
+        lk.fold_phase_rms = (res / sw).sqrt();
+        lk.dx = std::f64::consts::PI / (1.02 * kx);
+        lk.dy = (std::f64::consts::PI / (1.02 * ky)).min(2.0);
+    }
+
+    // Fine LOLA surface samples on the codex-compatible 0.5/sub km grid (root only).
+    let side = CELLS * o.sub;
+    let fine = CELL_KM / o.sub as f64;
+    let axis: Vec<f64> = (0..side).map(|i| -0.5 * CELLS as f64 * CELL_KM + (i as f64 + 0.5) * fine).collect();
+    let mut offsets: Vec<V> = Vec::new();
+    let mut surface: Vec<V> = Vec::new();
+    let mut bbox = vec![0f64; 4 * LOOKS];
+    let mut span = [0f64; 1];
+    if rank0 {
+        offsets.reserve(side * side);
+        surface.reserve(side * side);
+        for &y in &axis {
+            for &x in &axis {
+                let p = on_surface(x, y);
+                let d = [p[0] - p0[0], p[1] - p0[1], p[2] - p0[2]];
+                offsets.push([dot(d, east), dot(d, north), dot(d, up)]);
+                surface.push(p);
+            }
+        }
+        for (k, lk) in looks.iter().enumerate() {
+            let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+            for d in &offsets {
+                let (x, y) = lk.plane(*d);
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+            bbox[4 * k..4 * k + 4].copy_from_slice(&[x0, x1, y0, y1]);
+        }
+        // Largest residual delay over the patch, to size the fast-time window.
+        for t in (0..=2880).map(|i| 5. * i as f64) {
+            let g = geo.at(t).1;
+            for d in [offsets[0], offsets[side - 1], offsets[side * (side - 1)], offsets[side * side - 1]] {
+                span[0] = span[0].max(dot(g, d).abs());
+            }
+        }
+        for d in &offsets {
+            span[0] = span[0].max(dot(geo.at(7200.).1, *d).abs());
+        }
+    }
+    world.process_at_rank(0).broadcast_into(&mut bbox[..]);
+    world.process_at_rank(0).broadcast_into(&mut span[..]);
+    for (k, lk) in looks.iter_mut().enumerate() {
+        let b = &bbox[4 * k..4 * k + 4];
+        lk.xc = 0.5 * (b[0] + b[1]);
+        lk.yc = 0.5 * (b[2] + b[3]);
+        lk.nx = (((b[1] - b[0]) / lk.dx).ceil() as usize + 16).next_multiple_of(2);
+        lk.ny = (((b[3] - b[2]) / lk.dy).ceil() as usize + 16).next_multiple_of(2);
+    }
+    let nw = (2. * (1.2 * span[0] * FS + 96.)).ceil() as usize;
+    let nw = nw.next_power_of_two();
+    let grid_bytes: usize = looks.iter().map(|l| 4 * l.nx * l.ny * 8).sum();
+    if rank0 {
+        println!("fast-time window {nw} samples; residual delay span {:.1} us; grids {:.0} MB per rank", span[0] * 1e6, grid_bytes as f64 / 1e6);
+        for (k, l) in looks.iter().enumerate() {
+            println!(
+                "look {:2}: grid {}x{} at {:.1} m x {:.1} m; fold a={:+.4} b={:+.4}; fold phase rms at 10 km height {:.3} rad",
+                k + 1, l.nx, l.ny, 1e3 * l.dx, 1e3 * l.dy, l.a, l.b, l.fold_phase_rms
+            );
+        }
+    }
+    ensure!(grid_bytes < 3_000_000_000, "grids would need {} MB per rank", grid_bytes / 1_000_000);
+
+    // Scattering-law gains and station elevation, as in focus-patch-looks.
+    let law_path = o.law.clone().unwrap_or_else(|| root.join("scattering-law.h5"));
+    let law = read_vec(&hdf5::File::open(&law_path)?, "parameters")?;
+    ensure!(law.len() == 90);
+    let reference = scatter::law(45., &law);
+    let gains: Vec<f64> = (0..=9000).map(|i| (reference / scatter::law(i as f64 / 100., &law)).sqrt()).collect();
+    let gain = |mu: f64| {
+        let angle = mu.clamp(0., 1.).acos().to_degrees() * 100.;
+        let gi = (angle.floor() as usize).min(8999);
+        gains[gi] + (angle - gi as f64) * (gains[gi + 1] - gains[gi])
+    };
+    let inventory: Vec<Entry> = serde_json::from_slice(&std::fs::read(root.join("inventory-rust.json"))?)?;
+    let mut pointing: Vec<_> = inventory.iter().flat_map(|e| [(e.first.utc, e.first.el), (e.last.utc, e.last.el)]).collect();
+    pointing.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pointing.dedup_by(|a, b| a.0 == b.0);
+
+    let mut grids: Vec<nufft::Grid> = looks.iter().map(|l| nufft::Grid::new(l.nx, l.ny, l.dx, l.dy)).collect();
+    let mut wsum = vec![0f64; LOOKS];
+    let mut planner = FftPlanner::new();
+    let fwd = planner.plan_fft_forward(nw);
+    let mut win = vec![C::default(); nw];
+    let freqs: Vec<f64> = (0..nw).map(|k| if k < nw / 2 { k as f64 } else { k as f64 - nw as f64 } * FS / nw as f64).collect();
+    let t_read = std::time::Instant::now();
+    let mut used = 0usize;
+    let shards: Vec<usize> = if target.is_some() {
+        vec![world.rank() as usize]
+    } else {
+        (world.rank() as usize..128).step_by(world.size() as usize).collect()
+    };
+    for shard in shards {
+        let (time, gate, fd, ns, voltage) = if target.is_some() {
+            // Synthetic 2 Hz pulses interleaved across ranks; the gate centres the patch.
+            let ns = 72000usize;
+            let time: Vec<f64> = (0..28800).skip(world.rank() as usize).step_by(world.size() as usize).map(|i| epoch + 0.5 * i as f64 + 0.25).collect();
+            let gate: Vec<f64> = time.iter().map(|&u| geo.at(u - epoch).0.rem_euclid(IPP) - 0.5 * ns as f64 / FS).collect();
+            (time.clone(), gate, vec![0.; time.len()], ns, Vec::new())
+        } else {
+            let h = hdf5::File::open(root.join(format!("experiment-1652-2100/echoes/rank-{shard:03}.h5")))?;
+            ensure!((read_vec(&h, "sample_rate_hz")?[0] - FS).abs() < 1.);
+            ensure!((read_vec(&h, "carrier_hz")?[0] - FC).abs() < 1.);
+            let ds = h.dataset("complex_echo")?;
+            let ns = ds.shape()[1];
+            (read_vec(&h, "utc_s")?, read_vec(&h, "gate_start_s")?, read_vec(&h, "removed_doppler_hz")?, ns, ds.read_raw::<f32>()?)
+        };
+        for (i, &utc) in time.iter().enumerate() {
+            let t = utc - epoch;
+            if !(0. ..14400.).contains(&t) {
+                continue;
+            }
+            let (tau0, g, mu0) = geo.at(t);
+            if mu0 <= 0. {
+                continue;
+            }
+            let pk = pointing.partition_point(|v| v.0 <= utc).saturating_sub(1).min(pointing.len() - 2);
+            let frac = ((utc - pointing[pk].0) / (pointing[pk + 1].0 - pointing[pk].0)).clamp(0., 1.);
+            let el = (pointing[pk].1 + frac * (pointing[pk + 1].1 - pointing[pk].1)).to_radians();
+            ensure!(el.sin() > 0., "nonvisible station elevation");
+            let amp0 = el.sin().powf(-1.37) * gain(mu0);
+            let delay0 = tau0.rem_euclid(IPP);
+            let n0 = (delay0 - gate[i]) * FS;
+            let start = n0.round() as i64 - (nw / 2) as i64;
+            if target.is_some() {
+                // Band-limited unit echo at the scatterer's exact delay and carrier phase.
+                let block = ((t / 600.) as usize).min(target_delay.len() - 1);
+                let tau = eval(&target_delay[block], ((t - 600. * block as f64 - 300.) / 300.).clamp(-1., 1.));
+                let delay = tau.rem_euclid(IPP);
+                let np = (delay - gate[i]) * FS;
+                let phase = -std::f64::consts::TAU * (FC * (tau - 2.4) + fd[i] * delay).rem_euclid(1.);
+                for (m, z) in win.iter_mut().enumerate() {
+                    let u = (start + m as i64) as f64 - np;
+                    let sinc = if u.abs() < 1e-9 { 1. } else { (std::f64::consts::PI * u).sin() / (std::f64::consts::PI * u) };
+                    *z = C::from_polar(sinc, phase);
+                }
+            } else {
+                let row = &voltage[i * ns * 2..(i + 1) * ns * 2];
+                for (m, z) in win.iter_mut().enumerate() {
+                    let n = start + m as i64;
+                    *z = if (0..ns as i64).contains(&n) {
+                        let n = n as usize;
+                        C::new(row[2 * n] as f64, row[2 * n + 1] as f64)
+                    } else {
+                        C::default()
+                    };
+                }
+            }
+            fwd.process(&mut win);
+            let phi0 = std::f64::consts::TAU * (FC * (tau0 - 2.4) + fd[i] * delay0).rem_euclid(1.);
+            let shift = (start as f64 - n0) / FS;
+            let latest = (t / 900.) as usize;
+            for look in latest.saturating_sub(1)..=latest.min(LOOKS - 1) {
+                let w = hann(t, look);
+                if w <= 0. {
+                    continue;
+                }
+                wsum[look] += w * w;
+                let lk = looks[look];
+                let (gx, gy) = (g[0] * lk.xh[0] + g[1] * lk.xh[1], g[0] * lk.yh[0] + g[1] * lk.yh[1]);
+                let grid = &mut grids[look];
+                let scale = w * amp0 / nw as f64;
+                for (k, z) in win.iter().enumerate() {
+                    let f = freqs[k];
+                    let rf = FC + fd[i] + f;
+                    let s = std::f64::consts::TAU * rf;
+                    let (kx, ky) = (s * gx - lk.k0, s * gy);
+                    // Centre the window on the reference delay, apply the RF Jacobian, remove the
+                    // reference carrier phase and move the image origin to the grid centre.
+                    let phase = phi0 - std::f64::consts::TAU * f * shift + kx * lk.xc + ky * lk.yc;
+                    let c = *z * C::from_polar(scale * (1. + (f + fd[i]) / FC), phase);
+                    grid.add(kx, ky, c);
+                }
+            }
+            used += 1;
+        }
+    }
+    let mut total_used = 0usize;
+    world.all_reduce_into(&used, &mut total_used, SystemOperation::sum());
+    let mut wtotal = vec![0f64; LOOKS];
+    world.all_reduce_into(&wsum[..], &mut wtotal[..], SystemOperation::sum());
+    if rank0 {
+        println!("{total_used} pulses gridded in {:.0} s", t_read.elapsed().as_secs_f64());
+    }
+
+    let mut power = vec![f64::NAN; LOOKS * CELLS * CELLS];
+    let half_box = 120usize; // fine samples either side of a simulated target
+    let mut psf: Vec<f64> = Vec::new();
+    let mut layover = vec![0f64; 2 * LOOKS];
+    for (k, lk) in looks.iter().enumerate() {
+        let mut sum = vec![0f32; grids[k].as_f32().len()];
+        world.all_reduce_into(grids[k].as_f32(), &mut sum[..], SystemOperation::sum());
+        if !rank0 {
+            continue;
+        }
+        grids[k].as_f32_mut().copy_from_slice(&sum);
+        drop(sum);
+        let img = upsample(&grids[k].image(), lk.nx, lk.ny);
+        let (mx, my) = (2 * lk.nx, 2 * lk.ny);
+        let tm = 900. * k as f64 + 900.;
+        let (_, _, mu0) = geo.at(tm);
+        let g0 = gain(mu0);
+        let view = &mid_frames[((tm / 600.) as usize).min(mid_frames.len() - 1)];
+        let mut fine_power = vec![f64::NAN; side * side];
+        for (idx, d) in offsets.iter().enumerate() {
+            let mu = view.incidence_cos(surface[idx]);
+            if mu <= 0. {
+                continue;
+            }
+            let (x, y) = lk.plane(*d);
+            let u = (x - lk.xc) / (0.5 * lk.dx) + lk.nx as f64;
+            let v = (y - lk.yc) / (0.5 * lk.dy) + lk.ny as f64;
+            let (i0, j0) = (u.floor(), v.floor());
+            if i0 < 0. || j0 < 0. || i0 as usize + 1 >= mx || j0 as usize + 1 >= my {
+                continue;
+            }
+            let (fu, fv) = (u - i0, v - j0);
+            let (i0, j0) = (i0 as usize, j0 as usize);
+            let z = img[j0 * mx + i0] * ((1. - fu) * (1. - fv))
+                + img[j0 * mx + i0 + 1] * (fu * (1. - fv))
+                + img[(j0 + 1) * mx + i0] * ((1. - fu) * fv)
+                + img[(j0 + 1) * mx + i0 + 1] * (fu * fv);
+            let ratio = gain(mu) / g0;
+            fine_power[idx] = z.norm_sqr() / wtotal[k] * ratio * ratio;
+        }
+        if let Some((sx, sy)) = o.simulate {
+            let ci = ((sx - axis[0]) / fine).round() as i64;
+            let cj = ((sy - axis[0]) / fine).round() as i64;
+            for j in cj - half_box as i64..=cj + half_box as i64 {
+                for i in ci - half_box as i64..=ci + half_box as i64 {
+                    let inside = (0..side as i64).contains(&i) && (0..side as i64).contains(&j);
+                    psf.push(if inside { fine_power[j as usize * side + i as usize] } else { f64::NAN });
+                }
+            }
+        }
+        for cy in 0..CELLS {
+            for cx in 0..CELLS {
+                let mut acc = 0.;
+                let mut ok = true;
+                for sy in 0..o.sub {
+                    for sx in 0..o.sub {
+                        let p = fine_power[(cy * o.sub + sy) * side + cx * o.sub + sx];
+                        ok &= p.is_finite();
+                        acc += p;
+                    }
+                }
+                if ok {
+                    power[(k * CELLS + cy) * CELLS + cx] = acc / (o.sub * o.sub) as f64;
+                }
+            }
+        }
+        layover[2 * k] = lk.a;
+        layover[2 * k + 1] = lk.b;
+    }
+
+    if rank0 {
+        let dir = o.out.clone().unwrap_or_else(|| root.join("moon-ldem-fft-patch-looks"));
+        let stem = o.name.clone().unwrap_or_else(|| format!("patch-{:.2}-{:.2}", o.centre.0, o.centre.1));
+        std::fs::create_dir_all(&dir)?;
+        let temp = dir.join(format!("{stem}.tmp.h5"));
+        let out = hdf5::File::create(&temp)?;
+        out.new_dataset::<f64>().shape((LOOKS, CELLS, CELLS)).create("normalized_look_power")?.write_raw(&power)?;
+        let cells: Vec<f64> = (0..CELLS).map(|i| -0.5 * CELLS as f64 * CELL_KM + (i as f64 + 0.5) * CELL_KM).collect();
+        save_vec(&out, "east_km", &cells)?;
+        save_vec(&out, "north_km", &cells)?;
+        save_vec(&out, "centre_lon_lat_deg", &[lon.to_degrees(), lat.to_degrees()])?;
+        let utc: Vec<f64> = (0..LOOKS).flat_map(|k| [epoch + 900. * k as f64, epoch + 900. * k as f64 + 1800.]).collect();
+        save_vec(&out, "utc_look_start_end_s", &utc)?;
+        save_vec(&out, "height_fold_a_b", &layover)?;
+        save_vec(&out, "grid_spacing_km", &looks.iter().flat_map(|l| [l.dx, l.dy]).collect::<Vec<_>>())?;
+        save_vec(&out, "range_axis_east_north", &looks.iter().flat_map(|l| l.xh).collect::<Vec<_>>())?;
+        save_vec(&out, "fold_phase_rms_rad_at_10km", &looks.iter().map(|l| l.fold_phase_rms).collect::<Vec<_>>())?;
+        save_vec(&out, "scattering_law_parameters", &law)?;
+        if let Some((sx, sy)) = o.simulate {
+            let w = 2 * half_box + 1;
+            out.new_dataset::<f64>().shape((LOOKS, w, w)).create("simulated_fine_power")?.write_raw(&psf)?;
+            save_vec(&out, "simulated_target_east_north_km", &[sx, sy])?;
+            save_vec(&out, "simulated_fine_spacing_km", &[fine])?;
+            text(&out, "simulation", "Unit point scatterer synthesised with its own exact delay and carrier phase; fine power is centred on the nominal target sample.")?;
+        }
+        text(&out, "surface_model", "Bilinearly interpolated LOLA LDEM_64 radial surface in Moon_ME (DE440 ME421-aligned frame)")?;
+        text(&out, "terrain_label", &terrain_label(&dem_dir))?;
+        text(&out, "power_pooling", &format!("Each 500 m square averages {} image samples spaced 500/{} m in linear power within its own look. Cells require support at all samples.", o.sub * o.sub, o.sub))?;
+        text(&out, "processing", "Centre-referenced motion compensation: each pulse is shifted and phase-rotated to remove the exact CSPICE two-way delay and carrier phase of the LOLA patch-centre point. Residual delays are linearised in the 3-D offset from the centre; height is folded into the imaging plane per look by a least-squares fit of the up-gradient to the east/north gradients. Samples at k = 2 pi (fc + fd + f) g(t) are gridded with a Kaiser-Bessel NUFFT (oversampling 2, width 6), imaged, upsampled twofold and bilinearly read out at LOLA surface points. Full 4 MHz inverse-filtered echoes with the positive RF radial weighting, Hann 30-minute looks with 50 percent overlap, no temporal averaging. Scattering normalization uses the centre incidence per pulse and a per-pixel incidence ratio at each look's mid-time. Image sampling is not a resolution claim.")?;
+        text(&out, "scattering_law_source", &law_path.to_string_lossy())?;
+        drop(out);
+        std::fs::rename(&temp, dir.join(format!("{stem}.h5")))?;
+        println!("total {:.0} s", t_start.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
+fn terrain_label(dir: &std::ffi::OsStr) -> String {
+    std::fs::read_to_string(Path::new(dir).join("ldem_64.lbl")).unwrap_or_default()
+}
+
+fn options() -> Result<Options> {
+    let a: Vec<String> = std::env::args().skip(2).collect();
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None };
+    let mut i = 0;
+    let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
+    while i < a.len() {
+        match a[i].as_str() {
+            "--centre" => {
+                let lon: f64 = value(i)?.parse()?;
+                let lat: f64 = a.get(i + 2).ok_or_else(|| anyhow::anyhow!("--centre LON LAT"))?.parse()?;
+                o.centre = (lon, lat);
+                i += 2;
+            }
+            "--law" => {
+                o.law = Some(value(i)?.into());
+                i += 1;
+            }
+            "--out" => {
+                o.out = Some(value(i)?.into());
+                i += 1;
+            }
+            "--name" => {
+                o.name = Some(value(i)?);
+                i += 1;
+            }
+            "--sub" => {
+                o.sub = value(i)?.parse()?;
+                ensure!(o.sub >= 1);
+                i += 1;
+            }
+            "--simulate" => {
+                let e: f64 = value(i)?.parse()?;
+                let n: f64 = a.get(i + 2).ok_or_else(|| anyhow::anyhow!("--simulate E N"))?.parse()?;
+                o.simulate = Some((e, n));
+                i += 2;
+            }
+            v => anyhow::bail!("unrecognised argument {v}"),
+        }
+        i += 1;
+    }
+    ensure!(o.centre.0.is_finite() && o.centre.1.is_finite(), "--centre LON LAT is required");
+    Ok(o)
+}
+
+fn main() -> Result<()> {
+    let mpi = mpi::initialize().unwrap();
+    let world = mpi.world();
+    let root = std::env::args_os().nth(1).ok_or_else(|| anyhow::anyhow!("missing product root"))?;
+    let o = match options() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e:#}");
+            world.abort(2);
+        }
+    };
+    if let Err(e) = run(Path::new(&root), &world, &o) {
+        eprintln!("rank {}: {e:#}", world.rank());
+        world.abort(1);
+    }
+    Ok(())
+}

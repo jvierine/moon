@@ -77,3 +77,8 @@ required-features = ["plot"]
 [[bin]]
 name = "stitch-full500-partial"
 path = "src/bin/stitch-full500-partial.rs"
+
+[[bin]]
+name = "fft-patch-looks"
+path = "src/bin/fft-patch-looks.rs"
+required-features = ["mpi"]
