@@ -98,3 +98,8 @@ path = "src/bin/look-drift.rs"
 [[bin]]
 name = "phase-from-drift"
 path = "src/bin/phase-from-drift.rs"
+
+[[bin]]
+name = "plot-doppler-errors"
+path = "src/bin/plot-doppler-errors.rs"
+required-features = ["plot"]
