@@ -43,13 +43,13 @@ fn main() -> Result<()> {
     let corr = |x: &[f64], dx: i64, dy: i64| -> f64 {
         let (mut c, mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0., 0., 0., 0., 0., 0.);
         for j in 20..n as i64 - 20 {
-            let y = east[j as usize];
-            if y < window[2] || y > window[3] {
+            let yc = east[j as usize];
+            if yc < window[2] || yc > window[3] {
                 continue;
             }
             for i in 20..n as i64 - 20 {
-                let x = east[i as usize];
-                if x < window[0] || x > window[1] {
+                let xc = east[i as usize];
+                if xc < window[0] || xc > window[1] {
                     continue;
                 }
                 let u = x[((j + dy) * n as i64 + i + dx) as usize];
