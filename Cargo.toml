@@ -125,3 +125,7 @@ path = "src/bin/register-lroc.rs"
 name = "plot-lroc"
 path = "src/bin/plot-lroc.rs"
 required-features = ["plot"]
+
+[[bin]]
+name = "bias-from-lroc"
+path = "src/bin/bias-from-lroc.rs"
