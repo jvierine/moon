@@ -10,10 +10,10 @@ lock=/gpfs/pub/data_other/juha/moon/20261127/claude-fft/locked
 export PATH=/opt/slurm/slurm-22.05.11/bin:$PATH
 mkdir -p "$out"
 srun -n1 -c8 --mem=16G -t 20 -J claude-build bash -c "source scripts/env-sanya.sh; cargo build --release --features mpi --bin fft-patch-looks --bin fit-bias-model --bin register-lroc 2>&1 | tail -1"
-for s in "tycho -11.36 -43.31 64" "plato -9.38 51.62 64" "pythagoras -62.99 63.68 64" "schiller-zucchius -44.7 -55.7 32"; do
+for s in "tycho Tycho -11.36 -43.31 64" "plato Plato -9.38 51.62 64" "pythagoras Pythagoras -62.99 63.68 64" "schiller-zucchius Schiller-Zucchius -44.7 -55.7 32"; do
   set -- $s
-  NO_RENDER=1 sbatch --wait --ntasks=$4 --mem=200G -J claude-dt -o "$out/$1.log" \
-    scripts/slurm-fft-patch.sh $root "$out" $1 $2 $3 $law --time-offset "$dt" > /dev/null
+  PATCH_TITLE=$2 sbatch --wait --ntasks=$5 --mem=200G -J claude-dt -o "$out/$1.log" \
+    scripts/slurm-fft-patch.sh $root "$out" $1 $3 $4 $law --time-offset "$dt" > /dev/null
 done
 args=""
 for n in tycho plato pythagoras schiller-zucchius; do args="$args $out/$n.h5=$out/$n-shifts.h5"; done
