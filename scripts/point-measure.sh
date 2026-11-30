@@ -3,6 +3,7 @@
 # Usage (login node): scripts/point-measure.sh OUT PHASE_H5 [extra fft-patch-looks options]
 set -euo pipefail
 out=${1:?}; phase=${2:?}; shift 2
+extra=("$@")
 root=/gpfs/pub/data_other/juha/lunar-20261127
 law=/gpfs/pub/data_other/juha/moon/20261127/claude-tycho/inputs/scattering-law.h5
 ref=/gpfs/pub/data_other/juha/moon/20261127/claude-fft/corrected/final
@@ -14,6 +15,6 @@ srun -n1 -c8 --mem=16G -t 20 -J claude-build bash -c "source scripts/env-sanya.s
 for s in "plato -9.38 51.62" "pythagoras -62.99 63.68"; do
   set -- $s
   NO_RENDER=1 sbatch --wait --ntasks=64 --mem=200G -J claude-chips -o "$out/$1.log" scripts/slurm-fft-patch.sh $root "$out" $1 $2 $3 $law \
-    --time-offset -0.5 --delay-bias 8.3e-6 --phase "$phase" --chips "$out/$1-points.h5" "$@" > /dev/null
+    --time-offset -0.5 --delay-bias 8.3e-6 --phase "$phase" --chips "$out/$1-points.h5" "${extra[@]}" > /dev/null
 done
 srun -n1 -c4 --mem=8G -t 20 -J claude-chiprep bash -c "source scripts/env-sanya.sh; for n in plato pythagoras; do echo == \$n; target/release/chip-report $out/\$n.h5; done"
