@@ -176,3 +176,8 @@ path = "src/bin/mosaic.rs"
 name = "plot-map"
 path = "src/bin/plot-map.rs"
 required-features = ["plot"]
+
+[[bin]]
+name = "plot-patch-mean"
+path = "src/bin/plot-patch-mean.rs"
+required-features = ["plot"]
