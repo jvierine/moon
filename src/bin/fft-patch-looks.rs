@@ -191,6 +191,9 @@ struct Patch {
     wsum: Vec<f64>,
     target_delay: Vec<Vec<f64>>,
     owner: i32,
+    bbox: Vec<f64>,
+    span: f64,
+    wtotal: Vec<f64>,
 }
 
 /// Geometry, imaging planes, LOLA sample points (root) and empty grids for one patch centre.
@@ -203,7 +206,7 @@ fn setup_patch(
     name: String,
     world: &mpi::topology::SimpleCommunicator,
     axis: &[f64],
-    verbose: bool,
+    _verbose: bool,
     owner: i32,
 ) -> Result<Patch> {
     // The owner rank holds the LOLA sample points and later forms and writes the image.
@@ -338,33 +341,8 @@ fn setup_patch(
             span[0] = span[0].max(dot(geo.at(7200.).1, *d).abs());
         }
     }
-    world.process_at_rank(owner).broadcast_into(&mut bbox[..]);
-    world.process_at_rank(owner).broadcast_into(&mut span[..]);
-    for (k, lk) in looks.iter_mut().enumerate() {
-        let b = &bbox[4 * k..4 * k + 4];
-        lk.xc = 0.5 * (b[0] + b[1]);
-        lk.yc = 0.5 * (b[2] + b[3]);
-        lk.nx = (((b[1] - b[0]) / lk.dx).ceil() as usize + 16).next_multiple_of(2);
-        lk.ny = (((b[3] - b[2]) / lk.dy).ceil() as usize + 16).next_multiple_of(2);
-    }
-    let nw = ((2. * (1.2 * span[0] * FS + 96.)).ceil() as usize).next_power_of_two();
-    let grid_bytes: usize = looks.iter().map(|l| 4 * l.nx * l.ny * 8).sum();
-    if rank0 {
-        println!(
-            "{name}: centre {:.3} {:.3}; fast-time window {nw}; residual delay span {:.1} us; grids {:.0} MB per rank; worst fold phase rms at 10 km {:.2} rad",
-            centre.0, centre.1, span[0] * 1e6, grid_bytes as f64 / 1e6,
-            looks.iter().map(|l| l.fold_phase_rms).fold(0., f64::max)
-        );
-        if verbose {
-            for (k, l) in looks.iter().enumerate() {
-                println!(
-                    "look {:2}: grid {}x{} at {:.1} m x {:.1} m; fold a={:+.4} b={:+.4}; fold phase rms at 10 km height {:.3} rad",
-                    k + 1, l.nx, l.ny, 1e3 * l.dx, 1e3 * l.dy, l.a, l.b, l.fold_phase_rms
-                );
-            }
-        }
-    }
-    ensure!(grid_bytes < 3_000_000_000, "{name}: grids would need {} MB per rank", grid_bytes / 1_000_000);
+    // Window and grid sizes are set after the boxes are shared (see run).
+    let nw = 0;
     let grids = looks.iter().map(|_| None).collect();
     Ok(Patch {
         name,
@@ -379,6 +357,9 @@ fn setup_patch(
         wsum: vec![0.; nlooks],
         target_delay,
         owner,
+        bbox,
+        span: span[0],
+        wtotal: Vec::new(),
     })
 }
 
@@ -446,6 +427,38 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             println!("nothing to do");
         }
         return Ok(());
+    }
+    // Owners computed their LOLA samples independently; now share boxes and windows.
+    for p in patches.iter_mut() {
+        let owner = world.process_at_rank(p.owner);
+        owner.broadcast_into(&mut p.bbox[..]);
+        let mut span = [p.span];
+        owner.broadcast_into(&mut span[..]);
+        p.span = span[0];
+        for (k, lk) in p.looks.iter_mut().enumerate() {
+            let b = &p.bbox[4 * k..4 * k + 4];
+            lk.xc = 0.5 * (b[0] + b[1]);
+            lk.yc = 0.5 * (b[2] + b[3]);
+            lk.nx = (((b[1] - b[0]) / lk.dx).ceil() as usize + 16).next_multiple_of(2);
+            lk.ny = (((b[3] - b[2]) / lk.dy).ceil() as usize + 16).next_multiple_of(2);
+        }
+        p.nw = ((2. * (1.2 * p.span * FS + 96.)).ceil() as usize).next_power_of_two();
+        let grid_bytes: usize = p.looks.iter().map(|l| 4 * l.nx * l.ny * 8).sum();
+        if world.rank() == p.owner {
+            println!(
+                "{}: centre {:.3} {:.3}; fast-time window {}; residual delay span {:.1} us; full grids {:.0} MB; worst fold phase rms at 10 km {:.2} rad",
+                p.name, p.lon.to_degrees(), p.lat.to_degrees(), p.nw, p.span * 1e6, grid_bytes as f64 / 1e6,
+                p.looks.iter().map(|l| l.fold_phase_rms).fold(0., f64::max)
+            );
+            if single {
+                for (k, l) in p.looks.iter().enumerate() {
+                    println!(
+                        "look {:2}: grid {}x{} at {:.1} m x {:.1} m; fold a={:+.4} b={:+.4}; fold phase rms at 10 km height {:.3} rad",
+                        k + 1, l.nx, l.ny, 1e3 * l.dx, 1e3 * l.dy, l.a, l.b, l.fold_phase_rms
+                    );
+                }
+            }
+        }
     }
 
     // Scattering-law gains and station elevation, as in focus-patch-looks.
@@ -602,29 +615,41 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let chip_half = (o.chip_half_km / fine).round() as i64;
     let chip_w = (2 * chip_half + 1) as usize;
     let half_box = 120usize; // fine samples either side of a simulated target
+    // Reduce every patch's grids onto its owner first (collective), then image independently.
     for p in patches.iter_mut() {
         let mut wtotal = vec![0f64; nlooks];
         world.all_reduce_into(&p.wsum[..], &mut wtotal[..], SystemOperation::sum());
+        p.wtotal = wtotal;
+        for k in 0..nlooks {
+            let lk = p.looks[k];
+            let mine = p.grids[k].take().unwrap_or_else(|| nufft::Grid::new(lk.nx, lk.ny, lk.dx, lk.dy));
+            let root_proc = world.process_at_rank(p.owner);
+            if world.rank() == p.owner {
+                let mut grid = mine;
+                let mut sum = vec![0f32; grid.as_f32().len()];
+                root_proc.reduce_into_root(grid.as_f32(), &mut sum[..], SystemOperation::sum());
+                grid.as_f32_mut().copy_from_slice(&sum);
+                p.grids[k] = Some(grid);
+            } else {
+                root_proc.reduce_into(mine.as_f32(), SystemOperation::sum());
+            }
+        }
+    }
+    for p in patches.iter_mut() {
         let rank0 = world.rank() == p.owner;
+        if !rank0 {
+            continue;
+        }
+        let wtotal = p.wtotal.clone();
         let mut power = vec![f64::NAN; nlooks * CELLS * CELLS];
         let mut chips: Vec<f32> = Vec::new();
         let mut psf: Vec<f64> = Vec::new();
         let mut layover = vec![0f64; 2 * nlooks];
         for k in 0..nlooks {
             let lk = p.looks[k];
-            // Ranks that never touched this look contribute zeros.
-            let mine = p.grids[k].take().unwrap_or_else(|| nufft::Grid::new(lk.nx, lk.ny, lk.dx, lk.dy));
-            let root_proc = world.process_at_rank(p.owner);
-            if !rank0 {
-                root_proc.reduce_into(mine.as_f32(), SystemOperation::sum());
-                continue;
-            }
-            let mut grid = mine;
-            let mut sum = vec![0f32; grid.as_f32().len()];
-            root_proc.reduce_into_root(grid.as_f32(), &mut sum[..], SystemOperation::sum());
-            grid.as_f32_mut().copy_from_slice(&sum);
-            drop(sum);
+            let grid = p.grids[k].take().expect("owner holds the reduced grid");
             let img = upsample(&grid.image(), lk.nx, lk.ny);
+            drop(grid);
             let (mx, my) = (2 * lk.nx, 2 * lk.ny);
             let tm = 0.5 * len * k as f64 + 0.5 * len;
             let (_, _, mu0) = p.geo.at(tm);
