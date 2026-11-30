@@ -1,0 +1,17 @@
+# name lon_deg_east lat_deg (crater centres; patches are 120 km wide)
+aristarchus -47.4 23.7
+kepler -38.0 8.1
+proclus 46.8 16.1
+censorinus 32.7 -0.4
+dionysius 17.3 2.8
+menelaus 16.0 16.3
+timocharis -13.1 26.7
+euler -29.2 23.3
+byrgius-a -63.7 -24.5
+stevinus-a 51.6 -32.5
+furnerius-a 59.0 -33.5
+anaxagoras -10.1 73.4
+thales 50.3 61.8
+aristillus 1.2 33.9
+langrenus 61.1 -8.9
+theophilus 26.4 -11.4
