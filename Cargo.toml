@@ -103,3 +103,8 @@ path = "src/bin/phase-from-drift.rs"
 name = "plot-doppler-errors"
 path = "src/bin/plot-doppler-errors.rs"
 required-features = ["plot"]
+
+[[bin]]
+name = "autofocus-sharpness"
+path = "src/bin/autofocus-sharpness.rs"
+required-features = ["mpi"]
