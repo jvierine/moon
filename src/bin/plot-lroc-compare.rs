@@ -60,7 +60,7 @@ fn main() -> Result<()> {
 
     let mut fig = Figure::new(IntendedUse::ArticleWide);
     fig.width_mm = 250.;
-    fig.height_mm = 178.;
+    fig.height_mm = 188.;
     fig.raster_dpi = 200.;
     let sl = fig.scale(Scale::new([llo, lhi], Normalization::Linear, power_colormap())?);
     let sr = fig.scale(Scale::new([dlo, dhi], Normalization::Linear, power_colormap())?);
@@ -75,17 +75,17 @@ fn main() -> Result<()> {
         let mut ax = Axes::new([xe[0], xe[xe.len() - 1]], [ye[0], ye[ye.len() - 1]], xlabel, if j == 0 { "North of patch centre (km)" } else { "" });
         ax.xticks = ticks.clone();
         ax.yticks = ticks.clone();
-        let mut panel = Panel::new(Rect::new(24. + j as f64 * (size + 14.), 40., size, size), ax);
+        let mut panel = Panel::new(Rect::new(24. + j as f64 * (size + 14.), 50., size, size), ax);
         panel.push(Layer::Pcolormesh(Field::new(xe.clone(), ye.clone(), vals, sc)?));
         fig.panels.push(panel);
     }
-    fig.labels.push(Label::new("LROC WAC morphologic mosaic", 24. + size / 2., 36.));
+    fig.labels.push(Label::new("LROC WAC morphologic mosaic", 24. + size / 2., 46.));
     let radar_label = match look {
         Some(k) => format!("Radar look {k}: {} to {} UTC", &stamp(utc[2 * (k - 1)])[11..16], &stamp(utc[2 * k - 1])[11..16]),
         None => format!("Radar, mean of {looks} looks"),
     };
-    fig.labels.push(Label::new(radar_label, 24. + size + 14. + size / 2., 36.));
-    let mut bar = Colorbar::new(Rect::new(24. + size + 14., 158., size, 2.), sr, "Radar power relative to median (dB)".to_string(), {
+    fig.labels.push(Label::new(radar_label, 24. + size + 14. + size / 2., 46.));
+    let mut bar = Colorbar::new(Rect::new(24. + size + 14., 168., size, 2.), sr, "Radar power relative to median (dB)".to_string(), {
         let st = [1., 2., 4., 5., 10.].into_iter().find(|s| (dhi - dlo) / s <= 6.).unwrap_or(20.);
         ((dlo / st).ceil() as i32..=(dhi / st).floor() as i32).map(|i| i as f64 * st).collect()
     });
@@ -94,7 +94,7 @@ fn main() -> Result<()> {
     let title = a.get(4).map(|s| s.as_str()).unwrap_or("Patch");
     fig.heading(
         format!("{title}: {:.2}° {}, {:.2}° E", centre[1].abs(), if centre[1] < 0. { "S" } else { "N" }, centre[0].rem_euclid(360.)),
-        Some(&format!("Radar on LOLA LDEM\\_64; time-tag, delay and Doppler bias corrected; no registration shift{}", if h.dataset("doppler_notch_length_keep_km").is_ok() { "; Doppler-smooth structure filtered" } else { "" })),
+        Some(&format!("Radar on LOLA LDEM\\_64, bias-corrected geometry, no registration shift{}", if h.dataset("doppler_notch_length_keep_km").is_ok() { ", Doppler-smooth structure filtered" } else { "" })),
     )?;
     fig.save(&a[3])?;
     Ok(())
