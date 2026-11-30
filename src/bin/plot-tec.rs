@@ -1,6 +1,9 @@
 //! Plot the slant TEC variation implied by common phase corrections.
 //!
-//! plot-tec OUTPUT LINEAR_PHASE_H5 NAME=PHASE_H5...
+//! plot-tec OUTPUT LINEAR_PHASE_H5 NAME=PHASE_H5... [--unwrap]
+//! --unwrap brings every block-to-block phase change into (-pi, pi] before integrating: the
+//! images depend on the phase only modulo 2 pi per block, so 2 pi slips are unobservable, and
+//! one slip is 0.164 TECU at 440 MHz. Jumps larger than 2 rad are listed before unwrapping.
 //! The instrumental constant-Doppler ramp (LINEAR_PHASE_H5) is subtracted from each total
 //! correction, and a mean and linear trend are removed (unobservable). The correction psi
 //! cancels the ionospheric carrier-phase advance 2 pi (2 * 40.3 TEC / (c f)), so
@@ -14,7 +17,9 @@ const FC: f64 = 440e6;
 const C: f64 = 299_792_458.;
 
 fn main() -> Result<()> {
-    let a: Vec<String> = std::env::args().collect();
+    let mut a: Vec<String> = std::env::args().collect();
+    let unwrap = a.iter().any(|v| v == "--unwrap");
+    a.retain(|v| v != "--unwrap");
     ensure!(a.len() >= 4, "usage: plot-tec OUTPUT LINEAR_PHASE_H5 NAME=PHASE_H5...");
     let lin = hdf5::File::open(&a[2])?;
     let (lt, lv) = (read_vec(&lin, "utc_s")?, read_vec(&lin, "phase_rad")?);
@@ -26,7 +31,23 @@ fn main() -> Result<()> {
         let (name, path) = spec.split_once('=').ok_or_else(|| anyhow::anyhow!("expected NAME=PATH"))?;
         let h = hdf5::File::open(path)?;
         let t = read_vec(&h, "utc_s")?;
-        let psi: Vec<f64> = read_vec(&h, "phase_rad")?.iter().zip(&t).map(|(p, &x)| p - interp(&lt, &lv, x)).collect();
+        let mut psi: Vec<f64> = read_vec(&h, "phase_rad")?.iter().zip(&t).map(|(p, &x)| p - interp(&lt, &lv, x)).collect();
+        let big: Vec<String> = psi
+            .windows(2)
+            .zip(&t)
+            .filter(|(w, _)| (w[1] - w[0]).abs() > 2.)
+            .map(|(w, &x)| format!("{} {:+.2} rad", &lunar_sar::stamp(x)[11..19], w[1] - w[0]))
+            .collect();
+        println!("{name}: {} block-to-block jumps above 2 rad: {}", big.len(), big.join(", "));
+        if unwrap {
+            for i in 1..psi.len() {
+                let d = psi[i] - psi[i - 1];
+                let k = (d / std::f64::consts::TAU).round();
+                for v in psi[i..].iter_mut() {
+                    *v -= k * std::f64::consts::TAU;
+                }
+            }
+        }
         if t0.is_nan() {
             t0 = (t[0] / 86400.).floor() * 86400.;
         }
