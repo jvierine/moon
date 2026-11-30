@@ -154,3 +154,7 @@ path = "src/bin/find-points.rs"
 [[bin]]
 name = "chip-report"
 path = "src/bin/chip-report.rs"
+
+[[bin]]
+name = "make-centres"
+path = "src/bin/make-centres.rs"
