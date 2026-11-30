@@ -137,3 +137,8 @@ path = "src/bin/fit-bias-model.rs"
 [[bin]]
 name = "linear-phase"
 path = "src/bin/linear-phase.rs"
+
+[[bin]]
+name = "plot-lroc-compare"
+path = "src/bin/plot-lroc-compare.rs"
+required-features = ["plot"]
