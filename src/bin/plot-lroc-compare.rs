@@ -60,7 +60,7 @@ fn main() -> Result<()> {
 
     let mut fig = Figure::new(IntendedUse::ArticleWide);
     fig.width_mm = 250.;
-    fig.height_mm = 168.;
+    fig.height_mm = 178.;
     fig.raster_dpi = 200.;
     let sl = fig.scale(Scale::new([llo, lhi], Normalization::Linear, power_colormap())?);
     let sr = fig.scale(Scale::new([dlo, dhi], Normalization::Linear, power_colormap())?);
