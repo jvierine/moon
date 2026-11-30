@@ -2,7 +2,7 @@
 //!
 //! autofocus-sharpness ROOT OUT_H5 [--phase PRIOR_H5] [--block-seconds B] [--lambda L]
 //!     [--iterations N] --region LON LAT EAST_KM NORTH_KM [--region ...]
-//!     [--half-km H] [--step-km S]
+//!     [--half-km H] [--step-km S] [--time-offset S] [--delay-bias D]
 //!
 //! One pass over the echoes backprojects every pulse exactly (CSPICE Chebyshev delay per pixel,
 //! LOLA surface, 64-tap fractional delay, full carrier phase, RF Jacobian filter) onto square
@@ -55,6 +55,8 @@ struct Options {
     regions: Vec<Region>,
     half_km: f64,
     step_km: f64,
+    time_offset: f64,
+    delay_bias: f64,
 }
 
 fn hann(t: f64, look: usize) -> f64 {
@@ -346,13 +348,15 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             }
             inv.process(&mut row);
             let extra = prior.as_ref().map_or(0., |(pt, pv)| interp(pt, pv, utc));
-            let block = (t / 600.) as usize;
-            let x = (t.rem_euclid(600.) - 300.) / 300.;
+            // Geometry at the time-tag corrected pulse time; block index from the pulse time.
+            let tg = (t + o.time_offset).clamp(0., SPAN_S - 1e-6);
+            let block = (tg / 600.) as usize;
+            let x = (tg.rem_euclid(600.) - 300.) / 300.;
             let b = ((t / o.block_s) as usize).min(nb - 1);
             for p in 0..np {
                 let tau = eval(&coef[(block * np + p) * 13..(block * np + p) * 13 + 13], x);
                 let delay = tau.rem_euclid(IPP);
-                let sample = (delay - gate[i]) * FS;
+                let sample = (delay + o.delay_bias - gate[i]) * FS;
                 if sample < 32. || sample > ns as f64 - 33. {
                     continue;
                 }
@@ -421,7 +425,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().collect();
     ensure!(a.len() >= 3, "usage: autofocus-sharpness ROOT OUT_H5 [options] --region LON LAT E N ...");
-    let mut o = Options { out: a[2].clone().into(), prior: None, block_s: 10., lambda: 1e-4, iterations: 60, regions: Vec::new(), half_km: 4., step_km: 0.05 };
+    let mut o = Options { out: a[2].clone().into(), prior: None, block_s: 10., lambda: 1e-4, iterations: 60, regions: Vec::new(), half_km: 4., step_km: 0.05, time_offset: 0., delay_bias: 0. };
     let mut i = 3;
     let num = |i: usize| -> Result<f64> { Ok(a.get(i).ok_or_else(|| anyhow::anyhow!("missing value"))?.parse()?) };
     while i < a.len() {
@@ -431,6 +435,8 @@ fn options() -> Result<Options> {
             "--lambda" => { o.lambda = num(i + 1)?; i += 2; }
             "--iterations" => { o.iterations = num(i + 1)? as usize; i += 2; }
             "--half-km" => { o.half_km = num(i + 1)?; i += 2; }
+            "--time-offset" => { o.time_offset = num(i + 1)?; i += 2; }
+            "--delay-bias" => { o.delay_bias = num(i + 1)?; i += 2; }
             "--step-km" => { o.step_km = num(i + 1)?; i += 2; }
             "--region" => {
                 o.regions.push(Region { lon: num(i + 1)?, lat: num(i + 2)?, east: num(i + 3)?, north: num(i + 4)? });
