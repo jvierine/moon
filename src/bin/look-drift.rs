@@ -1,6 +1,8 @@
 //! Map-drift measurement: shift of each look against the mean of all looks of one patch.
 //!
-//! look-drift PATCH_H5 [OUT_H5]
+//! look-drift PATCH_H5 [OUT_H5] [--window EAST0 EAST1 NORTH0 NORTH1]
+//! --window restricts the correlation to cells inside a box (km from the patch centre), e.g.
+//! to keep moving opposite-hemisphere returns out of the measurement.
 //! Shifts come from the peak of the dB cross-correlation (+-20 cells, parabolic sub-cell
 //! refinement), projected on the look's range axis and its cross-range (Doppler) axis.
 //! A cross-range shift s means a Doppler error df = -doppler_rate * s / (2 pi) in the data;
@@ -10,8 +12,16 @@ use anyhow::{ensure, Result};
 use lunar_sar::{read_vec, save_vec};
 
 fn main() -> Result<()> {
-    let a: Vec<String> = std::env::args().collect();
-    ensure!(a.len() >= 2, "usage: look-drift PATCH_H5 [OUT_H5]");
+    let mut a: Vec<String> = std::env::args().collect();
+    let mut window = [f64::MIN, f64::MAX, f64::MIN, f64::MAX];
+    if let Some(i) = a.iter().position(|v| v == "--window") {
+        ensure!(a.len() >= i + 5, "--window needs four values");
+        for k in 0..4 {
+            window[k] = a[i + 1 + k].parse()?;
+        }
+        a.drain(i..i + 5);
+    }
+    ensure!(a.len() >= 2, "usage: look-drift PATCH_H5 [OUT_H5] [--window E0 E1 N0 N1]");
     let h = hdf5::File::open(&a[1])?;
     let ds = h.dataset("normalized_look_power")?;
     let s = ds.shape();
@@ -33,7 +43,15 @@ fn main() -> Result<()> {
     let corr = |x: &[f64], dx: i64, dy: i64| -> f64 {
         let (mut c, mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0., 0., 0., 0., 0., 0.);
         for j in 20..n as i64 - 20 {
+            let y = east[j as usize];
+            if y < window[2] || y > window[3] {
+                continue;
+            }
             for i in 20..n as i64 - 20 {
+                let x = east[i as usize];
+                if x < window[0] || x > window[1] {
+                    continue;
+                }
                 let u = x[((j + dy) * n as i64 + i + dx) as usize];
                 let v = reference[(j * n as i64 + i) as usize];
                 if u.is_finite() && v.is_finite() {
