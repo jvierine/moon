@@ -6,7 +6,9 @@
 //!   Doppler df   = -doppler_rate * s_cross / (2 pi).
 //! Geometry of the site centre (sphere point) from the cached frames gives the Hann-averaged
 //! two-way delay rate tdot, its rate tddot and the incidence cosine mu per look. Models:
-//!   Doppler: df   = c_f + dF * tdot + dt * fc * tddot         (offset, carrier error, time tag)
+//!   Doppler: df   = c_f + dF * tdot - dt * fc * tddot         (offset, carrier error, time tag)
+//! A time-tag error dt (true delay = model delay at t + dt) leaves exp(-i 2 pi fc tdot dt) after
+//! compensation, a Doppler error of -fc tddot dt, and a delay error tdot dt.
 //!   delay:   dtau = c_t + dt * tdot + (2 / c) dR * mu          (offset, time tag, radius)
 //! Each is fitted by least squares over all site-looks; nested sub-models are reported too.
 use anyhow::{ensure, Result};
@@ -113,7 +115,7 @@ fn main() -> Result<()> {
     ] {
         let rows: Vec<(Vec<f64>, f64)> = drows
             .iter()
-            .map(|&(v, acc, y)| (cols.iter().map(|&c| [1., v, FC * acc][c]).collect(), y))
+            .map(|&(v, acc, y)| (cols.iter().map(|&c| [1., v, -FC * acc][c]).collect(), y))
             .collect();
         let (p, rms) = lsq(&rows);
         let mut s = String::new();

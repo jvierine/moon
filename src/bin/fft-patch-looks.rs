@@ -2,7 +2,8 @@
 //!
 //! fft-patch-looks ROOT --centre LON_DEG LAT_DEG [--law SCATTERING_LAW_H5] [--out DIR]
 //!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM] [--phase CORRECTION_H5]
-//!     [--look-seconds L] [--cell-km C]
+//!     [--look-seconds L] [--cell-km C] [--time-offset S]
+//! --time-offset evaluates the reference geometry at pulse time + S seconds (time-tag bias).
 //! --cell-km sets the output cell (default 0.5 km; 240 cells, so the patch is 240 C wide).
 //!
 //! Looks are Hann windows of L seconds (default 1800) starting every L/2 seconds.
@@ -71,6 +72,7 @@ struct Options {
     phase: Option<PathBuf>,
     look_s: f64,
     cell_km: f64,
+    time_offset: f64,
 }
 
 /// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
@@ -398,7 +400,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             if !(0. ..14400.).contains(&t) {
                 continue;
             }
-            let (tau0, g, mu0) = geo.at(t);
+            // Geometry at the pulse time corrected by the time-tag offset.
+            let (tau0, g, mu0) = geo.at(t + o.time_offset);
             if mu0 <= 0. {
                 continue;
             }
@@ -563,6 +566,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         save_vec(&out, "doppler_rate_rad_per_km_s", &looks.iter().map(|l| l.doppler_rate).collect::<Vec<_>>())?;
         save_vec(&out, "range_delay_s_per_km", &looks.iter().map(|l| l.delay_per_km).collect::<Vec<_>>())?;
         save_vec(&out, "look_seconds", &[len])?;
+        save_vec(&out, "time_offset_s", &[o.time_offset])?;
         save_vec(&out, "phase_correction_applied", &[if o.phase.is_some() { 1. } else { 0. }])?;
         save_vec(&out, "fold_phase_rms_rad_at_10km", &looks.iter().map(|l| l.fold_phase_rms).collect::<Vec<_>>())?;
         save_vec(&out, "scattering_law_parameters", &law)?;
@@ -591,7 +595,7 @@ fn terrain_label(dir: &std::ffi::OsStr) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5 };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5, time_offset: 0. };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -612,6 +616,10 @@ fn options() -> Result<Options> {
             }
             "--name" => {
                 o.name = Some(value(i)?);
+                i += 1;
+            }
+            "--time-offset" => {
+                o.time_offset = value(i)?.parse()?;
                 i += 1;
             }
             "--cell-km" => {
