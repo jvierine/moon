@@ -167,3 +167,7 @@ required-features = ["plot"]
 [[bin]]
 name = "sharpness-report"
 path = "src/bin/sharpness-report.rs"
+
+[[bin]]
+name = "mosaic"
+path = "src/bin/mosaic.rs"
