@@ -142,3 +142,7 @@ path = "src/bin/linear-phase.rs"
 name = "plot-lroc-compare"
 path = "src/bin/plot-lroc-compare.rs"
 required-features = ["plot"]
+
+[[bin]]
+name = "doppler-notch"
+path = "src/bin/doppler-notch.rs"
