@@ -1,7 +1,12 @@
 //! Combine patch products into a latitude-longitude map.
 //!
-//! mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD]
-//! Every patch-NNNNN.h5 contributes the mean linear power of its looks, in dB: each map pixel
+//! mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD] [--no-area]
+//! Every patch-NNNNN.h5 contributes the mean linear power of its looks, in dB. Unless --no-area,
+//! each look is first multiplied by its focused k-space support density, the product of the
+//! delay gradient along range (s/km) and the cross-range Doppler rate (rad/km/s) at the patch
+//! centre: distributed-target power is proportional to the resolution-cell area, which scales
+//! as the inverse of that product (large near the sub-radar point and the Doppler equator).
+//! The map is then a backscatter estimate up to one constant. Sampling: each map pixel
 //! within the patch disc is mapped to azimuthal-equidistant offsets from the patch centre on the
 //! 1737.4 km sphere and samples the patch grid bilinearly. Cells
 //! are blended over the whole square patch with weight cos^2(pi x / (2 h)) cos^2(pi y / (2 h))
@@ -22,7 +27,9 @@ fn main() -> Result<()> {
     let ppd = take("--ppd", 1).map(|v| v[0]).unwrap_or(60.);
     let lr = take("--lon-range", 2).unwrap_or(vec![-110., 110.]);
     let fold_limit = take("--fold-limit", 1).map(|v| v[0]).unwrap_or(3.);
-    ensure!(a.len() == 3, "usage: mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD]");
+    let area = !a.iter().any(|v| v == "--no-area");
+    a.retain(|v| v != "--no-area");
+    ensure!(a.len() == 3, "usage: mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD] [--no-area]");
     let (nx, ny) = (((lr[1] - lr[0]) * ppd).round() as usize, (180. * ppd).round() as usize);
     let mut sum = vec![0f32; nx * ny];
     let mut wts = vec![0f32; nx * ny];
@@ -42,6 +49,14 @@ fn main() -> Result<()> {
         let c = read_vec(&h, "centre_lon_lat_deg")?;
         let fold = read_vec(&h, "fold_phase_rms_rad_at_10km")?.into_iter().fold(0., f64::max);
         let quality = if fold > fold_limit { flagged += 1; 0.2 } else { 1. };
+        let density: Vec<f64> = if area {
+            let g = read_vec(&h, "range_delay_s_per_km")?;
+            let d = read_vec(&h, "doppler_rate_rad_per_km_s")?;
+            // Scaled by 1e9 to keep the numbers near unity (only a constant in dB).
+            g.iter().zip(&d).map(|(g, d)| 1e9 * (g * d).abs()).collect()
+        } else {
+            vec![1.; looks]
+        };
         let half = 0.5 * (east[n - 1] - east[0]) + 0.5 * (east[1] - east[0]);
         let (lon0, lat0) = (c[0].to_radians(), c[1].to_radians());
         let up = [lat0.cos() * lon0.cos(), lat0.cos() * lon0.sin(), lat0.sin()];
@@ -50,7 +65,7 @@ fn main() -> Result<()> {
         // All-look mean in dB on the patch grid; NaN where any look lacks support.
         let mean: Vec<f64> = (0..n * n)
             .map(|c| {
-                let v: Vec<f64> = (0..looks).map(|k| p[k * n * n + c]).filter(|x| x.is_finite() && *x > 0.).collect();
+                let v: Vec<f64> = (0..looks).map(|k| p[k * n * n + c] * density[k]).filter(|x| x.is_finite() && *x > 0.).collect();
                 if v.len() < looks { f64::NAN } else { 10. * (v.iter().sum::<f64>() / looks as f64).log10() }
             })
             .collect();
@@ -124,7 +139,15 @@ fn main() -> Result<()> {
     save_vec(&f, "lon_range_deg", &lr)?;
     save_vec(&f, "pixels_per_degree", &[ppd])?;
     text(&f, "layout", "Simple cylindrical: row 0 at 90 N, pixel edges at multiples of 1/ppd degrees; longitude east from lon_range_deg[0].")?;
-    text(&f, "content", "Weighted mean over patches of the all-look mean scattering-normalized power (dB, absolute calibration as in the patch products).")?;
+    text(
+        &f,
+        "content",
+        if area {
+            "Weighted mean over patches of the all-look mean scattering-normalized power times the focused k-space density (delay gradient x cross-range Doppler rate, 1e9 rad/km^2), in dB: proportional to backscatter per unit area."
+        } else {
+            "Weighted mean over patches of the all-look mean scattering-normalized power (dB, absolute calibration as in the patch products)."
+        },
+    )?;
     println!("{used} patches used ({flagged} down-weighted near the Doppler equator); map {nx} x {ny}");
     Ok(())
 }
