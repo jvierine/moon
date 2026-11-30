@@ -1,6 +1,8 @@
 //! Combine look-drift Doppler errors from several patches into one common phase correction.
 //!
-//! phase-from-drift OUT_H5 [--base PREVIOUS_PHASE_H5] DRIFT_H5...
+//! phase-from-drift OUT_H5 [--median] [--base PREVIOUS_PHASE_H5] DRIFT_H5...
+//! --median combines patches by the per-look median instead of the mean, and prints each
+//! patch's residual from the combined estimate.
 //! With --base, the drift was measured on images already corrected by PREVIOUS_PHASE_H5 and
 //! the new increment is added to it.
 //! The per-look Doppler errors are averaged over patches, interpolated linearly between look
@@ -11,7 +13,9 @@ use anyhow::{ensure, Result};
 use lunar_sar::{interp, read_vec, save_vec, text};
 
 fn main() -> Result<()> {
-    let a: Vec<String> = std::env::args().collect();
+    let mut a: Vec<String> = std::env::args().collect();
+    let median = a.iter().any(|v| v == "--median");
+    a.retain(|v| v != "--median");
     ensure!(a.len() >= 3, "usage: phase-from-drift OUT_H5 DRIFT_H5...");
     let (base, inputs) = if a[2] == "--base" {
         ensure!(a.len() >= 5, "--base needs a file and at least one drift file");
@@ -22,10 +26,12 @@ fn main() -> Result<()> {
     };
     let mut centres: Option<Vec<f64>> = None;
     let mut sum: Vec<f64> = Vec::new();
+    let mut each: Vec<Vec<f64>> = Vec::new();
     for p in inputs {
         let h = hdf5::File::open(p)?;
         let t = read_vec(&h, "centre_utc_s")?;
         let df = read_vec(&h, "doppler_error_hz")?;
+        each.push(df.clone());
         match &centres {
             None => {
                 sum = df.clone();
@@ -39,7 +45,22 @@ fn main() -> Result<()> {
     }
     let t = centres.unwrap();
     let n = inputs.len() as f64;
-    let mut df: Vec<f64> = sum.iter().map(|v| v / n).collect();
+    let mut df: Vec<f64> = if median {
+        (0..t.len())
+            .map(|k| {
+                let mut v: Vec<f64> = each.iter().map(|d| d[k]).collect();
+                v.sort_by(f64::total_cmp);
+                let m = v.len();
+                if m % 2 == 1 { v[m / 2] } else { 0.5 * (v[m / 2 - 1] + v[m / 2]) }
+            })
+            .collect()
+    } else {
+        sum.iter().map(|v| v / n).collect()
+    };
+    for (p, d) in inputs.iter().zip(&each) {
+        let rms = (d.iter().zip(&df).map(|(x, y)| (x - y).powi(2)).sum::<f64>() / d.len() as f64).sqrt();
+        println!("residual rms {:7.3} mHz  {p}", rms * 1e3);
+    }
     let mean = df.iter().sum::<f64>() / df.len() as f64;
     df.iter_mut().for_each(|v| *v -= mean);
     // Integrate on a 1 s grid spanning the observation with half a look of margin.
