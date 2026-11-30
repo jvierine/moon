@@ -129,3 +129,7 @@ required-features = ["plot"]
 [[bin]]
 name = "bias-from-lroc"
 path = "src/bin/bias-from-lroc.rs"
+
+[[bin]]
+name = "fit-bias-model"
+path = "src/bin/fit-bias-model.rs"
