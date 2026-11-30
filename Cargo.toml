@@ -163,3 +163,7 @@ path = "src/bin/make-centres.rs"
 name = "plot-tec"
 path = "src/bin/plot-tec.rs"
 required-features = ["plot"]
+
+[[bin]]
+name = "sharpness-report"
+path = "src/bin/sharpness-report.rs"
