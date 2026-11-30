@@ -23,6 +23,7 @@ mpirun -launcher slurm -bind-to core -np "${SLURM_NTASKS:-64}" \
   target/release/fft-patch-looks "$root" --centre "$lon" "$lat" \
   --law "$law" --out "$out" --name "$name" "$@"
 echo "image $name: $(( $(date +%s) - start )) s"
+if [ -n "${NO_RENDER:-}" ]; then echo "done $name"; exit 0; fi
 frames="$out/$name-frames"
 rm -rf "$frames"
 target/release/plot-patch-looks "$out/$name.h5" "$frames" "${PATCH_TITLE:-Patch}" --geometry "$root/sector-states.h5"
