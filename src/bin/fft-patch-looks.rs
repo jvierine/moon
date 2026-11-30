@@ -187,9 +187,10 @@ struct Patch {
     offsets: Vec<V>,
     surface: Vec<V>,
     nw: usize,
-    grids: Vec<nufft::Grid>,
+    grids: Vec<Option<nufft::Grid>>,
     wsum: Vec<f64>,
     target_delay: Vec<Vec<f64>>,
+    owner: i32,
 }
 
 /// Geometry, imaging planes, LOLA sample points (root) and empty grids for one patch centre.
@@ -203,8 +204,10 @@ fn setup_patch(
     world: &mpi::topology::SimpleCommunicator,
     axis: &[f64],
     verbose: bool,
+    owner: i32,
 ) -> Result<Patch> {
-    let rank0 = world.rank() == 0;
+    // The owner rank holds the LOLA sample points and later forms and writes the image.
+    let rank0 = world.rank() == owner;
     let side = axis.len();
     let (lon, lat) = (centre.0.to_radians().rem_euclid(std::f64::consts::TAU), centre.1.to_radians());
     let up = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
@@ -335,8 +338,8 @@ fn setup_patch(
             span[0] = span[0].max(dot(geo.at(7200.).1, *d).abs());
         }
     }
-    world.process_at_rank(0).broadcast_into(&mut bbox[..]);
-    world.process_at_rank(0).broadcast_into(&mut span[..]);
+    world.process_at_rank(owner).broadcast_into(&mut bbox[..]);
+    world.process_at_rank(owner).broadcast_into(&mut span[..]);
     for (k, lk) in looks.iter_mut().enumerate() {
         let b = &bbox[4 * k..4 * k + 4];
         lk.xc = 0.5 * (b[0] + b[1]);
@@ -362,7 +365,7 @@ fn setup_patch(
         }
     }
     ensure!(grid_bytes < 3_000_000_000, "{name}: grids would need {} MB per rank", grid_bytes / 1_000_000);
-    let grids = looks.iter().map(|l| nufft::Grid::new(l.nx, l.ny, l.dx, l.dy)).collect();
+    let grids = looks.iter().map(|_| None).collect();
     Ok(Patch {
         name,
         lon,
@@ -375,6 +378,7 @@ fn setup_patch(
         grids,
         wsum: vec![0.; nlooks],
         target_delay,
+        owner,
     })
 }
 
@@ -418,13 +422,18 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let len = o.look_s;
     let nlooks = ((SPAN_S - len) / (0.5 * len)).floor() as usize + 1;
     let mut patches = Vec::new();
+    let mut slot = 0i32;
     for (c, name) in list {
         // Batch runs skip patches already written, so an interrupted run can resume.
         if !single && dir.join(format!("{name}.h5")).exists() {
             continue;
         }
-        match setup_patch(&raw, &terrain, o, c, name.clone(), world, &axis, single) {
-            Ok(p) => patches.push(p),
+        let owner = slot % world.size();
+        match setup_patch(&raw, &terrain, o, c, name.clone(), world, &axis, single, owner) {
+            Ok(p) => {
+                patches.push(p);
+                slot += 1;
+            }
             Err(e) => {
                 if rank0 {
                     println!("{name}: skipped: {e:#}");
@@ -475,11 +484,9 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let t_read = std::time::Instant::now();
     let mut used = 0usize;
     let simulate = o.simulate.is_some();
-    let shards: Vec<usize> = if simulate {
-        vec![world.rank() as usize]
-    } else {
-        (world.rank() as usize..128).step_by(world.size() as usize).collect()
-    };
+    // Real data: every rank reads a contiguous slice of pulse rows from all 128 shards, so its
+    // pulses span a short time interval and touch only a few looks (grids allocated lazily).
+    let shards: Vec<usize> = if simulate { vec![world.rank() as usize] } else { (0..128).collect() };
     for shard in shards {
         let (time, gate, fd, ns, voltage) = if simulate {
             // Synthetic 2 Hz pulses interleaved across ranks; the gate centres the patch.
@@ -492,8 +499,16 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             ensure!((read_vec(&h, "sample_rate_hz")?[0] - FS).abs() < 1.);
             ensure!((read_vec(&h, "carrier_hz")?[0] - FC).abs() < 1.);
             let ds = h.dataset("complex_echo")?;
-            let ns = ds.shape()[1];
-            (read_vec(&h, "utc_s")?, read_vec(&h, "gate_start_s")?, read_vec(&h, "removed_doppler_hz")?, ns, ds.read_raw::<f32>()?)
+            let (rows, ns) = (ds.shape()[0], ds.shape()[1]);
+            let size = world.size() as usize;
+            let r = world.rank() as usize;
+            let (a, b) = (r * rows / size, (r + 1) * rows / size);
+            if a == b {
+                continue;
+            }
+            let slice = |v: Vec<f64>| v[a..b].to_vec();
+            let volts: Vec<f32> = ds.read_slice::<f32, _, ndarray::Ix3>((a..b, .., ..))?.into_iter().collect();
+            (slice(read_vec(&h, "utc_s")?), slice(read_vec(&h, "gate_start_s")?), slice(read_vec(&h, "removed_doppler_hz")?), ns, volts)
         };
         for (i, &utc) in time.iter().enumerate() {
             let t = utc - epoch;
@@ -555,7 +570,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     p.wsum[look] += hw * hw;
                     let lk = p.looks[look];
                     let (gx, gy) = (g[0] * lk.xh[0] + g[1] * lk.xh[1], g[0] * lk.yh[0] + g[1] * lk.yh[1]);
-                    let grid = &mut p.grids[look];
+                    let grid = p.grids[look].get_or_insert_with(|| nufft::Grid::new(lk.nx, lk.ny, lk.dx, lk.dy));
                     let scale = hw * amp0 / nw as f64;
                     for (k, z) in w.iter().enumerate() {
                         let f = if k < nw / 2 { k as f64 } else { k as f64 - nw as f64 } * FS / nw as f64;
@@ -590,20 +605,26 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     for p in patches.iter_mut() {
         let mut wtotal = vec![0f64; nlooks];
         world.all_reduce_into(&p.wsum[..], &mut wtotal[..], SystemOperation::sum());
+        let rank0 = world.rank() == p.owner;
         let mut power = vec![f64::NAN; nlooks * CELLS * CELLS];
         let mut chips: Vec<f32> = Vec::new();
         let mut psf: Vec<f64> = Vec::new();
         let mut layover = vec![0f64; 2 * nlooks];
         for k in 0..nlooks {
             let lk = p.looks[k];
-            let mut sum = vec![0f32; p.grids[k].as_f32().len()];
-            world.all_reduce_into(p.grids[k].as_f32(), &mut sum[..], SystemOperation::sum());
+            // Ranks that never touched this look contribute zeros.
+            let mine = p.grids[k].take().unwrap_or_else(|| nufft::Grid::new(lk.nx, lk.ny, lk.dx, lk.dy));
+            let root_proc = world.process_at_rank(p.owner);
             if !rank0 {
+                root_proc.reduce_into(mine.as_f32(), SystemOperation::sum());
                 continue;
             }
-            p.grids[k].as_f32_mut().copy_from_slice(&sum);
+            let mut grid = mine;
+            let mut sum = vec![0f32; grid.as_f32().len()];
+            root_proc.reduce_into_root(grid.as_f32(), &mut sum[..], SystemOperation::sum());
+            grid.as_f32_mut().copy_from_slice(&sum);
             drop(sum);
-            let img = upsample(&p.grids[k].image(), lk.nx, lk.ny);
+            let img = upsample(&grid.image(), lk.nx, lk.ny);
             let (mx, my) = (2 * lk.nx, 2 * lk.ny);
             let tm = 0.5 * len * k as f64 + 0.5 * len;
             let (_, _, mu0) = p.geo.at(tm);
@@ -718,7 +739,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         p.offsets = Vec::new();
         p.surface = Vec::new();
     }
-    if rank0 {
+    if world.rank() == 0 {
         println!("total {:.0} s", t_start.elapsed().as_secs_f64());
     }
     Ok(())
