@@ -5,6 +5,8 @@
 //!     [--look-seconds L] [--cell-km C] [--time-offset S]
 //! --time-offset evaluates the reference geometry at pulse time + S seconds (time-tag bias).
 //! --delay-bias D adds D seconds of instrumental group delay to the echo position only.
+//! --chips FILE (east_km, north_km) saves native-resolution power chips of half-width
+//! --chip-half-km (default 2) around each listed point, for every look.
 //! --cell-km sets the output cell (default 0.5 km; 240 cells, so the patch is 240 C wide).
 //!
 //! Looks are Hann windows of L seconds (default 1800) starting every L/2 seconds.
@@ -75,6 +77,8 @@ struct Options {
     cell_km: f64,
     time_offset: f64,
     delay_bias: f64,
+    chips: Option<PathBuf>,
+    chip_half_km: f64,
 }
 
 /// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
@@ -482,6 +486,16 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
 
     let mut power = vec![f64::NAN; nlooks * CELLS * CELLS];
     let half_box = 120usize; // fine samples either side of a simulated target
+    let chip_points: Vec<(f64, f64)> = match &o.chips {
+        Some(p) => {
+            let h = hdf5::File::open(p)?;
+            read_vec(&h, "east_km")?.into_iter().zip(read_vec(&h, "north_km")?).collect()
+        }
+        None => Vec::new(),
+    };
+    let chip_half = (o.chip_half_km / fine).round() as i64;
+    let chip_w = (2 * chip_half + 1) as usize;
+    let mut chips: Vec<f32> = Vec::new();
     let mut psf: Vec<f64> = Vec::new();
     let mut layover = vec![0f64; 2 * nlooks];
     for (k, lk) in looks.iter().enumerate() {
@@ -519,6 +533,16 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                 + img[(j0 + 1) * mx + i0 + 1] * (fu * fv);
             let ratio = gain(mu) / g0;
             fine_power[idx] = z.norm_sqr() / wtotal[k] * ratio * ratio;
+        }
+        for &(cx, cy) in &chip_points {
+            let ci = ((cx - axis[0]) / fine).round() as i64;
+            let cj = ((cy - axis[0]) / fine).round() as i64;
+            for j in cj - chip_half..=cj + chip_half {
+                for i in ci - chip_half..=ci + chip_half {
+                    let inside = (0..side as i64).contains(&i) && (0..side as i64).contains(&j);
+                    chips.push(if inside { fine_power[j as usize * side + i as usize] as f32 } else { f32::NAN });
+                }
+            }
         }
         if let Some((sx, sy)) = o.simulate {
             let ci = ((sx - axis[0]) / fine).round() as i64;
@@ -574,6 +598,11 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         save_vec(&out, "phase_correction_applied", &[if o.phase.is_some() { 1. } else { 0. }])?;
         save_vec(&out, "fold_phase_rms_rad_at_10km", &looks.iter().map(|l| l.fold_phase_rms).collect::<Vec<_>>())?;
         save_vec(&out, "scattering_law_parameters", &law)?;
+        if !chip_points.is_empty() {
+            out.new_dataset::<f32>().shape((nlooks, chip_points.len(), chip_w, chip_w)).create("chip_fine_power")?.write_raw(&chips)?;
+            save_vec(&out, "chip_east_north_km", &chip_points.iter().flat_map(|c| [c.0, c.1]).collect::<Vec<_>>())?;
+            save_vec(&out, "chip_fine_spacing_km", &[fine])?;
+        }
         if let Some((sx, sy)) = o.simulate {
             let w = 2 * half_box + 1;
             out.new_dataset::<f64>().shape((nlooks, w, w)).create("simulated_fine_power")?.write_raw(&psf)?;
@@ -599,7 +628,7 @@ fn terrain_label(dir: &std::ffi::OsStr) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5, time_offset: 0., delay_bias: 0. };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2. };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -620,6 +649,14 @@ fn options() -> Result<Options> {
             }
             "--name" => {
                 o.name = Some(value(i)?);
+                i += 1;
+            }
+            "--chips" => {
+                o.chips = Some(value(i)?.into());
+                i += 1;
+            }
+            "--chip-half-km" => {
+                o.chip_half_km = value(i)?.parse()?;
                 i += 1;
             }
             "--delay-bias" => {

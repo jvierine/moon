@@ -146,3 +146,11 @@ required-features = ["plot"]
 [[bin]]
 name = "doppler-notch"
 path = "src/bin/doppler-notch.rs"
+
+[[bin]]
+name = "find-points"
+path = "src/bin/find-points.rs"
+
+[[bin]]
+name = "chip-report"
+path = "src/bin/chip-report.rs"
