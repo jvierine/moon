@@ -57,6 +57,12 @@ fn main() -> Result<()> {
     } else {
         sum.iter().map(|v| v / n).collect()
     };
+    println!("signed residual (mHz) per look; columns are looks");
+    for (p, d) in inputs.iter().zip(&each) {
+        let name = std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().replace(".drift", "")).unwrap_or_default();
+        let row: Vec<String> = d.iter().zip(&df).map(|(x, y)| format!("{:6.2}", (x - y) * 1e3)).collect();
+        println!("{name:>18} {}", row.join(" "));
+    }
     for (p, d) in inputs.iter().zip(&each) {
         let rms = (d.iter().zip(&df).map(|(x, y)| (x - y).powi(2)).sum::<f64>() / d.len() as f64).sqrt();
         println!("residual rms {:7.3} mHz  {p}", rms * 1e3);
