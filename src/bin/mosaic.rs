@@ -1,8 +1,9 @@
 //! Combine patch products into a latitude-longitude map.
 //!
 //! mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD]
-//! Every patch-NNNNN.h5 contributes the mean linear power of its looks, in dB, at each cell
-//! centre (azimuthal-equidistant offsets from the patch centre on the 1737.4 km sphere). Cells
+//! Every patch-NNNNN.h5 contributes the mean linear power of its looks, in dB: each map pixel
+//! within the patch disc is mapped to azimuthal-equidistant offsets from the patch centre on the
+//! 1737.4 km sphere and samples the patch grid bilinearly. Cells
 //! are blended with weight cos^2(pi r / (2 R_p)) for distance r from the patch centre within
 //! R_p = half the patch width, times 0.2 for patches whose worst height-fold phase error at
 //! 10 km exceeds RAD (default 3 rad; near the Doppler equator). The map is simple cylindrical
@@ -46,32 +47,68 @@ fn main() -> Result<()> {
         let up = [lat0.cos() * lon0.cos(), lat0.cos() * lon0.sin(), lat0.sin()];
         let eb = [-lon0.sin(), lon0.cos(), 0.];
         let nb = [-lat0.sin() * lon0.cos(), -lat0.sin() * lon0.sin(), lat0.cos()];
-        for j in 0..n {
-            for i in 0..n {
-                let v: Vec<f64> = (0..looks).map(|k| p[(k * n + j) * n + i]).filter(|x| x.is_finite() && *x > 0.).collect();
-                if v.len() < looks {
-                    continue;
+        // All-look mean in dB on the patch grid; NaN where any look lacks support.
+        let mean: Vec<f64> = (0..n * n)
+            .map(|c| {
+                let v: Vec<f64> = (0..looks).map(|k| p[k * n * n + c]).filter(|x| x.is_finite() && *x > 0.).collect();
+                if v.len() < looks { f64::NAN } else { 10. * (v.iter().sum::<f64>() / looks as f64).log10() }
+            })
+            .collect();
+        let dx = east[1] - east[0];
+        // Pull: every map pixel within the patch disc samples the grid bilinearly, so no
+        // pixel is skipped where map pixels are finer than patch cells (high latitudes).
+        let dlat = (half / R).to_degrees();
+        let (la0, la1) = ((c[1] - dlat).max(-90.), (c[1] + dlat).min(90.));
+        let (lo0, lo1) = if la0 <= -89.5 || la1 >= 89.5 {
+            (lr[0], lr[1])
+        } else {
+            let dlon = dlat / la0.to_radians().cos().min(la1.to_radians().cos()).max(1e-3);
+            (c[0] - dlon, c[0] + dlon)
+        };
+        let iy0 = ((90. - la1) * ppd).floor().max(0.) as usize;
+        let iy1 = (((90. - la0) * ppd).ceil() as usize).min(ny);
+        for iy in iy0..iy1 {
+            let lat = (90. - (iy as f64 + 0.5) / ppd).to_radians();
+            for lon_shift in [-360., 0., 360.] {
+                let (a0, a1) = (lo0 + lon_shift, lo1 + lon_shift);
+                let ix0 = ((a0.max(lr[0]) - lr[0]) * ppd).floor().max(0.) as usize;
+                let ix1 = (((a1.min(lr[1]) - lr[0]) * ppd).ceil().max(0.) as usize).min(nx);
+                for ix in ix0..ix1 {
+                    let lon = (lr[0] + (ix as f64 + 0.5) / ppd).to_radians();
+                    let q = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+                    let cth = (0..3).map(|k| q[k] * up[k]).sum::<f64>().clamp(-1., 1.);
+                    let th = cth.acos();
+                    let r = R * th;
+                    if r >= half || cth <= 0. {
+                        continue;
+                    }
+                    let sc = if th > 1e-12 { r / th.sin() } else { R };
+                    let x = sc * (0..3).map(|k| q[k] * eb[k]).sum::<f64>();
+                    let y = sc * (0..3).map(|k| q[k] * nb[k]).sum::<f64>();
+                    let (fx, fy) = ((x - east[0]) / dx, (y - east[0]) / dx);
+                    if fx < 0. || fy < 0. || fx >= (n - 1) as f64 || fy >= (n - 1) as f64 {
+                        continue;
+                    }
+                    let (i0, j0) = (fx as usize, fy as usize);
+                    let (tx, ty) = (fx - i0 as f64, fy - j0 as f64);
+                    let (mut s, mut ws) = (0., 0.);
+                    for (dj, wy) in [(0, 1. - ty), (1, ty)] {
+                        for (di, wx) in [(0, 1. - tx), (1, tx)] {
+                            let v = mean[(j0 + dj) * n + i0 + di];
+                            if v.is_finite() {
+                                s += wx * wy * v;
+                                ws += wx * wy;
+                            }
+                        }
+                    }
+                    if ws < 0.5 {
+                        continue;
+                    }
+                    let w = quality * (std::f64::consts::FRAC_PI_2 * r / half).cos().powi(2);
+                    let k = iy * nx + ix;
+                    sum[k] += (w * s / ws) as f32;
+                    wts[k] += w as f32;
                 }
-                let db = 10. * (v.iter().sum::<f64>() / looks as f64).log10();
-                let (x, y) = (east[i], east[j]);
-                let r = x.hypot(y);
-                if r >= half {
-                    continue;
-                }
-                let w = quality * (std::f64::consts::FRAC_PI_2 * r / half).cos().powi(2);
-                let th = r / R;
-                let sc = if r > 0. { th.sin() / r } else { 0. };
-                let q: Vec<f64> = (0..3).map(|k| th.cos() * up[k] + sc * (x * eb[k] + y * nb[k])).collect();
-                let lon = q[1].atan2(q[0]).to_degrees();
-                let lat = q[2].clamp(-1., 1.).asin().to_degrees();
-                let ix = ((lon - lr[0]) * ppd).floor();
-                let iy = ((90. - lat) * ppd).floor();
-                if ix < 0. || iy < 0. || ix as usize >= nx || iy as usize >= ny {
-                    continue;
-                }
-                let k = iy as usize * nx + ix as usize;
-                sum[k] += (w * db) as f32;
-                wts[k] += w as f32;
             }
         }
         used += 1;

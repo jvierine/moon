@@ -90,7 +90,7 @@ fn main() -> Result<()> {
     let (lo, hi) = (fin[fin.len() / 100], fin[fin.len() * 99 / 100]);
     let med = fin[fin.len() / 2];
     let shown: Vec<f64> = vals.iter().map(|v| if v.is_finite() { (v.clamp(lo, hi)) - med } else { lo - med }).collect();
-    let (w, hgt) = if latlon { (240., 140.) } else { (200., 215.) };
+    let (w, hgt) = if latlon { (240., 160.) } else { (200., 215.) };
     let mut fig = Figure::new(IntendedUse::ArticleWide);
     fig.width_mm = w;
     fig.height_mm = hgt;
