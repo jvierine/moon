@@ -2,7 +2,8 @@
 //!
 //! fft-patch-looks ROOT --centre LON_DEG LAT_DEG [--law SCATTERING_LAW_H5] [--out DIR]
 //!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM] [--phase CORRECTION_H5]
-//!     [--look-seconds L]
+//!     [--look-seconds L] [--cell-km C]
+//! --cell-km sets the output cell (default 0.5 km; 240 cells, so the patch is 240 C wide).
 //!
 //! Looks are Hann windows of L seconds (default 1800) starting every L/2 seconds.
 //!
@@ -50,7 +51,6 @@ const FS: f64 = 4e6;
 const IPP: f64 = 0.062;
 const SPAN_S: f64 = 14400.; // observation length after the epoch
 const CELLS: usize = 240;
-const CELL_KM: f64 = 0.5;
 const STEP_KM: f64 = 1.0; // finite-difference step for the delay gradient
 
 type V = [f64; 3];
@@ -70,6 +70,7 @@ struct Options {
     simulate: Option<(f64, f64)>,
     phase: Option<PathBuf>,
     look_s: f64,
+    cell_km: f64,
 }
 
 /// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
@@ -275,8 +276,9 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
 
     // Fine LOLA surface samples on the codex-compatible 0.5/sub km grid (root only).
     let side = CELLS * o.sub;
-    let fine = CELL_KM / o.sub as f64;
-    let axis: Vec<f64> = (0..side).map(|i| -0.5 * CELLS as f64 * CELL_KM + (i as f64 + 0.5) * fine).collect();
+    let cell_km = o.cell_km;
+    let fine = cell_km / o.sub as f64;
+    let axis: Vec<f64> = (0..side).map(|i| -0.5 * CELLS as f64 * cell_km + (i as f64 + 0.5) * fine).collect();
     let mut offsets: Vec<V> = Vec::new();
     let mut surface: Vec<V> = Vec::new();
     let mut bbox = vec![0f64; 4 * nlooks];
@@ -549,7 +551,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         let temp = dir.join(format!("{stem}.tmp.h5"));
         let out = hdf5::File::create(&temp)?;
         out.new_dataset::<f64>().shape((nlooks, CELLS, CELLS)).create("normalized_look_power")?.write_raw(&power)?;
-        let cells: Vec<f64> = (0..CELLS).map(|i| -0.5 * CELLS as f64 * CELL_KM + (i as f64 + 0.5) * CELL_KM).collect();
+        let cells: Vec<f64> = (0..CELLS).map(|i| -0.5 * CELLS as f64 * cell_km + (i as f64 + 0.5) * cell_km).collect();
         save_vec(&out, "east_km", &cells)?;
         save_vec(&out, "north_km", &cells)?;
         save_vec(&out, "centre_lon_lat_deg", &[lon.to_degrees(), lat.to_degrees()])?;
@@ -573,7 +575,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         }
         text(&out, "surface_model", "Bilinearly interpolated LOLA LDEM_64 radial surface in Moon_ME (DE440 ME421-aligned frame)")?;
         text(&out, "terrain_label", &terrain_label(&dem_dir))?;
-        text(&out, "power_pooling", &format!("Each 500 m square averages {} image samples spaced 500/{} m in linear power within its own look. Cells require support at all samples.", o.sub * o.sub, o.sub))?;
+        text(&out, "power_pooling", &format!("Each {:.0} m square averages {} image samples spaced {:.1} m in linear power within its own look. Cells require support at all samples.", 1e3 * cell_km, o.sub * o.sub, 1e3 * fine))?;
         text(&out, "processing", "Centre-referenced motion compensation: each pulse is shifted and phase-rotated to remove the exact CSPICE two-way delay and carrier phase of the LOLA patch-centre point. Residual delays are linearised in the 3-D offset from the centre; height is folded into the imaging plane per look by a least-squares fit of the up-gradient to the east/north gradients. Samples at k = 2 pi (fc + fd + f) g(t) are gridded with a Kaiser-Bessel NUFFT (oversampling 2, width 6), imaged, upsampled twofold and bilinearly read out at LOLA surface points. Full 4 MHz inverse-filtered echoes with the positive RF radial weighting, Hann looks with 50 percent overlap (length in look_seconds), no temporal averaging. Scattering normalization uses the centre incidence per pulse and a per-pixel incidence ratio at each look's mid-time. Image sampling is not a resolution claim.")?;
         text(&out, "scattering_law_source", &law_path.to_string_lossy())?;
         drop(out);
@@ -589,7 +591,7 @@ fn terrain_label(dir: &std::ffi::OsStr) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800. };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5 };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -610,6 +612,11 @@ fn options() -> Result<Options> {
             }
             "--name" => {
                 o.name = Some(value(i)?);
+                i += 1;
+            }
+            "--cell-km" => {
+                o.cell_km = value(i)?.parse()?;
+                ensure!(o.cell_km > 0. && o.cell_km <= 5., "--cell-km must be in (0, 5]");
                 i += 1;
             }
             "--look-seconds" => {
