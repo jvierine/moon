@@ -26,7 +26,6 @@ refine() { # dir base -> dir/phase.h5
   local dir=$1 base=$2 drifts=()
   for s in "${sites[@]}"; do set -- $s; drifts+=("$dir/drift-$1.h5"); done
   srun -n1 -c4 --mem=8G -t 20 -J claude-drift bash -c "source scripts/env-sanya.sh
-    for s in ${sites[*]// /:}; do :; done
     for f in ${drifts[*]}; do n=\$(basename \$f .h5); n=\${n#drift-}; echo == \$n; target/release/look-drift $dir/\$n.h5 \$f | awk '{print \$1, \$2, \$6, \$8, \$9}'; done
     target/release/phase-from-drift $dir/phase.h5 --base $base ${drifts[*]} | tail -2"
 }
