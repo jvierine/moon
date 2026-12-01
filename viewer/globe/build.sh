@@ -7,4 +7,5 @@ cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --out-dir "$out/pkg" target/wasm32-unknown-unknown/release/globe.wasm
-cp www/index.html "$out/index.html"
+# Stamp the asset URLs so browsers do not combine a new page with cached old code.
+sed "s/__BUILD__/$(date +%s)/" www/index.html > "$out/index.html"

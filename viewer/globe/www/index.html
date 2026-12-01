@@ -50,14 +50,15 @@
 </div>
 <button id="show" title="Show controls (H)">Controls</button>
 <script type="module">
-import init, { start } from './pkg/globe.js';
+const build = '__BUILD__';
+const { default: init, start } = await import(`./pkg/globe.js?v=${build}`);
 const sites = [
   ['Earth view', 3.7, -3.8, 1900], ['Tycho', -11.2, -43.3, 250], ['Copernicus', -20.1, 9.6, 250],
   ['Pythagoras', -63.0, 63.5, 300], ['Plato', -9.4, 51.6, 250], ['Imbrium–Frigoris', -15, 45, 700],
   ['Schiller-Zucchius', -44.2, -55.7, 300], ['South pole', 0, -90, 500], ['North pole', 0, 90, 500],
 ];
 try {
-  await init();
+  await init({ module_or_path: `./pkg/globe_bg.wasm?v=${build}` });
   const g = await start('globe', 'tiles');
   const lo = document.getElementById('lo'), hi = document.getElementById('hi');
   const upd = () => {
