@@ -213,6 +213,9 @@ path = "src/bin/tec-phase.rs"
 name = "find-boxes"
 
 [[bin]]
+name = "compare-injection"
+
+[[bin]]
 name = "inject-phase"
 
 [[bin]]

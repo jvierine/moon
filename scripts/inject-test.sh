@@ -21,4 +21,7 @@ for L in 3600 1800; do
     "${args[@]}" --half-km 0.5 --step-km 0.03 --block-seconds 10 --lambda 1e-3 --look-seconds $L $geo > /dev/null &
 done
 wait
+srun -n1 -c2 --mem=8G -t 10 -J claude-cmp bash -c "source scripts/env-sanya.sh
+cargo build --release --bin compare-injection 2>&1 | tail -1
+for L in 3600 1800; do echo === \$L s objective looks; target/release/compare-injection $out/injected.h5 $out/phase-\$L.h5 $ff/phase-b10-l1e-3-L\$((L / 60)).h5 300 1200; done"
 echo DONE
