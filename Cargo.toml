@@ -204,3 +204,7 @@ required-features = ["plot"]
 [[bin]]
 name = "decode-patch-echoes"
 required-features = ["mpi"]
+
+[[bin]]
+name = "tec-phase"
+path = "src/bin/tec-phase.rs"
