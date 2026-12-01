@@ -73,10 +73,37 @@ struct Options {
 }
 
 
-/// Per-region data for the optimisation: g[p * nb + b] complex block sums.
+/// Per-region data for the optimisation: g[p * nbl + (b - b0)] complex block sums for the
+/// blocks b0..b0 + nbl that this rank owns.
 struct Site {
     np: usize,
     g: Vec<Complex32>,
+}
+
+/// The contiguous block range held by this rank. Ranks own disjoint time ranges, so the block
+/// sums are never replicated; look images and gradients are summed over ranks, and every rank
+/// runs the (deterministic) optimisation in lockstep on the summed values.
+#[derive(Clone, Copy)]
+struct Part<'c> {
+    b0: usize,
+    nbl: usize,
+    comm: Option<&'c mpi::topology::SimpleCommunicator>,
+}
+impl Part<'_> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn whole(nb: usize) -> Self {
+        Part { b0: 0, nbl: nb, comm: None }
+    }
+    fn root(&self) -> bool {
+        self.comm.map_or(true, |c| c.rank() == 0)
+    }
+    fn sum(&self, v: &mut [f64]) {
+        if let Some(c) = self.comm {
+            let mut out = vec![0.; v.len()];
+            c.all_reduce_into(&v[..], &mut out[..], SystemOperation::sum());
+            v.copy_from_slice(&out);
+        }
+    }
 }
 
 struct Problem<'a> {
@@ -85,32 +112,46 @@ struct Problem<'a> {
     looks: Vec<Vec<(usize, f64)>>, // (block, Hann weight) per look
     lambda: f64,
     norm: Vec<(f64, Vec<f64>)>,  // starting multilook and per-look contrasts per site
+    part: Part<'a>,
 }
 
 impl Problem<'_> {
     /// Objective and gradient with respect to psi (length nb).
     fn eval(&self, psi: &[f64], want_grad: bool) -> (f64, Vec<f64>, Vec<(f64, Vec<f64>)>) {
         let nb = self.nb;
+        let (b0, nbl) = (self.part.b0, self.part.nbl);
         let e: Vec<C> = psi.iter().map(|&p| C::from_polar(1., p)).collect();
         let mut grad = vec![0.; nb];
         let mut total = 0.;
         let mut contrasts = Vec::new();
         let nl = self.looks.len();
+        // This rank's share of each look: only its own blocks.
+        let own: Vec<Vec<(usize, f64)>> =
+            self.looks.iter().map(|lk| lk.iter().filter(|&&(b, _)| b >= b0 && b < b0 + nbl).map(|&(b, c)| (b - b0, c)).collect()).collect();
+        // Look images of every site, summed over ranks in one reduction.
+        let offsets: Vec<usize> = self.sites.iter().scan(0, |acc, s| { let o = *acc; *acc += nl * s.np; Some(o) }).collect();
+        let total_px: usize = self.sites.iter().map(|s| nl * s.np).sum();
+        let mut flat = vec![0f64; 2 * total_px];
         for (si, site) in self.sites.iter().enumerate() {
             let np = site.np;
-            // Look images.
-            let mut img = vec![C::default(); nl * np];
-            for (k, lk) in self.looks.iter().enumerate() {
+            for (k, lk) in own.iter().enumerate() {
                 for p in 0..np {
-                    let row = &site.g[p * nb..(p + 1) * nb];
+                    let row = &site.g[p * nbl..(p + 1) * nbl];
                     let mut s = C::default();
-                    for &(b, c) in lk {
-                        let z = row[b];
-                        s += e[b] * C::new(z.re as f64, z.im as f64) * c;
+                    for &(bl, c) in lk {
+                        let z = row[bl];
+                        s += e[bl + b0] * C::new(z.re as f64, z.im as f64) * c;
                     }
-                    img[k * np + p] = s;
+                    let i = 2 * (offsets[si] + k * np + p);
+                    flat[i] = s.re;
+                    flat[i + 1] = s.im;
                 }
             }
+        }
+        self.part.sum(&mut flat);
+        for (si, site) in self.sites.iter().enumerate() {
+            let np = site.np;
+            let img: Vec<C> = flat[2 * offsets[si]..2 * (offsets[si] + nl * np)].chunks_exact(2).map(|z| C::new(z[0], z[1])).collect();
             let q: Vec<f64> = (0..np).map(|p| (0..nl).map(|k| img[k * np + p].norm_sqr()).sum()).collect();
             let (a, b): (f64, f64) = (q.iter().map(|v| v * v).sum(), q.iter().sum());
             let s_multi = a / (b * b);
@@ -137,7 +178,7 @@ impl Problem<'_> {
             }
             // d(contrast)/d(power_p) weights.
             let wq: Vec<f64> = q.iter().map(|&qp| 2. * (qp * b - a) / (b * b * b) / n_multi).collect();
-            for (k, lk) in self.looks.iter().enumerate() {
+            for (k, lk) in own.iter().enumerate() {
                 let (ak, bk) = ab_looks[k];
                 // Combined weight per pixel times conj(I_kp).
                 let h: Vec<C> = (0..np)
@@ -147,16 +188,19 @@ impl Problem<'_> {
                         ikp.conj() * (wq[p] + wl)
                     })
                     .collect();
-                for &(bb, c) in lk {
+                for &(bl, c) in lk {
                     let mut acc = C::default();
                     for p in 0..np {
-                        let z = site.g[p * nb + bb];
+                        let z = site.g[p * nbl + bl];
                         acc += h[p] * C::new(z.re as f64, z.im as f64);
                     }
                     // d|I|^2/dpsi_b = -2 Im(conj(I) c e^{i psi_b} G_b)
-                    grad[bb] += -2. * c * (acc * e[bb]).im;
+                    grad[bl + b0] += -2. * c * (acc * e[bl + b0]).im;
                 }
             }
+        }
+        if want_grad {
+            self.part.sum(&mut grad);
         }
         // Smoothness penalty on second differences.
         let mut penalty = 0.;
@@ -255,11 +299,13 @@ fn maximise(pb: &Problem, iterations: usize) -> Vec<f64> {
             t *= 0.5;
         }
         if !accepted {
-            println!("line search stalled at iteration {it}");
+            if pb.part.root() {
+                println!("line search stalled at iteration {it}");
+            }
             break;
         }
         step0 = (step0 * 1.2).min(1.);
-        if it % 5 == 0 {
+        if it % 5 == 0 && pb.part.root() {
             println!("iteration {it:3}: objective {f:.6}");
         }
     }
@@ -337,7 +383,7 @@ fn smooth_penalty(c: &[f64], mu: f64, grad: Option<&mut [f64]>) -> f64 {
 
 /// Sequential short-look grid search for the Doppler-error knots, then global L-BFGS
 /// refinement with Hann looks of look_s seconds. Returns (psi increment, knot values in Hz).
-fn rate_estimate(sites: &[Site], nb: usize, block_s: f64, knot_s: f64, window_s: f64, mu: f64, iterations: usize, look_s: f64) -> (Vec<f64>, Vec<f64>) {
+fn rate_estimate<'a>(sites: &'a [Site], nb: usize, block_s: f64, knot_s: f64, window_s: f64, mu: f64, iterations: usize, look_s: f64, part: Part<'a>) -> (Vec<f64>, Vec<f64>) {
     let basis = RateBasis::new(nb, block_s, knot_s);
     let mut c = vec![0.; basis.nk];
     let short = looks_of(nb, block_s, window_s);
@@ -351,7 +397,7 @@ fn rate_estimate(sites: &[Site], nb: usize, block_s: f64, knot_s: f64, window_s:
             continue;
         }
         let used: Vec<Vec<(usize, f64)>> = if m == 0 { vec![short[0].clone()] } else { vec![short[m - 1].clone(), short[m].clone()] };
-        let mut pb = Problem { sites, nb, looks: used, lambda: 0., norm: Vec::new() };
+        let mut pb = Problem { sites, nb, looks: used, lambda: 0., norm: Vec::new(), part };
         pb.norm = pb.eval(&basis.psi(&c), false).2;
         let score = |c: &[f64]| pb.eval(&basis.psi(c), false).0 - smooth_penalty(c, mu, None);
         for sweep in 0..2 {
@@ -376,9 +422,9 @@ fn rate_estimate(sites: &[Site], nb: usize, block_s: f64, knot_s: f64, window_s:
             *v = last;
         }
     }
-    println!("sequential stage: {} short looks of {window_s} s in {:.0} s", short.len(), t0.elapsed().as_secs_f64());
+    if part.root() { println!("sequential stage: {} short looks of {window_s} s in {:.0} s", short.len(), t0.elapsed().as_secs_f64()); }
     // Global refinement with the objective looks.
-    let mut pb = Problem { sites, nb, looks: looks_of(nb, block_s, look_s), lambda: 0., norm: Vec::new() };
+    let mut pb = Problem { sites, nb, looks: looks_of(nb, block_s, look_s), lambda: 0., norm: Vec::new(), part };
     pb.norm = pb.eval(&basis.psi(&c), false).2;
     let start = pb.eval(&basis.psi(&c), false).0;
     let f = |x: &[f64], want: bool| -> (f64, Vec<f64>) {
@@ -391,7 +437,10 @@ fn rate_estimate(sites: &[Site], nb: usize, block_s: f64, knot_s: f64, window_s:
         (v - pen, g)
     };
     let c = lbfgs(&f, c, iterations);
-    println!("global refinement: objective {start:.4} -> {:.4}", pb.eval(&basis.psi(&c), false).0);
+    let end = pb.eval(&basis.psi(&c), false).0;
+    if part.root() {
+        println!("global refinement: objective {start:.4} -> {end:.4}");
+    }
     (basis.psi(&c), c)
 }
 
@@ -488,23 +537,38 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     }
     let np = points.len();
     let nb = (SPAN_S / o.block_s).ceil() as usize;
+    // This rank owns the contiguous blocks b0..b1 (a time range); nothing is replicated.
+    let (size, me) = (world.size() as usize, world.rank() as usize);
+    let (b0, b1) = (me * nb / size, (me + 1) * nb / size);
+    let nbl = b1 - b0;
+    let (t_lo, t_hi) = (b0 as f64 * o.block_s, if b1 == nb { SPAN_S } else { b1 as f64 * o.block_s });
+    // Geometry blocks (10 minutes) needed for this time range at the corrected pulse times.
+    let geo_of = |t: f64| (((t + o.time_offset).clamp(0., SPAN_S - 1e-6)) / 600.) as usize;
+    let (gb0, gb1) = (geo_of(t_lo), geo_of(t_hi - 1e-6));
     if rank0 {
-        println!("{} regions, {np} pixels, {nb} blocks of {} s; block sums {:.0} MB per rank", o.regions.len(), o.block_s, (np * nb * 8) as f64 / 1e6);
+        println!(
+            "{} regions, {np} pixels, {nb} blocks of {} s; block sums {:.0} MB in total, about {:.0} MB per rank",
+            o.regions.len(), o.block_s, (np * nb * 8) as f64 / 1e6, (np * nb.div_ceil(size) * 8) as f64 / 1e6
+        );
     }
-    // Chebyshev delay per pixel per 10-minute block, each block fitted by one owner rank.
-    let mut coef = Vec::with_capacity(24 * 13 * np);
+    // Chebyshev delay per pixel per 10-minute block, each block fitted by one owner rank and
+    // kept only by the ranks whose time range uses it.
+    let mut coef = vec![0.; (gb1 - gb0 + 1) * 13 * np];
+    let mut chunk = vec![0.; 13 * np];
     for (block, aperture) in raw.chunks_exact(13 * 36).enumerate() {
         let frames: Vec<Frame> = aperture.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
         let owner = block as i32 % world.size();
-        let mut chunk = vec![0.; 13 * np];
         if world.rank() == owner {
             for (&p, c) in points.iter().zip(chunk.chunks_exact_mut(13)) {
                 c.copy_from_slice(&fit(&frames.iter().map(|f| f.delay(p)).collect::<Vec<_>>()));
             }
         }
         world.process_at_rank(owner).broadcast_into(&mut chunk[..]);
-        coef.extend(chunk);
+        if (gb0..=gb1).contains(&block) {
+            coef[(block - gb0) * 13 * np..(block - gb0 + 1) * 13 * np].copy_from_slice(&chunk);
+        }
     }
+    drop(chunk);
     let prior: Option<(Vec<f64>, Vec<f64>)> = match &o.prior {
         Some(p) => {
             let h = hdf5::File::open(p)?;
@@ -512,18 +576,27 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         }
         None => None,
     };
-    let mut g = vec![Complex32::default(); np * nb];
+    let mut g = vec![Complex32::default(); np * nbl];
     let sinc = Sinc::new();
     let mut planner = FftPlanner::new();
     let t0 = std::time::Instant::now();
-    for shard in (world.rank() as usize..128).step_by(world.size() as usize) {
+    // Every shard interleaves pulses over the whole night in time order; read only the rows in
+    // this rank's time range.
+    for shard in 0..128 {
         let h = hdf5::File::open(root.join(format!("experiment-1652-2100/echoes/rank-{shard:03}.h5")))?;
-        let time = read_vec(&h, "utc_s")?;
-        let gate = read_vec(&h, "gate_start_s")?;
-        let fd = read_vec(&h, "removed_doppler_hz")?;
+        let all_time = read_vec(&h, "utc_s")?;
+        ensure!(all_time.windows(2).all(|w| w[1] >= w[0]), "shard {shard} is not in time order");
+        let ra = all_time.partition_point(|&u| u - epoch < t_lo);
+        let rb = all_time.partition_point(|&u| u - epoch < t_hi);
+        if ra == rb {
+            continue;
+        }
+        let time = &all_time[ra..rb];
+        let gate = read_vec(&h, "gate_start_s")?[ra..rb].to_vec();
+        let fd = read_vec(&h, "removed_doppler_hz")?[ra..rb].to_vec();
         let ds = h.dataset("complex_echo")?;
         let ns = ds.shape()[1];
-        let voltage = ds.read_raw::<f32>()?;
+        let voltage: Vec<f32> = ds.read_slice::<f32, _, ndarray::Ix3>((ra..rb, .., ..))?.into_iter().collect();
         let nf = (2 * ns).next_power_of_two();
         let fwd = planner.plan_fft_forward(nf);
         let inv = planner.plan_fft_inverse(nf);
@@ -549,8 +622,10 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             let block = (tg / 600.) as usize;
             let x = (tg.rem_euclid(600.) - 300.) / 300.;
             let b = ((t / o.block_s) as usize).min(nb - 1);
+            ensure!(b >= b0 && b < b1 && block >= gb0 && block <= gb1, "pulse outside this rank's range");
+            let (bl, gl) = (b - b0, block - gb0);
             for p in 0..np {
-                let tau = eval(&coef[(block * np + p) * 13..(block * np + p) * 13 + 13], x);
+                let tau = eval(&coef[(gl * np + p) * 13..(gl * np + p) * 13 + 13], x);
                 let delay = tau.rem_euclid(IPP);
                 let sample = (delay + o.delay_bias - gate[i]) * FS;
                 if sample < 32. || sample > ns as f64 - 33. {
@@ -558,48 +633,44 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                 }
                 let phase = std::f64::consts::TAU * (FC * (tau - 2.4) + fd[i] * delay).rem_euclid(1.) + extra;
                 let v = sinc.at(&row[..ns], sample) * C::from_polar(1., phase);
-                g[p * nb + b] += Complex32::new(v.re as f32, v.im as f32);
+                g[p * nbl + bl] += Complex32::new(v.re as f32, v.im as f32);
             }
         }
     }
+    drop(coef);
     world.barrier();
     if rank0 {
         println!("block sums formed in {:.0} s", t0.elapsed().as_secs_f64());
     }
-    let flat = unsafe { std::slice::from_raw_parts(g.as_ptr() as *const f32, g.len() * 2) };
-    let root_proc = world.process_at_rank(0);
-    if !rank0 {
-        root_proc.reduce_into(flat, SystemOperation::sum());
-        return Ok(());
-    }
-    let mut sum = vec![0f32; flat.len()];
-    root_proc.reduce_into_root(flat, &mut sum[..], SystemOperation::sum());
-    drop(g);
-    let all: Vec<Complex32> = sum.chunks_exact(2).map(|z| Complex32::new(z[0], z[1])).collect();
-    drop(sum);
     let mut sites = Vec::new();
     let mut offset = 0;
     for &c in &counts {
-        sites.push(Site { np: c, g: all[offset * nb..(offset + c) * nb].to_vec() });
+        sites.push(Site { np: c, g: g[offset * nbl..(offset + c) * nbl].to_vec() });
         offset += c;
     }
-    drop(all);
+    drop(g);
+    let part = Part { b0, nbl, comm: Some(world) };
     let looks = looks_of(nb, o.block_s, o.look_s);
-    println!("{} Hann looks of {} s", looks.len(), o.look_s);
-    let mut pb = Problem { sites: &sites, nb, looks, lambda: o.lambda, norm: Vec::new() };
+    if rank0 {
+        println!("{} Hann looks of {} s", looks.len(), o.look_s);
+    }
+    let mut pb = Problem { sites: &sites, nb, looks, lambda: o.lambda, norm: Vec::new(), part };
     let zero = vec![0.; nb];
     let (_, _, c0) = pb.eval(&zero, false);
     pb.norm = c0.clone();
     let mut knots: Vec<f64> = Vec::new();
     let psi = match o.rate_knot_s {
         Some(knot_s) => {
-            let (psi, c) = rate_estimate(&sites, nb, o.block_s, knot_s, o.window_s, o.mu, o.iterations, o.look_s);
+            let (psi, c) = rate_estimate(&sites, nb, o.block_s, knot_s, o.window_s, o.mu, o.iterations, o.look_s, part);
             knots = c;
             psi
         }
         None => maximise(&pb, o.iterations),
     };
     let (fin, _, c1) = pb.eval(&psi, false);
+    if !rank0 {
+        return Ok(());
+    }
     println!("objective {:.6} -> {:.6}", (pb.norm.len() * 2) as f64 - 0., fin);
     for (i, (a, b)) in c0.iter().zip(&c1).enumerate() {
         let ml0 = a.1.iter().sum::<f64>() / a.1.len() as f64;
@@ -700,7 +771,7 @@ mod tests {
             .map(|_| Site { np, g: (0..np * nb).map(|_| Complex32::new(rnd() as f32, rnd() as f32)).collect() })
             .collect();
         let looks: Vec<Vec<(usize, f64)>> = (0..3).map(|k| (k * 6..k * 6 + 12).map(|b| (b, 0.3 + 0.05 * (b % 5) as f64)).collect()).collect();
-        let mut pb = Problem { sites: &sites, nb, looks, lambda: 1e-2, norm: Vec::new() };
+        let mut pb = Problem { sites: &sites, nb, looks, lambda: 1e-2, norm: Vec::new(), part: Part::whole(nb) };
         let zero = vec![0.; nb];
         pb.norm = pb.eval(&zero, false).2;
         let psi: Vec<f64> = (0..nb).map(|_| rnd()).collect();
@@ -772,14 +843,14 @@ mod rate_tests {
             })
             .collect();
         {
-            let pb = Problem { sites: &sites, nb, looks: looks_of(nb, block_s, LOOK_S), lambda: 0., norm: Vec::new() };
+            let pb = Problem { sites: &sites, nb, looks: looks_of(nb, block_s, LOOK_S), lambda: 0., norm: Vec::new(), part: Part::whole(nb) };
             let z = vec![0.; nb];
             let n0 = pb.eval(&z, false).2;
             let pb = Problem { norm: n0, ..pb };
             println!("objective at zero {:.3}, at truth {:.3}", pb.eval(&z, false).0, pb.eval(&eps, false).0);
         }
         let iters: usize = std::env::var("RATE_TEST_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
-        let (psi, knots) = rate_estimate(&sites, nb, block_s, 60., 300., 1e3, iters, LOOK_S);
+        let (psi, knots) = rate_estimate(&sites, nb, block_s, 60., 300., 1e3, iters, LOOK_S, Part::whole(nb));
         // High-pass both Doppler curves with a 60-minute running mean and compare.
         let truth_k: Vec<f64> = (0..knots.len()).map(|j| truth_df(j as f64 * 60.)).collect();
         let hp = |v: &[f64]| -> Vec<f64> {

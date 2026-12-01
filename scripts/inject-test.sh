@@ -17,7 +17,7 @@ target/release/inject-phase $prior $out/injected.h5 1 300 0.7 1200"
 args=()
 for f in "$ff"/points/site-*.h5; do args+=(--points "$f"); done
 for L in 3600 1800; do
-  sbatch --wait --ntasks=24 --mem=200G -J claude-inj-$L -o "$out/af-$L.log" scripts/slurm-autofocus-points.sh $root "$out/phase-$L.h5" "$out/injected.h5" \
+  sbatch --wait --ntasks=24 --mem=48G -J claude-inj-$L -o "$out/af-$L.log" scripts/slurm-autofocus-points.sh $root "$out/phase-$L.h5" "$out/injected.h5" \
     "${args[@]}" --half-km 0.5 --step-km 0.03 --block-seconds 10 --lambda 1e-3 --look-seconds $L $geo > /dev/null &
 done
 wait

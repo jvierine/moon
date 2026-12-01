@@ -5,8 +5,8 @@
 # than the cross-range resolution) placed where the map-1 image has the most structure (highest
 # box contrast: crater rims, walls, clusters of small craters), two per every 20th patch.
 # Prior is the current phase; objective looks of 60 minutes. Scored like focus-fine.sh on the
-# 12 fine test patches (not used for training). Block sums grow with box area, so the larger
-# variants run with fewer ranks per node (every rank holds all block sums).
+# 12 fine test patches (not used for training). Ranks hold disjoint time ranges of the block
+# sums, so memory is the total block-sum size plus per-rank geometry, not ranks x total.
 # Usage (login node): scripts/focus-boxes.sh OUT PRIOR_PHASE_H5 FINE_DIR
 set -euo pipefail
 out=${1:?}; prior=${2:?}; fine=${3:?}
@@ -28,9 +28,9 @@ done"
 pts() { for f in "$out"/points/w$1-*.h5; do printf -- '--points %s ' "$f"; done; }
 echo "$(ls "$out"/points/w6-*.h5 | wc -l) patches with boxes"
 # Variants: name half_km step_km block_seconds lambda box_width ranks
-variants=("w6-b30 3 0.06 30 1e-4 6 16" "w12-b30 6 0.09 30 1e-4 12 8" "w6-b15 3 0.06 15 1e-4 6 8")
+variants=("w6-b30 3 0.06 30 1e-4 6 32" "w12-b30 6 0.09 30 1e-4 12 32" "w6-b15 3 0.06 15 1e-4 6 32")
 for v in "${variants[@]}"; do set -- $v
-  sbatch --parsable --ntasks=$7 --mem=200G -J claude-af-$1 -o "$out/af-$1.log" scripts/slurm-autofocus-points.sh $root "$out/phase-$1.h5" "$prior" \
+  sbatch --parsable --ntasks=$7 --mem=80G -J claude-af-$1 -o "$out/af-$1.log" scripts/slurm-autofocus-points.sh $root "$out/phase-$1.h5" "$prior" \
     $(pts $6) --half-km $2 --step-km $3 --block-seconds $4 --lambda $5 --look-seconds 3600 $geo > /dev/null
 done
 while squeue -h -u "$USER" -o %j | grep -qE '^claude-af-w'; do sleep 60; done
