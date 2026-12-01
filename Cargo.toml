@@ -210,6 +210,9 @@ name = "tec-phase"
 path = "src/bin/tec-phase.rs"
 
 [[bin]]
+name = "find-boxes"
+
+[[bin]]
 name = "smooth-phase"
 
 [[bin]]

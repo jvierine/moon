@@ -2,9 +2,11 @@
 # Larger autofocus boxes. A phase error of period T displaces energy by about 500 km s / T
 # in cross-range here (1.6-2.8 mHz/km Doppler gradient), so a box of width W only constrains
 # periods above roughly 1000 km s / W. Boxes of 6 and 12 km (sampled at 60 and 90 m, finer
-# than the cross-range resolution) around well-separated bright targets from every 20th map-1
-# patch; prior is the current phase; objective looks of 60 minutes. Scored like focus-fine.sh
-# on the 12 fine test patches (not used for training).
+# than the cross-range resolution) placed where the map-1 image has the most structure (highest
+# box contrast: crater rims, walls, clusters of small craters), two per every 20th patch.
+# Prior is the current phase; objective looks of 60 minutes. Scored like focus-fine.sh on the
+# 12 fine test patches (not used for training). Block sums grow with box area, so the larger
+# variants run with fewer ranks per node (every rank holds all block sums).
 # Usage (login node): scripts/focus-boxes.sh OUT PRIOR_PHASE_H5 FINE_DIR
 set -euo pipefail
 out=${1:?}; prior=${2:?}; fine=${3:?}
@@ -15,20 +17,21 @@ geo="--time-offset -0.230 --delay-bias 6.43e-6"
 export PATH=/opt/slurm/slurm-22.05.11/bin:$PATH
 mkdir -p "$out/points"
 srun -n1 -c8 --mem=16G -t 60 -J claude-findpts bash -c "source scripts/env-sanya.sh
-cargo build --release --features mpi,plot --bin find-points --bin autofocus-sharpness --bin fft-patch-looks --bin sharpness-report 2>&1 | tail -1
+cargo build --release --features mpi,plot --bin find-boxes --bin autofocus-sharpness --bin fft-patch-looks --bin sharpness-report 2>&1 | tail -1
 i=0
 for p in \$(ls $o/map1/patches/patch-*.h5 | awk 'NR % 20 == 7'); do
-  target/release/find-points \$p $out/points/site-\$(printf %03d \$i).h5 --n 2 --min-sep-km 15 --window -45 45 -45 45 --min-db 4 > /dev/null || true
+  for w in 6 12; do
+    target/release/find-boxes \$p $out/points/w\$w-\$(printf %03d \$i).h5 --width \$w --n 2 --window -45 45 -45 45 > /dev/null || true
+  done
   i=\$((i+1))
 done"
-args=()
-for f in "$out"/points/site-*.h5; do args+=(--points "$f"); done
-echo "$(( ${#args[@]} / 2 )) point files"
-# Variants: name half_km step_km block_seconds lambda
-variants=("w6-b30 3 0.06 30 1e-4" "w12-b30 6 0.09 30 1e-4" "w6-b15 3 0.06 15 1e-4")
+pts() { for f in "$out"/points/w$1-*.h5; do printf -- '--points %s ' "$f"; done; }
+echo "$(ls "$out"/points/w6-*.h5 | wc -l) patches with boxes"
+# Variants: name half_km step_km block_seconds lambda box_width ranks
+variants=("w6-b30 3 0.06 30 1e-4 6 16" "w12-b30 6 0.09 30 1e-4 12 8" "w6-b15 3 0.06 15 1e-4 6 8")
 for v in "${variants[@]}"; do set -- $v
-  sbatch --parsable --ntasks=24 --mem=200G -J claude-af-$1 -o "$out/af-$1.log" scripts/slurm-autofocus-points.sh $root "$out/phase-$1.h5" "$prior" \
-    "${args[@]}" --half-km $2 --step-km $3 --block-seconds $4 --lambda $5 --look-seconds 3600 $geo > /dev/null
+  sbatch --parsable --ntasks=$7 --mem=200G -J claude-af-$1 -o "$out/af-$1.log" scripts/slurm-autofocus-points.sh $root "$out/phase-$1.h5" "$prior" \
+    $(pts $6) --half-km $2 --step-km $3 --block-seconds $4 --lambda $5 --look-seconds 3600 $geo > /dev/null
 done
 while squeue -h -u "$USER" -o %j | grep -qE '^claude-af-w'; do sleep 60; done
 for v in "${variants[@]}"; do set -- $v
