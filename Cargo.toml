@@ -190,3 +190,8 @@ path = "src/bin/map-tiles.rs"
 name = "leading-edge"
 path = "src/bin/leading-edge.rs"
 required-features = ["mpi"]
+
+[[bin]]
+name = "plot-joint"
+path = "src/bin/plot-joint.rs"
+required-features = ["plot"]
