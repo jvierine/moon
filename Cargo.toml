@@ -185,3 +185,8 @@ required-features = ["plot"]
 [[bin]]
 name = "map-tiles"
 path = "src/bin/map-tiles.rs"
+
+[[bin]]
+name = "leading-edge"
+path = "src/bin/leading-edge.rs"
+required-features = ["mpi"]
