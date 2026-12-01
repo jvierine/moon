@@ -210,6 +210,10 @@ name = "tec-phase"
 path = "src/bin/tec-phase.rs"
 
 [[bin]]
+name = "plot-tec-rate"
+required-features = ["plot"]
+
+[[bin]]
 name = "plot-tec-curve"
 path = "src/bin/plot-tec-curve.rs"
 required-features = ["plot"]
