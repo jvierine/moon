@@ -1,7 +1,8 @@
 //! Render a mosaic as the Moon seen from Earth (orthographic) or as a latitude-longitude map.
 //!
 //! plot-map ROOT MOSAIC_H5 OUTPUT [--pixel-km D] [--latlon] [--view LON LAT HALF_KM] [--lroc WAC_TIF]
-//!          [--title T]
+//!          [--title T] [--no-heading]
+//! --no-heading omits the title and subtitle (for figures captioned in a document).
 //! --lroc (with --view) adds the LROC WAC global morphologic mosaic (100 m, June 2013) beside the
 //! radar map in the same projection, each output pixel the mean of 5 x 5 bilinear samples.
 //! The orthographic view is centred on the sub-radar point at the middle of the observation
@@ -79,7 +80,8 @@ const R: f64 = 1737.4;
 fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
     let latlon = a.iter().any(|v| v == "--latlon");
-    a.retain(|v| v != "--latlon");
+    let headed = !a.iter().any(|v| v == "--no-heading");
+    a.retain(|v| v != "--latlon" && v != "--no-heading");
     let mut take = |flag: &str| -> Option<String> { a.iter().position(|v| v == flag).map(|i| a.drain(i..i + 2).nth(1).unwrap()) };
     let px: f64 = take("--pixel-km").map(|v| v.parse().unwrap()).unwrap_or(2.);
     let title = take("--title").unwrap_or_else(|| "The Moon at 440 MHz".into());
@@ -191,7 +193,9 @@ fn main() -> Result<()> {
     let med = fin[fin.len() / 2];
     let shown: Vec<f64> = vals.iter().map(|v| if v.is_finite() { (v.clamp(lo, hi)) - med } else { lo - med }).collect();
     let pair = optical.is_some();
+    let top = if headed { 22. } else { 6. };
     let (w, hgt) = if latlon { (240., 160.) } else if pair { (360., 215.) } else { (200., 215.) };
+    let hgt = hgt - (22. - top);
     let mut fig = Figure::new(IntendedUse::ArticleWide);
     fig.width_mm = w;
     fig.height_mm = hgt;
@@ -209,7 +213,7 @@ fn main() -> Result<()> {
         ax.yticks = ax.xticks.clone();
     }
     let (pw, ph) = if latlon { (200., 100.) } else { (160., 160.) };
-    let mut p = Panel::new(Rect::new(24., 22., pw, ph), ax.clone());
+    let mut p = Panel::new(Rect::new(24., top, pw, ph), ax.clone());
     p.push(Layer::Pcolormesh(Field::new(xe.clone(), ye.clone(), shown, sc)?));
     fig.panels.push(p);
     if let Some(v) = &optical {
@@ -220,12 +224,12 @@ fn main() -> Result<()> {
         let mut ax2 = ax.clone();
         ax2.ylabel = String::new();
         let x2 = 24. + pw + 12.;
-        let mut q = Panel::new(Rect::new(x2, 22., pw, ph), ax2);
+        let mut q = Panel::new(Rect::new(x2, top, pw, ph), ax2);
         q.push(Layer::Pcolormesh(Field::new(xe.clone(), ye.clone(), v.iter().map(|x| x.clamp(olo, ohi)).collect(), so)?));
         fig.panels.push(q);
         let st = [5., 10., 20., 25., 50.].into_iter().find(|s| (ohi - olo) / s <= 7.).unwrap_or(100.);
         let t: Vec<f64> = ((olo / st).ceil() as i32..=(ohi / st).floor() as i32).map(|i| i as f64 * st).collect();
-        let mut b2 = Colorbar::new(Rect::new(x2, 22. + ph + 16., pw, 2.5), so, "LROC WAC morphologic mosaic (8-bit number)".to_string(), t);
+        let mut b2 = Colorbar::new(Rect::new(x2, top + ph + 16., pw, 2.5), so, "LROC WAC morphologic mosaic (8-bit number)".to_string(), t);
         b2.horizontal = true;
         fig.colorbars.push(b2);
     }
@@ -233,11 +237,13 @@ fn main() -> Result<()> {
         let st = [1., 2., 4., 5., 10.].into_iter().find(|s| (hi - lo) / s <= 7.).unwrap_or(20.);
         (((lo - med) / st).ceil() as i32..=((hi - med) / st).floor() as i32).map(|i| i as f64 * st).collect()
     };
-    let mut bar = Colorbar::new(Rect::new(24., 22. + ph + 16., pw, 2.5), sc, "Power relative to the map median (dB)".to_string(), ticks);
+    let mut bar = Colorbar::new(Rect::new(24., top + ph + 16., pw, 2.5), sc, "Power relative to the map median (dB)".to_string(), ticks);
     bar.horizontal = true;
     fig.colorbars.push(bar);
     let what = if pair { "left: focused delay-Doppler patches on LOLA LDEM\\_64, 27 November 2026; right: LROC WAC 100 m mosaic" } else { "Focused delay-Doppler patches on LOLA LDEM\\_64, 27 November 2026" };
-    fig.heading(title, Some(&format!("{what}; {sub}")))?;
+    if headed {
+        fig.heading(title, Some(&format!("{what}; {sub}")))?;
+    }
     fig.save(&a[3])?;
     Ok(())
 }
