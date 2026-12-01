@@ -56,5 +56,28 @@ fn main() -> Result<()> {
         let ((ae, pe), (ar, pr)) = (amp(&e), amp(&r));
         println!("period {p:.0} s: injected {ae:.3} rad, recovered {ar:.3} rad (ratio {:.2}), phase lag {:.0} deg", ar / ae, (pr - pe).to_degrees());
     }
+    // Where the part of the difference unrelated to the injection lives: rms of r - e in
+    // octave bands of period (FFT of the detrended series).
+    let d: Vec<f64> = r.iter().zip(&e).map(|(x, y)| x - y).collect();
+    let dt = t[1] - t[0];
+    let m = d.len();
+    let mut power = vec![0.; m / 2 + 1];
+    for (k, pk) in power.iter_mut().enumerate() {
+        let (mut re, mut im) = (0., 0.);
+        for (j, v) in d.iter().enumerate() {
+            let a = std::f64::consts::TAU * (k * j) as f64 / m as f64;
+            re += v * a.cos();
+            im -= v * a.sin();
+        }
+        *pk = (re * re + im * im) / (m * m) as f64 * if k == 0 || 2 * k == m { 1. } else { 2. };
+    }
+    let mut lo = 2. * dt;
+    println!("residual (difference not explained by the injection) by period band:");
+    while lo < m as f64 * dt {
+        let hi = 2. * lo;
+        let band: f64 = (1..power.len()).filter(|&k| { let per = m as f64 * dt / k as f64; per >= lo && per < hi }).map(|k| power[k]).sum();
+        println!("  {lo:6.0}-{hi:6.0} s: {:.3} rad rms", band.sqrt());
+        lo = hi;
+    }
     Ok(())
 }
