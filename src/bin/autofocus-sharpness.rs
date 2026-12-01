@@ -23,8 +23,8 @@
 //! piecewise linear with knots every K s, the phase being its integral (no 2 pi slips). It is
 //! built sequentially with Hann looks of --window-seconds W (default 300) overlapping by half:
 //! for each new look only the knots in its second half are free and are grid-searched for the
-//! sharpest pair (previous look, new look). The curve is then refined jointly with 30-minute
-//! looks by L-BFGS. --mu sets the penalty on knot-to-knot changes of delta_f (Hz^-2).
+//! sharpest pair (previous look, new look). The curve is then refined jointly with the
+//! --look-seconds looks by L-BFGS. --mu sets the penalty on knot-to-knot changes of delta_f (Hz^-2).
 use anyhow::{ensure, Result};
 use lunar_sar::{
     cheby::{eval, fit},
@@ -336,8 +336,8 @@ fn smooth_penalty(c: &[f64], mu: f64, grad: Option<&mut [f64]>) -> f64 {
 }
 
 /// Sequential short-look grid search for the Doppler-error knots, then global L-BFGS
-/// refinement with 30-minute looks. Returns (psi increment, knot values in Hz).
-fn rate_estimate(sites: &[Site], nb: usize, block_s: f64, knot_s: f64, window_s: f64, mu: f64, iterations: usize) -> (Vec<f64>, Vec<f64>) {
+/// refinement with Hann looks of look_s seconds. Returns (psi increment, knot values in Hz).
+fn rate_estimate(sites: &[Site], nb: usize, block_s: f64, knot_s: f64, window_s: f64, mu: f64, iterations: usize, look_s: f64) -> (Vec<f64>, Vec<f64>) {
     let basis = RateBasis::new(nb, block_s, knot_s);
     let mut c = vec![0.; basis.nk];
     let short = looks_of(nb, block_s, window_s);
@@ -377,8 +377,8 @@ fn rate_estimate(sites: &[Site], nb: usize, block_s: f64, knot_s: f64, window_s:
         }
     }
     println!("sequential stage: {} short looks of {window_s} s in {:.0} s", short.len(), t0.elapsed().as_secs_f64());
-    // Global refinement with 30-minute looks.
-    let mut pb = Problem { sites, nb, looks: looks_of(nb, block_s, LOOK_S), lambda: 0., norm: Vec::new() };
+    // Global refinement with the objective looks.
+    let mut pb = Problem { sites, nb, looks: looks_of(nb, block_s, look_s), lambda: 0., norm: Vec::new() };
     pb.norm = pb.eval(&basis.psi(&c), false).2;
     let start = pb.eval(&basis.psi(&c), false).0;
     let f = |x: &[f64], want: bool| -> (f64, Vec<f64>) {
@@ -593,7 +593,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let mut knots: Vec<f64> = Vec::new();
     let psi = match o.rate_knot_s {
         Some(knot_s) => {
-            let (psi, c) = rate_estimate(&sites, nb, o.block_s, knot_s, o.window_s, o.mu, o.iterations);
+            let (psi, c) = rate_estimate(&sites, nb, o.block_s, knot_s, o.window_s, o.mu, o.iterations, o.look_s);
             knots = c;
             psi
         }
@@ -779,7 +779,7 @@ mod rate_tests {
             println!("objective at zero {:.3}, at truth {:.3}", pb.eval(&z, false).0, pb.eval(&eps, false).0);
         }
         let iters: usize = std::env::var("RATE_TEST_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
-        let (psi, knots) = rate_estimate(&sites, nb, block_s, 60., 300., 1e3, iters);
+        let (psi, knots) = rate_estimate(&sites, nb, block_s, 60., 300., 1e3, iters, LOOK_S);
         // High-pass both Doppler curves with a 60-minute running mean and compare.
         let truth_k: Vec<f64> = (0..knots.len()).map(|j| truth_df(j as f64 * 60.)).collect();
         let hp = |v: &[f64]| -> Vec<f64> {
