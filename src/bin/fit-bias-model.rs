@@ -11,6 +11,9 @@
 //! compensation, a Doppler error of -fc tddot dt, and a delay error tdot dt.
 //!   delay:   dtau = c_t + dt * tdot + (2 / c) dR * mu          (offset, time tag, radius)
 //! Each is fitted by least squares over all site-looks; nested sub-models are reported too.
+//! Constancy: the night is split into three windows of looks; the Doppler fit then has one
+//! common offset and one time tag per window, the delay fit one offset per window plus a
+//! common radius term. A per-look table (UTC, site, tdot, tddot, df, dtau) follows.
 use anyhow::{ensure, Result};
 use lunar_sar::{
     cheby::{eval, fit},
@@ -67,6 +70,7 @@ fn main() -> Result<()> {
         .map(|b| b.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect())
         .collect();
     let mut drows = Vec::new(); // (tdot, tddot, measured df)
+    let mut meta = Vec::new(); // (look index, mid UTC, site)
     let mut trows = Vec::new(); // (tdot, mu, measured dtau)
     for spec in &a[2..] {
         let (patch, shifts) = spec.split_once('=').ok_or_else(|| anyhow::anyhow!("expected PATCH=SHIFTS"))?;
@@ -100,6 +104,7 @@ fn main() -> Result<()> {
             }
             drows.push((v / sw, acc / sw, -rate[k] * sc[k] / std::f64::consts::TAU));
             trows.push((v / sw, m / sw, sr[k] * delay[k]));
+            meta.push((k, 0.5 * (utc[2 * k] + utc[2 * k + 1]), Path::new(patch).file_stem().unwrap().to_string_lossy().to_string()));
         }
     }
     let n = drows.len();
@@ -150,6 +155,41 @@ fn main() -> Result<()> {
             };
         }
         println!("  {label:30} rms {:.3} us:{s}", rms * 1e6);
+    }
+    let nl = meta.iter().map(|m| m.0).max().unwrap() + 1;
+    let win = |k: usize| (3 * k / nl).min(2);
+    let rows: Vec<(Vec<f64>, f64)> = drows
+        .iter()
+        .zip(&meta)
+        .map(|(&(_, acc, y), m)| ((0..4).map(|c| if c == 0 { 1. } else if c - 1 == win(m.0) { -FC * acc } else { 0. }).collect(), y))
+        .collect();
+    let (p, rms) = lsq(&rows);
+    println!("Doppler, common offset and one time tag per third of the night: rms {:.3} mHz, c_f = {:.3} mHz", rms * 1e3, p[0] * 1e3);
+    let rows: Vec<(Vec<f64>, f64)> = trows
+        .iter()
+        .zip(&meta)
+        .map(|(&(_, mu, y), m)| ((0..4).map(|c| if c == 3 { 2. * mu / C_KM } else if c == win(m.0) { 1. } else { 0. }).collect(), y))
+        .collect();
+    let (q, rmsq) = lsq(&rows);
+    println!("delay, one offset per third of the night plus radius: rms {:.3} us, dR = {:.3} km", rmsq * 1e6, q[3]);
+    for w in 0..3 {
+        let ks: Vec<usize> = (0..nl).filter(|&k| win(k) == w).collect();
+        let stamp = |k: usize| meta.iter().find(|m| m.0 == k).map(|m| lunar_sar::stamp(m.1)[11..16].to_string()).unwrap();
+        let tddot: Vec<f64> = drows.iter().zip(&meta).filter(|(_, m)| win(m.0) == w).map(|(r, _)| r.1).collect();
+        println!(
+            "  looks {:2}-{:2} (mid {}-{}): dt = {:+.4} s   c_t = {:.3} us   mean fc*tddot = {:.4} Hz/s",
+            ks[0] + 1, ks[ks.len() - 1] + 1, stamp(ks[0]), stamp(ks[ks.len() - 1]), p[w + 1], q[w] * 1e6,
+            FC * tddot.iter().sum::<f64>() / tddot.len() as f64
+        );
+    }
+    println!("per look: mid UTC, site, tdot (us/s), fc*tddot (Hz/s), df (mHz), dtau (us)");
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| meta[i].1.total_cmp(&meta[j].1).then(meta[i].2.cmp(&meta[j].2)));
+    for i in order {
+        println!(
+            "  {} {:18} {:+8.4} {:+8.4} {:+8.2} {:+7.2}",
+            &lunar_sar::stamp(meta[i].1)[11..19], meta[i].2, drows[i].0 * 1e6, FC * drows[i].1, drows[i].2 * 1e3, trows[i].2 * 1e6
+        );
     }
     Ok(())
 }
