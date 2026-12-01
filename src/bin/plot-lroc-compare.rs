@@ -1,8 +1,8 @@
 //! Side-by-side comparison of LROC WAC and radar power on the same patch grid.
 //!
-//! plot-lroc-compare RADAR_H5 LROC_H5 OUTPUT [TITLE] [--look K]
-//! Left: LROC WAC DN. Right: radar look K (1-based) or, by default, the mean linear power of
-//! all looks, in dB relative to its median. Each panel has its own 1-99 percent gray scale.
+//! plot-lroc-compare RADAR_H5 LROC_H5 OUTPUT [TITLE] [--look K | --looks A B]
+//! Left: LROC WAC DN. Right: radar look K (1-based), the mean linear power of looks A..=B, or by
+//! default of all looks, in dB relative to its median. Each panel has its own 1-99 percent gray scale.
 use anyhow::{ensure, Result};
 use lunar_sar::*;
 use rustplotlib::*;
@@ -19,6 +19,11 @@ fn main() -> Result<()> {
         let k = a[i + 1].parse().unwrap();
         a.drain(i..i + 2);
         k
+    });
+    let span: Option<(usize, usize)> = a.iter().position(|v| v == "--looks").map(|i| {
+        let r = (a[i + 1].parse().unwrap(), a[i + 2].parse().unwrap());
+        a.drain(i..i + 3);
+        r
     });
     ensure!(a.len() >= 4, "usage: plot-lroc-compare RADAR_H5 LROC_H5 OUTPUT [TITLE] [--look K]");
     let h = hdf5::File::open(&a[1])?;
@@ -38,12 +43,17 @@ fn main() -> Result<()> {
             ensure!((1..=looks).contains(&k), "look out of range");
             p[(k - 1) * n * n..k * n * n].to_vec()
         }
-        None => (0..n * n)
-            .map(|i| {
-                let v: Vec<f64> = (0..looks).map(|k| p[k * n * n + i]).filter(|x| x.is_finite()).collect();
-                if v.len() == looks { v.iter().sum::<f64>() / looks as f64 } else { f64::NAN }
-            })
-            .collect(),
+        None => {
+            let (k0, k1) = span.unwrap_or((1, looks));
+            ensure!(1 <= k0 && k0 <= k1 && k1 <= looks, "look range out of range");
+            let m = k1 - k0 + 1;
+            (0..n * n)
+                .map(|i| {
+                    let v: Vec<f64> = (k0 - 1..k1).map(|k| p[k * n * n + i]).filter(|x| x.is_finite()).collect();
+                    if v.len() == m { v.iter().sum::<f64>() / m as f64 } else { f64::NAN }
+                })
+                .collect()
+        }
     };
     let mut fin: Vec<f64> = lin.iter().copied().filter(|x| x.is_finite() && *x > 0.).collect();
     fin.sort_by(f64::total_cmp);
@@ -81,7 +91,10 @@ fn main() -> Result<()> {
     }
     let radar_label = match look {
         Some(k) => format!("Radar look {k}: {} to {} UTC", &stamp(utc[2 * (k - 1)])[11..16], &stamp(utc[2 * k - 1])[11..16]),
-        None => format!("Radar, mean of {looks} looks"),
+        None => match span {
+            Some((k0, k1)) => format!("Radar, mean of looks {k0}-{k1} ({} to {} UTC)", &stamp(utc[2 * (k0 - 1)])[11..16], &stamp(utc[2 * k1 - 1])[11..16]),
+            None => format!("Radar, mean of {looks} looks"),
+        },
     };
     let mut bar = Colorbar::new(Rect::new(24. + size + 14., 158., size, 2.), sr, "Radar power relative to median (dB)".to_string(), {
         let st = [1., 2., 4., 5., 10.].into_iter().find(|s| (dhi - dlo) / s <= 6.).unwrap_or(20.);
