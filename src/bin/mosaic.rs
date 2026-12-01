@@ -9,8 +9,8 @@
 //! as the inverse of that product (large near the sub-radar point and the Doppler equator).
 //! The map is then a backscatter estimate up to one constant. With --geometry the density varies
 //! per patch cell as |n . (u x du/dt)| (n the sphere normal, u the Moon-fixed unit line of sight
-//! interpolated from the 10-minute mid-block frames at the look's mid-time), scaled to the stored
-//! centre value. Densities are floored at F (default 0.1) times the median centre density, so
+//! interpolated from the 10-minute mid-block frames at the look's mid-time), times one global
+//! calibration: the median ratio of the stored centre densities to that expression. Densities are floored at F (default 0.1) times the median centre density, so
 //! cells on the Doppler equator, where the first-order density vanishes, are not blown up.
 //! Sampling: each map pixel
 //! within the patch disc is mapped to azimuthal-equidistant offsets from the patch centre on the
@@ -84,23 +84,43 @@ fn main() -> Result<()> {
         .filter(|p| p.extension().is_some_and(|x| x == "h5") && !p.to_string_lossy().contains(".tmp."))
         .collect();
     files.sort();
-    // Median stored centre density over all patches and looks, for the floor.
-    let floor_value = if area {
-        let mut all: Vec<f64> = Vec::new();
+    // Median stored centre density over all patches and looks (for the floor) and, with
+    // geometry, the median ratio of stored density to |n . (u x du/dt)| at the centre (the
+    // calibration of the per-cell density).
+    let (floor_value, calibration) = if area {
+        let (mut all, mut ratio): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
         for path in &files {
-            if let Ok(h) = hdf5::File::open(path) {
-                if let (Ok(g), Ok(d)) = (read_vec(&h, "range_delay_s_per_km"), read_vec(&h, "doppler_rate_rad_per_km_s")) {
-                    all.extend(g.iter().zip(&d).map(|(g, d)| 1e9 * (g * d).abs()));
+            let Ok(h) = hdf5::File::open(path) else { continue };
+            let (Ok(g), Ok(d)) = (read_vec(&h, "range_delay_s_per_km"), read_vec(&h, "doppler_rate_rad_per_km_s")) else { continue };
+            let dens: Vec<f64> = g.iter().zip(&d).map(|(g, d)| 1e9 * (g * d).abs()).collect();
+            if !units.is_empty() {
+                let (Ok(c), Ok(utc)) = (read_vec(&h, "centre_lon_lat_deg"), read_vec(&h, "utc_look_start_end_s")) else { continue };
+                let (lo, la) = (c[0].to_radians(), c[1].to_radians());
+                let up = [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()];
+                for (w, v) in utc.chunks_exact(2).zip(&dens) {
+                    let x = dot(up, apparent_rotation(&units, epoch, 0.5 * (w[0] + w[1]))).abs();
+                    if x > 0. {
+                        ratio.push(v / x);
+                    }
                 }
             }
+            all.extend(dens);
         }
         all.sort_by(f64::total_cmp);
-        floor * all.get(all.len() / 2).copied().unwrap_or(0.)
+        let med = all.get(all.len() / 2).copied().unwrap_or(0.);
+        // The median is robust to imprecise ratios where the centre density is near zero.
+        let mut strong = ratio;
+        strong.sort_by(f64::total_cmp);
+        let cal = if strong.is_empty() { 0. } else { strong[strong.len() / 2] };
+        if cal > 0. {
+            let q = |f: f64| strong[((strong.len() - 1) as f64 * f) as usize];
+            println!("density calibration: median ratio {:.4e}, 5/95 percent {:.4e} {:.4e}", cal, q(0.05), q(0.95));
+        }
+        (floor * med, cal)
     } else {
-        0.
+        (0., 0.)
     };
     let (mut used, mut flagged) = (0, 0);
-    let mut check: Vec<f64> = Vec::new();
     for path in &files {
         let Ok(h) = hdf5::File::open(path) else { continue };
         let Ok(ds) = h.dataset("normalized_look_power") else { continue };
@@ -130,27 +150,18 @@ fn main() -> Result<()> {
         } else {
             Vec::new()
         };
-        for (k, w) in rot.iter().enumerate() {
-            let c = dot(up, *w).abs();
-            if c > 0. && density[k] > floor_value {
-                check.push(density[k] / c);
-            }
-        }
         let cell_density = |k: usize, c: usize| -> f64 {
             if !area {
                 return 1.;
             }
             let mut d = density[k];
-            if let Some(w) = rot.get(k) {
+            if let (Some(w), true) = (rot.get(k), calibration > 0.) {
                 let (x, y) = (east[c % n], east[c / n]);
                 let r = x.hypot(y);
                 let th = r / R;
                 let sc = if r > 0. { th.sin() / r } else { 0. };
                 let q: [f64; 3] = [0, 1, 2].map(|i| th.cos() * up[i] + sc * (x * eb[i] + y * nb[i]));
-                let centre = dot(up, *w).abs();
-                if centre > 0. {
-                    d *= dot(q, *w).abs() / centre;
-                }
+                d = calibration * dot(q, *w).abs();
             }
             d.max(floor_value)
         };
@@ -223,16 +234,6 @@ fn main() -> Result<()> {
             }
         }
         used += 1;
-    }
-    if !check.is_empty() {
-        check.sort_by(f64::total_cmp);
-        let q = |f: f64| check[((check.len() - 1) as f64 * f) as usize];
-        println!(
-            "stored density / |n.(u x du/dt)|: 5/50/95 percent {:.4e} {:.4e} {:.4e} (constant if the geometry agrees)",
-            q(0.05),
-            q(0.5),
-            q(0.95)
-        );
     }
     let map: Vec<f32> = sum.iter().zip(&wts).map(|(s, w)| if *w > 0. { s / w } else { f32::NAN }).collect();
     let f = hdf5::File::create(&a[2])?;

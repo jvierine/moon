@@ -1,8 +1,9 @@
 //! Render a mosaic as the Moon seen from Earth (orthographic) or as a latitude-longitude map.
 //!
-//! plot-map ROOT MOSAIC_H5 OUTPUT [--pixel-km D] [--latlon] [--title T]
+//! plot-map ROOT MOSAIC_H5 OUTPUT [--pixel-km D] [--latlon] [--view LON LAT HALF_KM] [--title T]
 //! The orthographic view is centred on the sub-radar point at the middle of the observation
-//! (from the cached geometry); each output pixel takes the nearest mosaic sample. Gray scale is
+//! (from the cached geometry), or with --view looks straight down on LON, LAT and shows
+//! +-HALF_KM; each output pixel takes the nearest mosaic sample. Gray scale is
 //! the 1-99 percent range of the visible map, black low and white high.
 use anyhow::{ensure, Result};
 use lunar_sar::*;
@@ -23,7 +24,11 @@ fn main() -> Result<()> {
     let mut take = |flag: &str| -> Option<String> { a.iter().position(|v| v == flag).map(|i| a.drain(i..i + 2).nth(1).unwrap()) };
     let px: f64 = take("--pixel-km").map(|v| v.parse().unwrap()).unwrap_or(2.);
     let title = take("--title").unwrap_or_else(|| "The Moon at 440 MHz".into());
-    ensure!(a.len() == 4, "usage: plot-map ROOT MOSAIC_H5 OUTPUT [--pixel-km D] [--latlon] [--title T]");
+    let view: Option<[f64; 3]> = a.iter().position(|v| v == "--view").map(|i| {
+        let v: Vec<f64> = a.drain(i..i + 4).skip(1).map(|x| x.parse().unwrap()).collect();
+        [v[0], v[1], v[2]]
+    });
+    ensure!(a.len() == 4, "usage: plot-map ROOT MOSAIC_H5 OUTPUT [--pixel-km D] [--latlon] [--view LON LAT HALF_KM] [--title T]");
     let h = hdf5::File::open(&a[2])?;
     let ds = h.dataset("power_db")?;
     let s = ds.shape();
@@ -52,15 +57,25 @@ fn main() -> Result<()> {
         }
         (xe, ye, v, "Longitude (degrees east)", "Latitude (degrees)", "simple cylindrical".to_string())
     } else {
-        let g = hdf5::File::open(Path::new(&a[1]).join("sector-states.h5"))?;
-        let mids: Vec<Frame> = read_vec(&g, "mid_frames")?.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
-        let v = mids[mids.len() / 2].view();
-        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        let o = v.map(|x| x / n);
+        let o = match view {
+            Some(v) => {
+                let (lo, la) = (v[0].to_radians(), v[1].to_radians());
+                [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()]
+            }
+            None => {
+                let g = hdf5::File::open(Path::new(&a[1]).join("sector-states.h5"))?;
+                let mids: Vec<Frame> = read_vec(&g, "mid_frames")?.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
+                let v = mids[mids.len() / 2].view();
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                v.map(|x| x / n)
+            }
+        };
         let (lon0, lat0) = (o[1].atan2(o[0]), o[2].asin());
-        let ex = [-lon0.sin(), lon0.cos(), 0.];
-        let ey = [-lat0.sin() * lon0.cos(), -lat0.sin() * lon0.sin(), lat0.cos()];
-        let m = (R / px).ceil() as usize + 2;
+        // At the poles east is undefined; use the 0-degree meridian's east.
+        let ex = if lat0.cos() < 1e-9 { [0., 1., 0.] } else { [-lon0.sin(), lon0.cos(), 0.] };
+        let ey = [o[1] * ex[2] - o[2] * ex[1], o[2] * ex[0] - o[0] * ex[2], o[0] * ex[1] - o[1] * ex[0]];
+        let extent = view.map(|v| v[2]).unwrap_or(R);
+        let m = (extent / px).ceil() as usize + if view.is_some() { 0 } else { 2 };
         let xe: Vec<f64> = (0..=2 * m).map(|i| (i as f64 - m as f64) * px).collect();
         let mut vals = vec![f64::NAN; 4 * m * m];
         for j in 0..2 * m {
@@ -79,9 +94,13 @@ fn main() -> Result<()> {
             xe.clone(),
             xe,
             vals,
-            "Sky-plane east (km)",
-            "Sky-plane north (km)",
-            format!("orthographic view from the radar, sub-radar point {:.1}° {}, {:.1}° E", lat0.to_degrees().abs(), if lat0 < 0. { "S" } else { "N" }, lon0.to_degrees().rem_euclid(360.)),
+            if view.is_some() { "East (km)" } else { "Sky-plane east (km)" },
+            if view.is_some() { "North (km)" } else { "Sky-plane north (km)" },
+            {
+                let (la, lo) = (lat0.to_degrees(), (lon0.to_degrees() + 180.).rem_euclid(360.) - 180.);
+                let place = format!("{:.1}° {}, {:.1}° {}", la.abs(), if la < 0. { "S" } else { "N" }, lo.abs(), if lo < 0. { "W" } else { "E" });
+                if view.is_some() { format!("orthographic view centred on {place}") } else { format!("orthographic view from the radar, sub-radar point {place}") }
+            },
         )
     };
     let mut fin: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
@@ -101,7 +120,10 @@ fn main() -> Result<()> {
         ax.xticks = (-4..=4).map(|i| i as f64 * 30.).filter(|v| *v >= lr[0] && *v <= lr[1]).collect();
         ax.yticks = (-3..=3).map(|i| i as f64 * 30.).collect();
     } else {
-        ax.xticks = vec![-1500., -1000., -500., 0., 500., 1000., 1500.];
+        let ext = view.map(|v| v[2]).unwrap_or(1500.);
+        let st = [25., 50., 100., 200., 250., 500.].into_iter().find(|s| 2. * ext / s <= 8.).unwrap_or(1000.);
+        let k = (ext / st).floor() as i32;
+        ax.xticks = (-k..=k).map(|i| i as f64 * st).collect();
         ax.yticks = ax.xticks.clone();
     }
     let (pw, ph) = if latlon { (200., 100.) } else { (160., 160.) };
