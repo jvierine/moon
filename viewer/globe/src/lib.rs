@@ -13,7 +13,8 @@ use std::{
 };
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{HtmlCanvasElement, MouseEvent, Response, WebGl2RenderingContext as GL, WebGlProgram, WebGlTexture, WheelEvent};
+use rustplotlib::ColorMap;
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, PointerEvent, Response, WebGl2RenderingContext as GL, WebGlProgram, WebGlTexture, WheelEvent};
 
 const T: usize = 180;
 const LAYERS: i32 = 1024;
@@ -49,7 +50,25 @@ struct Globe {
     scale: f64,
     disp: (f64, f64),
     grid: bool,
-    drag: Option<(f64, f64)>,
+    lut: WebGlTexture,
+    palette: String,
+    /// Active pointers (id -> device-pixel position) for drag and pinch.
+    pointers: HashMap<i32, (f64, f64)>,
+}
+
+/// Colormaps offered in the viewer, by name, from rustplotlib's palettes. Gray (black low,
+/// white high) is the default for power.
+fn palette(name: &str) -> ColorMap {
+    match name {
+        "inferno" => ColorMap::inferno(),
+        "plasma" => ColorMap::plasma(),
+        "turbo" => ColorMap::turbo(),
+        "storm" => ColorMap::storm(),
+        "ember" => ColorMap::ember(),
+        "estuary" => ColorMap::estuary(),
+        "nipy_spectral" => ColorMap::nipy_spectral(),
+        _ => ColorMap::new(vec![[0., 0., 0.], [1., 1., 1.]]).expect("valid gray endpoints"),
+    }
 }
 
 fn window() -> web_sys::Window {
@@ -86,6 +105,7 @@ uniform ivec2 cells;
 uniform vec2 enc;
 uniform vec2 disp;
 uniform float grid;
+uniform sampler2D lut;
 out vec4 color;
 const float PI = 3.141592653589793;
 const float T = 180.0;
@@ -113,7 +133,8 @@ void main() {
     col = vec3(0.10, 0.10, 0.11) * (0.5 + 0.5 * c.z);
   } else {
     float db = enc.x + (code - 1.0) / 254.0 * (enc.y - enc.x);
-    col = vec3(clamp((db - disp.x) / (disp.y - disp.x), 0.0, 1.0));
+    float t = clamp((db - disp.x) / (disp.y - disp.x), 0.0, 1.0);
+    col = texture(lut, vec2(t * (255.0 / 256.0) + 0.5 / 256.0, 0.5)).rgb;
   }
   if (grid > 0.5) {
     vec2 d = vec2(lon, lat) * (18.0 / PI);
@@ -273,6 +294,75 @@ impl Globe {
         (code > 0).then(|| (self.enc.0 + (code as f64 - 1.) / 254. * (self.enc.1 - self.enc.0), z))
     }
 
+    /// Zoom by `factor` keeping the surface point at device offset (ox, oy) from the canvas
+    /// centre fixed on screen.
+    fn zoom_at(&mut self, ox: f64, oy: f64, factor: f64) {
+        let (w, h) = self.size();
+        let s0 = self.scale;
+        let s1 = (s0 * factor).clamp(0.2 * w.min(h), 2.0e5);
+        let k = 1. / s0 - 1. / s1;
+        self.lon0 += ox * k / self.lat0.cos().max(0.05);
+        self.lat0 = (self.lat0 - oy * k).clamp(-89.99f64.to_radians(), 89.99f64.to_radians());
+        self.scale = s1;
+    }
+
+    fn upload_lut(&self) {
+        let map = palette(&self.palette);
+        let rgba: Vec<u8> = (0..256).flat_map(|i| {
+            let c = map.sample(i as f64 / 255.);
+            [c[0], c[1], c[2], 255]
+        }).collect();
+        let gl = &self.gl;
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.lut));
+        gl.pixel_storei(GL::UNPACK_ALIGNMENT, 1);
+        let _ = gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
+            GL::TEXTURE_2D, 0, GL::RGBA8 as i32, 256, 1, 0, GL::RGBA, GL::UNSIGNED_BYTE, Some(&rgba),
+        );
+        self.draw_colorbar();
+    }
+
+    /// Horizontal colorbar for the current palette and display range on the canvas
+    /// with id "colorbar": gradient, ticks every 1, 2 or 5 dB, and labels.
+    fn draw_colorbar(&self) {
+        let Some(c) = window().document().and_then(|d| d.get_element_by_id("colorbar")) else { return };
+        let Ok(c) = c.dyn_into::<HtmlCanvasElement>() else { return };
+        let dpr = window().device_pixel_ratio();
+        let (w, h) = (c.client_width() as f64 * dpr, c.client_height() as f64 * dpr);
+        if w < 2. || h < 2. {
+            return;
+        }
+        c.set_width(w as u32);
+        c.set_height(h as u32);
+        let Ok(Some(ctx)) = c.get_context("2d") else { return };
+        let Ok(ctx) = ctx.dyn_into::<CanvasRenderingContext2d>() else { return };
+        let map = palette(&self.palette);
+        let (pad, bar) = (6. * dpr, 10. * dpr);
+        ctx.clear_rect(0., 0., w, h);
+        let span = w - 2. * pad;
+        for i in 0..span as usize {
+            let rgb = map.sample(i as f64 / (span - 1.).max(1.));
+            ctx.set_fill_style_str(&format!("rgb({},{},{})", rgb[0], rgb[1], rgb[2]));
+            ctx.fill_rect(pad + i as f64, 0., 1.5, bar);
+        }
+        let (lo, hi) = self.disp;
+        let step = [1., 2., 5., 10.].into_iter().find(|s| (hi - lo) / s <= 6.).unwrap_or(20.);
+        ctx.set_fill_style_str("#ddd");
+        ctx.set_stroke_style_str("#ddd");
+        ctx.set_font(&format!("{}px system-ui, sans-serif", (11. * dpr).round()));
+        ctx.set_text_align("center");
+        ctx.set_text_baseline("top");
+        let mut v = (lo / step).ceil() * step;
+        while v <= hi + 1e-9 {
+            let x = pad + span * (v - lo) / (hi - lo);
+            ctx.begin_path();
+            ctx.move_to(x, bar);
+            ctx.line_to(x, bar + 3. * dpr);
+            ctx.stroke();
+            let _ = ctx.fill_text(&format!("{}", v.round() as i64), x, bar + 4. * dpr);
+            v += step;
+        }
+    }
+
     fn rotate_by(&mut self, dx: f64, dy: f64) {
         self.lon0 -= dx / self.scale / self.lat0.cos().max(0.05);
         self.lat0 = (self.lat0 + dy / self.scale).clamp(-89.99f64.to_radians(), 89.99f64.to_radians());
@@ -307,6 +397,9 @@ impl Globe {
         gl.active_texture(GL::TEXTURE1);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.ind));
         gl.uniform1i(loc("ind").as_ref(), 1);
+        gl.active_texture(GL::TEXTURE2);
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.lut));
+        gl.uniform1i(loc("lut").as_ref(), 2);
         gl.draw_arrays(GL::TRIANGLES, 0, 3);
     }
 }
@@ -372,7 +465,19 @@ pub struct Handle(Rc<RefCell<Globe>>);
 impl Handle {
     /// Grayscale display range in dB relative to the map median.
     pub fn set_display(&self, lo: f64, hi: f64) {
-        self.0.borrow_mut().disp = (lo, hi.max(lo + 0.1));
+        let mut g = self.0.borrow_mut();
+        g.disp = (lo, hi.max(lo + 0.1));
+        g.draw_colorbar();
+    }
+    /// Colormap by name: gray, inferno, plasma, turbo, storm, ember, estuary, nipy_spectral.
+    pub fn set_palette(&self, name: &str) {
+        let mut g = self.0.borrow_mut();
+        g.palette = name.to_string();
+        g.upload_lut();
+    }
+    /// Redraw the colorbar (after its canvas becomes visible or changes size).
+    pub fn redraw_colorbar(&self) {
+        self.0.borrow().draw_colorbar();
     }
     pub fn set_grid(&self, on: bool) {
         self.0.borrow_mut().grid = on;
@@ -441,6 +546,11 @@ pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
         gl.tex_parameteri(GL::TEXTURE_2D, p, v as i32);
     }
 
+    let gl_lut = gl.create_texture().ok_or("texture")?;
+    gl.bind_texture(GL::TEXTURE_2D, Some(&gl_lut));
+    for (p, v) in [(GL::TEXTURE_MIN_FILTER, GL::LINEAR), (GL::TEXTURE_MAG_FILTER, GL::LINEAR), (GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE), (GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE)] {
+        gl.tex_parameteri(GL::TEXTURE_2D, p, v as i32);
+    }
     let g = Globe {
         gl,
         prog,
@@ -462,7 +572,9 @@ pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
         scale: 400.,
         disp: (-3., 7.),
         grid: true,
-        drag: None,
+        lut: gl_lut,
+        palette: "gray".into(),
+        pointers: HashMap::new(),
     };
     let rc = Rc::new(RefCell::new(g));
     {
@@ -472,34 +584,56 @@ pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
         canvas.set_width(w as u32);
         canvas.set_height(h as u32);
         g.scale = 0.45 * w.min(h);
+        g.upload_lut();
     }
 
-    // Mouse: drag to rotate, wheel to zoom about the cursor, readout under the cursor.
+    // Pointers (mouse, pen, touch): one pointer drags to rotate, two pinch to zoom about their
+    // midpoint; the readout follows the mouse, or the last single touch.
     let dpr = move || window().device_pixel_ratio();
     {
         let rc = rc.clone();
-        let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |e: MouseEvent| {
-            rc.borrow_mut().drag = Some((e.offset_x() as f64 * dpr(), e.offset_y() as f64 * dpr()));
+        let c2 = canvas.clone();
+        let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |e: PointerEvent| {
+            e.prevent_default();
+            let _ = c2.set_pointer_capture(e.pointer_id());
+            rc.borrow_mut().pointers.insert(e.pointer_id(), (e.offset_x() as f64 * dpr(), e.offset_y() as f64 * dpr()));
         });
-        canvas.add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref())?;
+        canvas.add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref())?;
         cb.forget();
     }
-    for ev in ["mouseup", "mouseleave"] {
+    for ev in ["pointerup", "pointercancel", "pointerleave"] {
         let rc = rc.clone();
-        let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |_e: MouseEvent| {
-            rc.borrow_mut().drag = None;
+        let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |e: PointerEvent| {
+            rc.borrow_mut().pointers.remove(&e.pointer_id());
         });
         canvas.add_event_listener_with_callback(ev, cb.as_ref().unchecked_ref())?;
         cb.forget();
     }
     {
         let rc = rc.clone();
-        let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |e: MouseEvent| {
+        let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |e: PointerEvent| {
             let (x, y) = (e.offset_x() as f64 * dpr(), e.offset_y() as f64 * dpr());
             let mut g = rc.borrow_mut();
-            if let Some((x0, y0)) = g.drag {
-                g.rotate_by(x - x0, y - y0);
-                g.drag = Some((x, y));
+            let id = e.pointer_id();
+            if let Some(&(x0, y0)) = g.pointers.get(&id) {
+                if g.pointers.len() == 1 {
+                    g.rotate_by(x - x0, y - y0);
+                } else if g.pointers.len() == 2 {
+                    let other = g.pointers.iter().find(|(k, _)| **k != id).map(|(_, v)| *v).unwrap();
+                    let d0 = (x0 - other.0).hypot(y0 - other.1);
+                    let d1 = (x - other.0).hypot(y - other.1);
+                    let (w, h) = g.size();
+                    let (mx0, my0) = (0.5 * (x0 + other.0), 0.5 * (y0 + other.1));
+                    let (mx1, my1) = (0.5 * (x + other.0), 0.5 * (y + other.1));
+                    if d0 > 1. && d1 > 1. {
+                        g.zoom_at(mx1 - 0.5 * w, my1 - 0.5 * h, d1 / d0);
+                    }
+                    g.rotate_by(mx1 - mx0, my1 - my0);
+                }
+                g.pointers.insert(id, (x, y));
+            }
+            if g.pointers.len() > 1 {
+                return;
             }
             let text = match g.lonlat(x, y) {
                 Some((lon, lat)) => {
@@ -514,7 +648,7 @@ pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
             drop(g);
             set_readout(&text);
         });
-        canvas.add_event_listener_with_callback("mousemove", cb.as_ref().unchecked_ref())?;
+        canvas.add_event_listener_with_callback("pointermove", cb.as_ref().unchecked_ref())?;
         cb.forget();
     }
     {
@@ -524,13 +658,7 @@ pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
             let mut g = rc.borrow_mut();
             let (w, h) = g.size();
             let (ox, oy) = (e.offset_x() as f64 * dpr() - 0.5 * w, e.offset_y() as f64 * dpr() - 0.5 * h);
-            let s0 = g.scale;
-            let s1 = (s0 * (-e.delta_y() * 0.0015).exp()).clamp(0.2 * w.min(h), 2.0e5);
-            // Keep the surface point under the cursor fixed.
-            let k = 1. / s0 - 1. / s1;
-            g.lon0 += ox * k / g.lat0.cos().max(0.05);
-            g.lat0 = (g.lat0 - oy * k).clamp(-89.99f64.to_radians(), 89.99f64.to_radians());
-            g.scale = s1;
+            g.zoom_at(ox, oy, (-e.delta_y() * 0.0015).exp());
         });
         let opts = web_sys::AddEventListenerOptions::new();
         opts.set_passive(false);
