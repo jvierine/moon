@@ -221,10 +221,11 @@ fn main() -> Result<()> {
     let cell = (east[1] - east[0]).abs();
     // Products pooled from a finer focusing grid say so; plain patches are point samples.
     let pooled = h.attr("power_pooling").is_ok();
+    let size = if cell < 0.995 { format!("{:.0} m", 1e3 * cell) } else { format!("{cell:.1} km") };
     let display = if block > 1 {
-        format!("; {block}$\\times${block} power average, {cell:.1} km cells")
+        format!("; {block}$\\times${block} power average, {size} cells")
     } else if pooled {
-        format!("; power pooled into {cell:.1} km cells")
+        format!("; power pooled into {size} cells")
     } else {
         format!("; point samples every {cell:.2} km")
     };
