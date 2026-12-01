@@ -1,12 +1,18 @@
 //! Combine patch products into a latitude-longitude map.
 //!
 //! mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD] [--no-area]
+//!        [--geometry SECTOR_STATES_H5] [--density-floor F]
 //! Every patch-NNNNN.h5 contributes the mean linear power of its looks, in dB. Unless --no-area,
 //! each look is first multiplied by its focused k-space support density, the product of the
 //! delay gradient along range (s/km) and the cross-range Doppler rate (rad/km/s) at the patch
 //! centre: distributed-target power is proportional to the resolution-cell area, which scales
 //! as the inverse of that product (large near the sub-radar point and the Doppler equator).
-//! The map is then a backscatter estimate up to one constant. Sampling: each map pixel
+//! The map is then a backscatter estimate up to one constant. With --geometry the density varies
+//! per patch cell as |n . (u x du/dt)| (n the sphere normal, u the Moon-fixed unit line of sight
+//! interpolated from the 10-minute mid-block frames at the look's mid-time), scaled to the stored
+//! centre value. Densities are floored at F (default 0.1) times the median centre density, so
+//! cells on the Doppler equator, where the first-order density vanishes, are not blown up.
+//! Sampling: each map pixel
 //! within the patch disc is mapped to azimuthal-equidistant offsets from the patch centre on the
 //! 1737.4 km sphere and samples the patch grid bilinearly. Cells
 //! are blended over the whole square patch with weight cos^2(pi x / (2 h)) cos^2(pi y / (2 h))
@@ -17,7 +23,33 @@
 use anyhow::{ensure, Result};
 use lunar_sar::{read_vec, save_vec, text};
 
+#[path = "patch_support/frame.rs"]
+#[allow(dead_code)]
+mod frame;
+use frame::Frame;
+
 const R: f64 = 1737.4;
+const EPOCH: &str = "2026-11-27T16:51:58.952250Z";
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Apparent rotation vector u x du/dt (rad/s) at UTC t from mid-block Moon-fixed view vectors.
+fn apparent_rotation(units: &[[f64; 3]], epoch: f64, t: f64) -> [f64; 3] {
+    let x = ((t - epoch) / 600. - 0.5).clamp(0., (units.len() - 1) as f64 - 1e-9);
+    let b = x as usize;
+    let f = x - b as f64;
+    let mut u = [0.; 3];
+    for k in 0..3 {
+        u[k] = units[b][k] * (1. - f) + units[b + 1][k] * f;
+    }
+    let du = [0, 1, 2].map(|k| (units[b + 1][k] - units[b][k]) / 600.);
+    cross(u, du)
+}
 
 fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
@@ -27,8 +59,22 @@ fn main() -> Result<()> {
     let ppd = take("--ppd", 1).map(|v| v[0]).unwrap_or(60.);
     let lr = take("--lon-range", 2).unwrap_or(vec![-110., 110.]);
     let fold_limit = take("--fold-limit", 1).map(|v| v[0]).unwrap_or(3.);
+    let floor = take("--density-floor", 1).map(|v| v[0]).unwrap_or(0.1);
     let area = !a.iter().any(|v| v == "--no-area");
     a.retain(|v| v != "--no-area");
+    let geometry = a.iter().position(|v| v == "--geometry").map(|i| a.drain(i..i + 2).nth(1).unwrap());
+    let epoch = chrono::DateTime::parse_from_rfc3339(EPOCH)?.timestamp_micros() as f64 * 1e-6;
+    let units: Vec<[f64; 3]> = match &geometry {
+        Some(g) => read_vec(&hdf5::File::open(g)?, "mid_frames")?
+            .chunks_exact(36)
+            .map(|v| {
+                let u = Frame { data: v.try_into().unwrap() }.view();
+                let n = dot(u, u).sqrt();
+                u.map(|x| x / n)
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     ensure!(a.len() == 3, "usage: mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD] [--no-area]");
     let (nx, ny) = (((lr[1] - lr[0]) * ppd).round() as usize, (180. * ppd).round() as usize);
     let mut sum = vec![0f32; nx * ny];
@@ -38,7 +84,23 @@ fn main() -> Result<()> {
         .filter(|p| p.extension().is_some_and(|x| x == "h5") && !p.to_string_lossy().contains(".tmp."))
         .collect();
     files.sort();
+    // Median stored centre density over all patches and looks, for the floor.
+    let floor_value = if area {
+        let mut all: Vec<f64> = Vec::new();
+        for path in &files {
+            if let Ok(h) = hdf5::File::open(path) {
+                if let (Ok(g), Ok(d)) = (read_vec(&h, "range_delay_s_per_km"), read_vec(&h, "doppler_rate_rad_per_km_s")) {
+                    all.extend(g.iter().zip(&d).map(|(g, d)| 1e9 * (g * d).abs()));
+                }
+            }
+        }
+        all.sort_by(f64::total_cmp);
+        floor * all.get(all.len() / 2).copied().unwrap_or(0.)
+    } else {
+        0.
+    };
     let (mut used, mut flagged) = (0, 0);
+    let mut check: Vec<f64> = Vec::new();
     for path in &files {
         let Ok(h) = hdf5::File::open(path) else { continue };
         let Ok(ds) = h.dataset("normalized_look_power") else { continue };
@@ -62,10 +124,40 @@ fn main() -> Result<()> {
         let up = [lat0.cos() * lon0.cos(), lat0.cos() * lon0.sin(), lat0.sin()];
         let eb = [-lon0.sin(), lon0.cos(), 0.];
         let nb = [-lat0.sin() * lon0.cos(), -lat0.sin() * lon0.sin(), lat0.cos()];
+        // Per-look apparent rotation, for per-cell density relative to the centre.
+        let rot: Vec<[f64; 3]> = if area && !units.is_empty() {
+            read_vec(&h, "utc_look_start_end_s")?.chunks_exact(2).map(|w| apparent_rotation(&units, epoch, 0.5 * (w[0] + w[1]))).collect()
+        } else {
+            Vec::new()
+        };
+        for (k, w) in rot.iter().enumerate() {
+            let c = dot(up, *w).abs();
+            if c > 0. && density[k] > floor_value {
+                check.push(density[k] / c);
+            }
+        }
+        let cell_density = |k: usize, c: usize| -> f64 {
+            if !area {
+                return 1.;
+            }
+            let mut d = density[k];
+            if let Some(w) = rot.get(k) {
+                let (x, y) = (east[c % n], east[c / n]);
+                let r = x.hypot(y);
+                let th = r / R;
+                let sc = if r > 0. { th.sin() / r } else { 0. };
+                let q: [f64; 3] = [0, 1, 2].map(|i| th.cos() * up[i] + sc * (x * eb[i] + y * nb[i]));
+                let centre = dot(up, *w).abs();
+                if centre > 0. {
+                    d *= dot(q, *w).abs() / centre;
+                }
+            }
+            d.max(floor_value)
+        };
         // All-look mean in dB on the patch grid; NaN where any look lacks support.
         let mean: Vec<f64> = (0..n * n)
             .map(|c| {
-                let v: Vec<f64> = (0..looks).map(|k| p[k * n * n + c] * density[k]).filter(|x| x.is_finite() && *x > 0.).collect();
+                let v: Vec<f64> = (0..looks).map(|k| p[k * n * n + c] * cell_density(k, c)).filter(|x| x.is_finite() && *x > 0.).collect();
                 if v.len() < looks { f64::NAN } else { 10. * (v.iter().sum::<f64>() / looks as f64).log10() }
             })
             .collect();
@@ -131,6 +223,16 @@ fn main() -> Result<()> {
             }
         }
         used += 1;
+    }
+    if !check.is_empty() {
+        check.sort_by(f64::total_cmp);
+        let q = |f: f64| check[((check.len() - 1) as f64 * f) as usize];
+        println!(
+            "stored density / |n.(u x du/dt)|: 5/50/95 percent {:.4e} {:.4e} {:.4e} (constant if the geometry agrees)",
+            q(0.05),
+            q(0.5),
+            q(0.95)
+        );
     }
     let map: Vec<f32> = sum.iter().zip(&wts).map(|(s, w)| if *w > 0. { s / w } else { f32::NAN }).collect();
     let f = hdf5::File::create(&a[2])?;
