@@ -1,7 +1,8 @@
 //! Combine patch products into a latitude-longitude map.
 //!
 //! mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD] [--no-area]
-//!        [--geometry SECTOR_STATES_H5] [--density-floor F]
+//!        [--geometry SECTOR_STATES_H5] [--density-floor F] [--min-sep KM] [--combine mean|median]
+//!        [--min-looks N]
 //! Every patch-NNNNN.h5 contributes the mean linear power of its looks, in dB. Unless --no-area,
 //! each look is first multiplied by its focused k-space support density, the product of the
 //! delay gradient along range (s/km) and the cross-range Doppler rate (rad/km/s) at the patch
@@ -20,6 +21,17 @@
 //! 10 km exceeds RAD (default 3 rad; near the Doppler equator). The map is simple cylindrical
 //! at P pixels per degree (default 60) over longitudes L0..L1 (default -110..110) and all
 //! latitudes; it stores the weighted mean dB and the summed weight.
+//!
+//! Ambiguity handling (needs --geometry): a point q and its mirror across a look's Doppler
+//! equator, the plane q . w = 0 with w = u x du/dt, have the same delay and Doppler in that look;
+//! energy from the other hemisphere is only separated by the slow change of w during the look.
+//! --min-sep KM drops a look at a cell closer than KM (R |q . w/|w||) to that look's Doppler
+//! equator. --combine median takes the per-cell median over the remaining looks instead of the
+//! mean: leakage from the opposite hemisphere only adds power and moves between looks as the
+//! libration turns the geometry, so the median rejects it where fewer than half the looks are
+//! contaminated (it is biased low by a constant factor for speckle, the same everywhere).
+//! Cells with fewer than --min-looks usable looks (default 1, or 3 with --min-sep) are empty;
+//! a patch's blend weight is multiplied by its fraction of usable looks at the cell.
 use anyhow::{ensure, Result};
 use lunar_sar::{read_vec, save_vec, text};
 
@@ -60,6 +72,16 @@ fn main() -> Result<()> {
     let lr = take("--lon-range", 2).unwrap_or(vec![-110., 110.]);
     let fold_limit = take("--fold-limit", 1).map(|v| v[0]).unwrap_or(3.);
     let floor = take("--density-floor", 1).map(|v| v[0]).unwrap_or(0.1);
+    let min_sep = take("--min-sep", 1).map(|v| v[0]);
+    let min_looks = take("--min-looks", 1).map(|v| v[0] as usize).unwrap_or(if min_sep.is_some() { 3 } else { 1 });
+    let median = match a.iter().position(|v| v == "--combine") {
+        Some(i) => {
+            let m = a.drain(i..i + 2).nth(1).unwrap();
+            ensure!(m == "mean" || m == "median", "--combine mean|median");
+            m == "median"
+        }
+        None => false,
+    };
     let area = !a.iter().any(|v| v == "--no-area");
     a.retain(|v| v != "--no-area");
     let geometry = a.iter().position(|v| v == "--geometry").map(|i| a.drain(i..i + 2).nth(1).unwrap());
@@ -75,7 +97,8 @@ fn main() -> Result<()> {
             .collect(),
         None => Vec::new(),
     };
-    ensure!(a.len() == 3, "usage: mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD] [--no-area]");
+    ensure!(a.len() == 3, "usage: mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD] [--no-area] [--geometry G] [--min-sep KM] [--combine mean|median]");
+    ensure!(min_sep.is_none() || !units.is_empty(), "--min-sep needs --geometry");
     let (nx, ny) = (((lr[1] - lr[0]) * ppd).round() as usize, (180. * ppd).round() as usize);
     let mut sum = vec![0f32; nx * ny];
     let mut wts = vec![0f32; nx * ny];
@@ -145,7 +168,7 @@ fn main() -> Result<()> {
         let eb = [-lon0.sin(), lon0.cos(), 0.];
         let nb = [-lat0.sin() * lon0.cos(), -lat0.sin() * lon0.sin(), lat0.cos()];
         // Per-look apparent rotation, for per-cell density relative to the centre.
-        let rot: Vec<[f64; 3]> = if area && !units.is_empty() {
+        let rot: Vec<[f64; 3]> = if !units.is_empty() {
             read_vec(&h, "utc_look_start_end_s")?.chunks_exact(2).map(|w| apparent_rotation(&units, epoch, 0.5 * (w[0] + w[1]))).collect()
         } else {
             Vec::new()
@@ -155,7 +178,7 @@ fn main() -> Result<()> {
                 return 1.;
             }
             let mut d = density[k];
-            if let (Some(w), true) = (rot.get(k), calibration > 0.) {
+            if let (Some(w), true) = (rot.get(k), area && calibration > 0.) {
                 let (x, y) = (east[c % n], east[c / n]);
                 let r = x.hypot(y);
                 let th = r / R;
@@ -165,11 +188,38 @@ fn main() -> Result<()> {
             }
             d.max(floor_value)
         };
-        // All-look mean in dB on the patch grid; NaN where any look lacks support.
-        let mean: Vec<f64> = (0..n * n)
+        // Distance (km) of a patch cell from look k's Doppler equator.
+        let sep = |k: usize, c: usize| -> f64 {
+            let w = rot[k];
+            let wn = dot(w, w).sqrt();
+            let (x, y) = (east[c % n], east[c / n]);
+            let r = x.hypot(y);
+            let th = r / R;
+            let sc = if r > 0. { th.sin() / r } else { 0. };
+            let q: [f64; 3] = [0, 1, 2].map(|i| th.cos() * up[i] + sc * (x * eb[i] + y * nb[i]));
+            R * dot(q, w).abs() / wn
+        };
+        // Per-cell combination in dB on the patch grid, and the fraction of usable looks. Without
+        // --min-sep a cell needs every look (as before); with it, at least min_looks.
+        let combined: Vec<(f64, f64)> = (0..n * n)
             .map(|c| {
-                let v: Vec<f64> = (0..looks).map(|k| p[k * n * n + c] * cell_density(k, c)).filter(|x| x.is_finite() && *x > 0.).collect();
-                if v.len() < looks { f64::NAN } else { 10. * (v.iter().sum::<f64>() / looks as f64).log10() }
+                let mut v: Vec<f64> = (0..looks)
+                    .filter(|&k| min_sep.is_none_or(|d| sep(k, c) >= d))
+                    .map(|k| p[k * n * n + c] * cell_density(k, c))
+                    .filter(|x| x.is_finite() && *x > 0.)
+                    .collect();
+                let need = if min_sep.is_some() { min_looks } else { looks.max(min_looks) };
+                if v.len() < need || v.is_empty() {
+                    return (f64::NAN, 0.);
+                }
+                let val = if median {
+                    v.sort_by(f64::total_cmp);
+                    let m = v.len();
+                    if m % 2 == 1 { v[m / 2] } else { 0.5 * (v[m / 2 - 1] + v[m / 2]) }
+                } else {
+                    v.iter().sum::<f64>() / v.len() as f64
+                };
+                (10. * val.log10(), v.len() as f64 / looks as f64)
             })
             .collect();
         let dx = east[1] - east[0];
@@ -209,13 +259,14 @@ fn main() -> Result<()> {
                     }
                     let (i0, j0) = (fx as usize, fy as usize);
                     let (tx, ty) = (fx - i0 as f64, fy - j0 as f64);
-                    let (mut s, mut ws) = (0., 0.);
+                    let (mut s, mut ws, mut fr) = (0., 0., 0.);
                     for (dj, wy) in [(0, 1. - ty), (1, ty)] {
                         for (di, wx) in [(0, 1. - tx), (1, tx)] {
-                            let v = mean[(j0 + dj) * n + i0 + di];
+                            let (v, f) = combined[(j0 + dj) * n + i0 + di];
                             if v.is_finite() {
                                 s += wx * wy * v;
                                 ws += wx * wy;
+                                fr += wx * wy * f;
                             }
                         }
                     }
@@ -226,7 +277,7 @@ fn main() -> Result<()> {
                         continue;
                     }
                     let hp = std::f64::consts::FRAC_PI_2 / half;
-                    let w = quality * ((hp * x).cos() * (hp * y).cos()).powi(2);
+                    let w = quality * (fr / ws) * ((hp * x).cos() * (hp * y).cos()).powi(2);
                     let k = iy * nx + ix;
                     sum[k] += (w * s / ws) as f32;
                     wts[k] += w as f32;
