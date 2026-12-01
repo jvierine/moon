@@ -1,0 +1,118 @@
+//! Cut a mosaic into a global equirectangular tile pyramid for the globe viewer.
+//!
+//! map-tiles MOSAIC_H5 OUT_DIR [--max-level Z] [--db-range LO HI]
+//! Level z covers the sphere with 2^(z+1) x 2^z tiles of 180 x 180 pixels (column 0 starts at
+//! 180 W, row 0 at 90 N); the finest level (default 6) has 64 pixels per degree. Each tile is
+//! raw unsigned bytes, row-major: 0 = no data, 1..255 = power in dB relative to the map median,
+//! linear from LO to HI (default -8 to +12 dB). Finest-level pixels take the mosaic sample at
+//! their centre; coarser levels average the dB of their valid children. Only tiles holding data
+//! are written, as OUT_DIR/Z/X_Y.bin, with OUT_DIR/meta.json describing the encoding.
+use anyhow::{ensure, Result};
+use lunar_sar::read_vec;
+use std::io::Write;
+
+const T: usize = 180;
+
+fn main() -> Result<()> {
+    let mut a: Vec<String> = std::env::args().collect();
+    let mut take = |flag: &str, k: usize| -> Option<Vec<f64>> {
+        a.iter().position(|v| v == flag).map(|i| a.drain(i..i + 1 + k).skip(1).map(|s| s.parse().unwrap()).collect())
+    };
+    let zmax = take("--max-level", 1).map(|v| v[0] as u32).unwrap_or(6);
+    let range = take("--db-range", 2).unwrap_or(vec![-8., 12.]);
+    ensure!(a.len() == 3, "usage: map-tiles MOSAIC_H5 OUT_DIR [--max-level Z] [--db-range LO HI]");
+    let h = hdf5::File::open(&a[1])?;
+    let ds = h.dataset("power_db")?;
+    let s = ds.shape();
+    let (ny, nx) = (s[0], s[1]);
+    let map: Vec<f32> = ds.read_raw()?;
+    let lr = read_vec(&h, "lon_range_deg")?;
+    let ppd = read_vec(&h, "pixels_per_degree")?[0];
+    let mut fin: Vec<f32> = map.iter().copied().filter(|v| v.is_finite()).collect();
+    ensure!(!fin.is_empty(), "empty mosaic");
+    fin.sort_by(f32::total_cmp);
+    let median = fin[fin.len() / 2] as f64;
+    drop(fin);
+    // Finest level as dB relative to the median (NaN where empty).
+    let (w, hgt) = ((T << (zmax + 1)) as usize, (T << zmax) as usize);
+    let step = 360. / w as f64;
+    let mut level: Vec<f32> = vec![f32::NAN; w * hgt];
+    for j in 0..hgt {
+        let lat = 90. - (j as f64 + 0.5) * step;
+        let iy = ((90. - lat) * ppd).floor() as usize;
+        if iy >= ny {
+            continue;
+        }
+        for i in 0..w {
+            let lon = -180. + (i as f64 + 0.5) * step;
+            let ix = ((lon - lr[0]) * ppd).floor();
+            if ix < 0. || ix as usize >= nx {
+                continue;
+            }
+            let v = map[iy * nx + ix as usize];
+            if v.is_finite() {
+                level[j * w + i] = (v as f64 - median) as f32;
+            }
+        }
+    }
+    drop(map);
+    let out = std::path::Path::new(&a[2]);
+    let (mut lw, mut lh) = (w, hgt);
+    let mut written = 0;
+    for z in (0..=zmax).rev() {
+        let dir = out.join(z.to_string());
+        std::fs::create_dir_all(&dir)?;
+        for ty in 0..lh / T {
+            for tx in 0..lw / T {
+                let mut buf = vec![0u8; T * T];
+                let mut any = false;
+                for j in 0..T {
+                    for i in 0..T {
+                        let v = level[(ty * T + j) * lw + tx * T + i];
+                        if v.is_finite() {
+                            let q = 1. + 254. * (v as f64 - range[0]) / (range[1] - range[0]);
+                            buf[j * T + i] = q.round().clamp(1., 255.) as u8;
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    std::fs::write(dir.join(format!("{tx}_{ty}.bin")), &buf)?;
+                    written += 1;
+                }
+            }
+        }
+        if z == 0 {
+            break;
+        }
+        // Next coarser level: mean of valid children in dB.
+        let (cw, ch) = (lw / 2, lh / 2);
+        let mut coarse = vec![f32::NAN; cw * ch];
+        for j in 0..ch {
+            for i in 0..cw {
+                let (mut s, mut n) = (0f32, 0);
+                for (dj, di) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    let v = level[(2 * j + dj) * lw + 2 * i + di];
+                    if v.is_finite() {
+                        s += v;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    coarse[j * cw + i] = s / n as f32;
+                }
+            }
+        }
+        level = coarse;
+        lw = cw;
+        lh = ch;
+    }
+    let mut f = std::fs::File::create(out.join("meta.json"))?;
+    write!(
+        f,
+        "{{\"tile\":{T},\"max_level\":{zmax},\"db_lo\":{},\"db_hi\":{},\"median_db\":{median},\"layout\":\"equirectangular; level z has 2^(z+1) x 2^z tiles; column 0 at 180 W, row 0 at 90 N; bytes 0 = no data, 1..255 linear in dB relative to the map median\"}}",
+        range[0], range[1]
+    )?;
+    println!("{written} tiles written, levels 0..{zmax}, median {median:.2} dB");
+    Ok(())
+}

@@ -181,3 +181,7 @@ required-features = ["plot"]
 name = "plot-patch-mean"
 path = "src/bin/plot-patch-mean.rs"
 required-features = ["plot"]
+
+[[bin]]
+name = "map-tiles"
+path = "src/bin/map-tiles.rs"
