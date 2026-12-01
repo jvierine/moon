@@ -3,14 +3,15 @@
 //! autofocus-sharpness ROOT OUT_H5 [--phase PRIOR_H5] [--block-seconds B] [--lambda L]
 //!     [--iterations N] --region LON LAT EAST_KM NORTH_KM [--region ...]
 //!     [--half-km H] [--step-km S] [--time-offset S] [--delay-bias D] [--points POINTS_H5 ...]
+//!     [--look-seconds L]
 //! --points adds one region per point of a find-points file (patch centre plus offsets).
 //!
 //! One pass over the echoes backprojects every pulse exactly (CSPICE Chebyshev delay per pixel,
 //! LOLA surface, 64-tap fractional delay, full carrier phase, RF Jacobian filter) onto square
 //! pixel regions, accumulating a complex sum per pixel per time block of B seconds. The prior
 //! phase, if given, is applied to every pulse first. The unknown is one common phase psi_b per
-//! block. For every region, look images I_k = sum_b c_kb exp(i psi_b) G_b (15 Hann looks of
-//! 30 min, 50 percent overlap) give the multilook power Q = sum_k |I_k|^2. The objective is the
+//! block. For every region, look images I_k = sum_b c_kb exp(i psi_b) G_b (Hann looks of
+//! --look-seconds, default 1800, 50 percent overlap) give the multilook power Q = sum_k |I_k|^2. The objective is the
 //! normalised contrast S = sum Q^2 / (sum Q)^2 of the multilook image, plus the mean single-look
 //! contrast, each divided by its starting value so regions weigh equally, minus
 //! L * sum (second difference of psi)^2. Misregistration between looks blurs Q and defocus
@@ -68,16 +69,9 @@ struct Options {
     rate_knot_s: Option<f64>,
     window_s: f64,
     mu: f64,
+    look_s: f64,
 }
 
-fn hann(t: f64, look: usize) -> f64 {
-    let age = t - look as f64 * 0.5 * LOOK_S;
-    if (0. ..=LOOK_S).contains(&age) {
-        0.5 - 0.5 * (std::f64::consts::TAU * age / LOOK_S).cos()
-    } else {
-        0.
-    }
-}
 
 /// Per-region data for the optimisation: g[p * nb + b] complex block sums.
 struct Site {
@@ -590,10 +584,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         offset += c;
     }
     drop(all);
-    let nlooks = ((SPAN_S - LOOK_S) / (0.5 * LOOK_S)) as usize + 1;
-    let looks: Vec<Vec<(usize, f64)>> = (0..nlooks)
-        .map(|k| (0..nb).filter_map(|b| { let w = hann((b as f64 + 0.5) * o.block_s, k); (w > 0.).then_some((b, w)) }).collect())
-        .collect();
+    let looks = looks_of(nb, o.block_s, o.look_s);
+    println!("{} Hann looks of {} s", looks.len(), o.look_s);
     let mut pb = Problem { sites: &sites, nb, looks, lambda: o.lambda, norm: Vec::new() };
     let zero = vec![0.; nb];
     let (_, _, c0) = pb.eval(&zero, false);
@@ -632,14 +624,14 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     }
     save_vec(&f, "region_lon_lat_east_north", &o.regions.iter().flat_map(|r| [r.lon, r.lat, r.east, r.north]).collect::<Vec<_>>())?;
     save_vec(&f, "multilook_contrast_before_after", &c0.iter().zip(&c1).flat_map(|(a, b)| [a.0, b.0]).collect::<Vec<_>>())?;
-    text(&f, "method", "Common-phase sharpness autofocus: exact backprojection block sums at LOLA pixel regions; objective is the normalised contrast of the 15-look multilook power plus the mean single-look contrast, each relative to its start, with a second-difference smoothness penalty; constant and linear phase projected out; L-BFGS.")?;
+    text(&f, "method", "Common-phase sharpness autofocus: exact backprojection block sums at LOLA pixel regions; objective is the normalised contrast of the half-overlapping Hann-look multilook power plus the mean single-look contrast, each relative to its start, with a second-difference smoothness penalty; constant and linear phase projected out; L-BFGS.")?;
     Ok(())
 }
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().collect();
     ensure!(a.len() >= 3, "usage: autofocus-sharpness ROOT OUT_H5 [options] --region LON LAT E N ...");
-    let mut o = Options { out: a[2].clone().into(), prior: None, block_s: 10., lambda: 1e-4, iterations: 60, regions: Vec::new(), half_km: 4., step_km: 0.05, time_offset: 0., delay_bias: 0., rate_knot_s: None, window_s: 300., mu: 1e3 };
+    let mut o = Options { out: a[2].clone().into(), prior: None, block_s: 10., lambda: 1e-4, iterations: 60, regions: Vec::new(), half_km: 4., step_km: 0.05, time_offset: 0., delay_bias: 0., rate_knot_s: None, window_s: 300., mu: 1e3, look_s: LOOK_S };
     let mut i = 3;
     let num = |i: usize| -> Result<f64> { Ok(a.get(i).ok_or_else(|| anyhow::anyhow!("missing value"))?.parse()?) };
     while i < a.len() {
@@ -652,6 +644,7 @@ fn options() -> Result<Options> {
             "--time-offset" => { o.time_offset = num(i + 1)?; i += 2; }
             "--rate-knots" => { o.rate_knot_s = Some(num(i + 1)?); i += 2; }
             "--window-seconds" => { o.window_s = num(i + 1)?; i += 2; }
+            "--look-seconds" => { o.look_s = num(i + 1)?; ensure!((300. ..=7200.).contains(&o.look_s), "--look-seconds must be 300..7200"); i += 2; }
             "--mu" => { o.mu = num(i + 1)?; i += 2; }
             "--delay-bias" => { o.delay_bias = num(i + 1)?; i += 2; }
             "--step-km" => { o.step_km = num(i + 1)?; i += 2; }
