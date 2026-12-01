@@ -25,6 +25,11 @@
   #sites { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
   #sites button { background: #2a2a30; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 2px 6px; font: inherit; cursor: pointer; }
   #sites button:hover { background: #3a3a42; }
+  #layers { display: flex; gap: 0; margin-top: 8px; }
+  #layers button { flex: 1; background: #2a2a30; color: #ddd; border: 1px solid #444; padding: 3px 6px; font: inherit; cursor: pointer; }
+  #layers button:first-child { border-radius: 4px 0 0 4px; } #layers button:last-child { border-radius: 0 4px 4px 0; }
+  #layers button.on { background: #4a4a56; color: #fff; border-color: #777; }
+  #layers.none { display: none; }
   #readout { margin-top: 8px; min-height: 1.4em; font-variant-numeric: tabular-nums; }
   #error { color: #f88; }
 </style>
@@ -33,7 +38,8 @@
 <canvas id="globe"></canvas>
 <div id="panel">
   <div class="head"><h1>The Moon at 440 MHz</h1><button id="hide" title="Hide controls (H)">Hide</button></div>
-  <div class="dim about">A 440 MHz radar map of the Moon made with the Sanya Incoherent Scatter Radar, operated by the Institute of Geology and Geophysics, Chinese Academy of Sciences. Focused delay-Doppler map 1.0, 27 November 2026. The colour scale is power in dB relative to the map median.</div>
+  <div class="dim about">A 440 MHz radar map of the Moon made with the Sanya Incoherent Scatter Radar, operated by the Institute of Geology and Geophysics, Chinese Academy of Sciences. Focused delay-Doppler map 1.0, 27 November 2026. <span id="unitnote">The colour scale is power in dB relative to the map median.</span></div>
+  <div id="layers" class="none"><button data-i="0" class="on" title="Radar map (L toggles)">Radar 440 MHz</button><button data-i="1" title="LROC WAC optical mosaic (L toggles)">LROC WAC</button></div>
   <canvas id="colorbar" aria-label="Colorbar, power in dB relative to the map median"></canvas>
   <label>Palette <select id="palette">
     <option value="gray">Gray</option><option value="inferno">Inferno</option><option value="plasma">Plasma</option>
@@ -45,7 +51,7 @@
   <label><input id="grid" type="checkbox" checked> 10° latitude-longitude grid</label>
   <div id="sites"></div>
   <div id="readout">&nbsp;</div>
-  <div class="dim">Drag to rotate; scroll or pinch to zoom. H hides the controls.</div>
+  <div class="dim">Drag to rotate; scroll or pinch to zoom. L switches radar/LROC; H hides the controls.</div>
   <div id="error"></div>
 </div>
 <button id="show" title="Show controls (H)">Controls</button>
@@ -59,14 +65,32 @@ const sites = [
 ];
 try {
   await init({ module_or_path: `./pkg/globe_bg.wasm?v=${build}` });
-  const g = await start('globe', 'tiles');
+  const g = await start('globe', 'tiles,lroc');
   const lo = document.getElementById('lo'), hi = document.getElementById('hi');
+  const digits = () => g.unit() === 'dB' ? 1 : 0;
   const upd = () => {
-    document.getElementById('lov').textContent = (+lo.value).toFixed(1);
-    document.getElementById('hiv').textContent = (+hi.value).toFixed(1);
+    document.getElementById('lov').textContent = (+lo.value).toFixed(digits());
+    document.getElementById('hiv').textContent = (+hi.value).toFixed(digits());
     g.set_display(+lo.value, +hi.value);
   };
-  lo.oninput = hi.oninput = upd; upd();
+  lo.oninput = hi.oninput = upd;
+  const notes = ['The colour scale is power in dB relative to the map median.',
+    'LROC WAC global morphologic mosaic (NASA/GSFC/Arizona State University), 100 m, shown at the radar tile resolution; the scale is the mosaic\'s 8-bit value.'];
+  const layers = document.getElementById('layers');
+  const showLayer = i => {
+    g.set_layer(i);
+    const [elo, ehi] = g.encoding(), [dlo, dhi] = g.display(), step = g.unit() === 'dB' ? 0.1 : 1;
+    for (const r of [lo, hi]) { r.min = elo; r.max = ehi; r.step = step; }
+    lo.value = dlo; hi.value = dhi; upd();
+    document.getElementById('unitnote').textContent = notes[g.layer()] ?? '';
+    for (const b of layers.querySelectorAll('button')) b.classList.toggle('on', +b.dataset.i === g.layer());
+    document.getElementById('readout').innerHTML = '&nbsp;';
+  };
+  if (g.layer_count() > 1) {
+    layers.classList.remove('none');
+    for (const b of layers.querySelectorAll('button')) b.onclick = () => showLayer(+b.dataset.i);
+  }
+  showLayer(0);
   document.getElementById('grid').onchange = e => g.set_grid(e.target.checked);
   document.getElementById('palette').onchange = e => g.set_palette(e.target.value);
   const panel = document.getElementById('panel'), show = document.getElementById('show');
@@ -78,7 +102,11 @@ try {
   document.getElementById('hide').onclick = toggle;
   if (matchMedia('(max-width: 600px)').matches) toggle();
   show.onclick = toggle;
-  addEventListener('keydown', e => { if ((e.key === 'h' || e.key === 'H') && !e.target.closest('input,select')) toggle(); });
+  addEventListener('keydown', e => {
+    if (e.target.closest('input,select')) return;
+    if (e.key === 'h' || e.key === 'H') toggle();
+    if ((e.key === 'l' || e.key === 'L') && g.layer_count() > 1) showLayer((g.layer() + 1) % g.layer_count());
+  });
   addEventListener('resize', () => g.redraw_colorbar());
   const box = document.getElementById('sites');
   for (const [name, lon, lat, half] of sites) {

@@ -152,7 +152,7 @@ fn main() -> Result<()> {
     std::fs::write(
         out.join("meta.json"),
         format!(
-            "{{\"tile\":{T},\"max_level\":{ZMAX},\"db_lo\":0,\"db_hi\":254,\"unit\":\"DN\",\"layout\":\"equirectangular; level z has 2^(z+1) x 2^z tiles; column 0 at 180 W, row 0 at 90 N; bytes 0 = no data, 1..255 = LROC WAC global morphologic mosaic (June 2013, 100 m) 8-bit value, box-averaged\"}}"
+            "{{\"tile\":{T},\"max_level\":{ZMAX},\"db_lo\":0,\"db_hi\":254,\"unit\":\"DN\",\"display_lo\":20,\"display_hi\":170,\"layout\":\"equirectangular; level z has 2^(z+1) x 2^z tiles; column 0 at 180 W, row 0 at 90 N; bytes 0 = no data, 1..255 = LROC WAC global morphologic mosaic (June 2013, 100 m) 8-bit value, box-averaged\"}}"
         ),
     )?;
     println!("wrote {written} tiles to {}", out.display());

@@ -5,6 +5,9 @@
 //! every cell, the finest loaded tile covering it (its layer in a texture array and its level).
 //! Tiles (see map-tiles) are fetched on demand for the view's level of detail, with all their
 //! ancestors as fallbacks, and evicted least-recently-used when the array is full.
+//! Several layers (tile sets with the same layout, e.g. the radar map and an optical mosaic)
+//! share the texture array; switching layers keeps the view and the other layer's tiles, so
+//! toggling back and forth is immediate once both are loaded.
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -21,6 +24,17 @@ const LAYERS: i32 = 1024;
 const MAX_PENDING: usize = 24;
 
 type Key = (u32, u32, u32);
+/// Layer index and tile key.
+type LKey = (usize, Key);
+
+struct Layer {
+    base: String,
+    enc: (f64, f64),
+    unit: String,
+    disp: (f64, f64),
+    /// Tiles listed in index.json; when present, only these are requested.
+    exists: Option<HashSet<Key>>,
+}
 
 struct Tile {
     slot: i32,
@@ -34,21 +48,18 @@ struct Globe {
     atlas: WebGlTexture,
     ind: WebGlTexture,
     canvas: HtmlCanvasElement,
-    base: String,
     zmax: u32,
-    enc: (f64, f64),
-    tiles: HashMap<Key, Tile>,
-    pending: HashSet<Key>,
-    missing: HashSet<Key>,
-    /// Tiles listed in index.json; when present, only these are requested.
-    exists: Option<HashSet<Key>>,
+    layers: Vec<Layer>,
+    active: usize,
+    tiles: HashMap<LKey, Tile>,
+    pending: HashSet<LKey>,
+    missing: HashSet<LKey>,
     free: Vec<i32>,
     frame: u64,
     ind_dirty: bool,
     lon0: f64,
     lat0: f64,
     scale: f64,
-    disp: (f64, f64),
     grid: bool,
     lut: WebGlTexture,
     palette: String,
@@ -222,11 +233,21 @@ impl Globe {
         v
     }
 
-    fn insert(&mut self, key: Key, data: Vec<u8>) {
+    fn layer(&self) -> &Layer {
+        &self.layers[self.active]
+    }
+
+    fn insert(&mut self, key: LKey, data: Vec<u8>) {
         let slot = match self.free.pop() {
             Some(s) => s,
             None => {
-                let victim = self.tiles.iter().filter(|(k, t)| k.0 > 1 && t.used < self.frame).min_by_key(|(_, t)| t.used).map(|(k, _)| *k);
+                let active = self.active;
+                let victim = self
+                    .tiles
+                    .iter()
+                    .filter(|(k, t)| (k.0 != active || k.1 .0 > 1) && t.used < self.frame)
+                    .min_by_key(|(k, t)| (k.0 == active, t.used))
+                    .map(|(k, _)| *k);
                 match victim {
                     Some(k) => self.tiles.remove(&k).unwrap().slot,
                     None => return,
@@ -238,14 +259,16 @@ impl Globe {
         gl.pixel_storei(GL::UNPACK_ALIGNMENT, 1);
         let _ = gl.tex_sub_image_3d_with_opt_u8_array(GL::TEXTURE_2D_ARRAY, 0, 0, 0, slot, T as i32, T as i32, 1, GL::RED, GL::UNSIGNED_BYTE, Some(&data));
         self.tiles.insert(key, Tile { slot, used: self.frame, data });
-        self.ind_dirty = true;
+        if key.0 == self.active {
+            self.ind_dirty = true;
+        }
     }
 
     /// Finest loaded tile covering a finest-level cell.
     fn best(&self, cx: u32, cy: u32) -> Option<(Key, &Tile)> {
         (0..=self.zmax).rev().find_map(|z| {
             let k = (z, cx >> (self.zmax - z), cy >> (self.zmax - z));
-            self.tiles.get(&k).map(|t| (k, t))
+            self.tiles.get(&(self.active, k)).map(|t| (k, t))
         })
     }
 
@@ -280,7 +303,8 @@ impl Globe {
         self.ind_dirty = false;
     }
 
-    /// Mapped power (dB relative to the map median) under a device pixel, from loaded tiles.
+    /// Mapped value of the active layer (radar: dB relative to the map median) at a surface
+    /// point, from loaded tiles.
     fn value(&self, lon: f64, lat: f64) -> Option<(f64, u32)> {
         let (gw, gh) = (2u32 << self.zmax, 1u32 << self.zmax);
         let (u, v) = ((lon + 180.) / 360., (90. - lat) / 180.);
@@ -291,7 +315,8 @@ impl Globe {
         let i = (((u * 2. * n - tx as f64) * T as f64) as usize).min(T - 1);
         let j = (((v * n - ty as f64) * T as f64) as usize).min(T - 1);
         let code = t.data[j * T + i];
-        (code > 0).then(|| (self.enc.0 + (code as f64 - 1.) / 254. * (self.enc.1 - self.enc.0), z))
+        let enc = self.layer().enc;
+        (code > 0).then(|| (enc.0 + (code as f64 - 1.) / 254. * (enc.1 - enc.0), z))
     }
 
     /// Zoom by `factor` keeping the surface point at device offset (ox, oy) from the canvas
@@ -344,8 +369,8 @@ impl Globe {
             ctx.set_fill_style_str(&format!("rgb({},{},{})", rgb[0], rgb[1], rgb[2]));
             ctx.fill_rect(pad + i as f64, 0., 1.5, bar);
         }
-        let (lo, hi) = self.disp;
-        let step = [1., 2., 5., 10.].into_iter().find(|s| (hi - lo) / s <= 6.).unwrap_or(20.);
+        let (lo, hi) = self.layer().disp;
+        let step = [1., 2., 5., 10., 20., 50., 100.].into_iter().find(|s| (hi - lo) / s <= 6.).unwrap_or(200.);
         ctx.set_fill_style_str("#ddd");
         ctx.set_stroke_style_str("#ddd");
         ctx.set_font(&format!("{}px system-ui, sans-serif", (11. * dpr).round()));
@@ -388,8 +413,9 @@ impl Globe {
         let m: Vec<f32> = e.iter().chain(&n).chain(&u).map(|v| *v as f32).collect();
         gl.uniform_matrix3fv_with_f32_array(loc("rot").as_ref(), false, &m);
         gl.uniform2i(loc("cells").as_ref(), (2u32 << self.zmax) as i32, (1u32 << self.zmax) as i32);
-        gl.uniform2f(loc("enc").as_ref(), self.enc.0 as f32, self.enc.1 as f32);
-        gl.uniform2f(loc("disp").as_ref(), self.disp.0 as f32, self.disp.1 as f32);
+        let (enc, disp) = (self.layer().enc, self.layer().disp);
+        gl.uniform2f(loc("enc").as_ref(), enc.0 as f32, enc.1 as f32);
+        gl.uniform2f(loc("disp").as_ref(), disp.0 as f32, disp.1 as f32);
         gl.uniform1f(loc("grid").as_ref(), if self.grid { 1. } else { 0. });
         gl.active_texture(GL::TEXTURE0);
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&self.atlas));
@@ -414,27 +440,28 @@ async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
 }
 
 fn schedule(rc: &Rc<RefCell<Globe>>) {
-    let requests: Vec<(Key, String)> = {
+    let requests: Vec<(LKey, String)> = {
         let mut g = rc.borrow_mut();
         g.frame += 1;
         let frame = g.frame;
-        let need = g.needed();
+        let a = g.active;
+        let need: Vec<LKey> = g.needed().into_iter().map(|k| (a, k)).collect();
         for k in &need {
             if let Some(t) = g.tiles.get_mut(k) {
                 t.used = frame;
             }
         }
         let room = MAX_PENDING.saturating_sub(g.pending.len());
-        let new: Vec<Key> = need
+        let new: Vec<LKey> = need
             .into_iter()
             .filter(|k| !g.tiles.contains_key(k) && !g.pending.contains(k) && !g.missing.contains(k))
-            .filter(|k| g.exists.as_ref().map_or(true, |e| e.contains(k)))
+            .filter(|k| g.layers[k.0].exists.as_ref().map_or(true, |e| e.contains(&k.1)))
             .take(room)
             .collect();
         for k in &new {
             g.pending.insert(*k);
         }
-        new.into_iter().map(|k| (k, format!("{}/{}/{}_{}.bin", g.base, k.0, k.1, k.2))).collect()
+        new.into_iter().map(|(l, k)| ((l, k), format!("{}/{}/{}_{}.bin", g.layers[l].base, k.0, k.1, k.2))).collect()
     };
     for (key, url) in requests {
         let rc = rc.clone();
@@ -463,11 +490,46 @@ pub struct Handle(Rc<RefCell<Globe>>);
 
 #[wasm_bindgen]
 impl Handle {
-    /// Grayscale display range in dB relative to the map median.
+    /// Display range of the active layer, in its unit (radar: dB relative to the map median).
     pub fn set_display(&self, lo: f64, hi: f64) {
         let mut g = self.0.borrow_mut();
-        g.disp = (lo, hi.max(lo + 0.1));
+        let a = g.active;
+        g.layers[a].disp = (lo, hi.max(lo + 0.1));
         g.draw_colorbar();
+    }
+    /// Number of layers that loaded.
+    pub fn layer_count(&self) -> usize {
+        self.0.borrow().layers.len()
+    }
+    /// Show layer i (in the order given to start), keeping the view.
+    pub fn set_layer(&self, i: usize) {
+        let mut g = self.0.borrow_mut();
+        if i < g.layers.len() && i != g.active {
+            g.active = i;
+            g.ind_dirty = true;
+            g.draw_colorbar();
+        }
+    }
+    pub fn layer(&self) -> usize {
+        self.0.borrow().active
+    }
+    /// Base URL of the active layer.
+    pub fn layer_base(&self) -> String {
+        self.0.borrow().layer().base.clone()
+    }
+    /// Unit of the active layer's values ("dB" or "DN").
+    pub fn unit(&self) -> String {
+        self.0.borrow().layer().unit.clone()
+    }
+    /// Encoded value range [lo, hi] of the active layer.
+    pub fn encoding(&self) -> Vec<f64> {
+        let e = self.0.borrow().layer().enc;
+        vec![e.0, e.1]
+    }
+    /// Display range [lo, hi] of the active layer.
+    pub fn display(&self) -> Vec<f64> {
+        let d = self.0.borrow().layer().disp;
+        vec![d.0, d.1]
     }
     /// Colormap by name: gray, inferno, plasma, turbo, storm, ember, estuary, nipy_spectral.
     pub fn set_palette(&self, name: &str) {
@@ -492,17 +554,23 @@ impl Handle {
     }
 }
 
-#[wasm_bindgen]
-pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
-    let doc = window().document().ok_or("document")?;
-    let canvas: HtmlCanvasElement = doc.get_element_by_id(&canvas_id).ok_or("canvas")?.dyn_into()?;
-    let gl: GL = canvas.get_context("webgl2")?.ok_or("WebGL2 is not available")?.dyn_into()?;
+/// Load one layer's meta.json and optional index.json.
+async fn load_layer(base: &str) -> Result<(Layer, u32), JsValue> {
     let meta = JsFuture::from(window().fetch_with_str(&format!("{base}/meta.json"))).await?;
     let meta: Response = meta.dyn_into()?;
+    if !meta.ok() {
+        return Err(format!("{base}/meta.json: HTTP {}", meta.status()).into());
+    }
     let meta = JsFuture::from(meta.json()?).await?;
     let get = |k: &str| js_sys::Reflect::get(&meta, &k.into()).ok().and_then(|v| v.as_f64());
     let zmax = get("max_level").ok_or("meta.json: max_level")? as u32;
     let enc = (get("db_lo").unwrap_or(-8.), get("db_hi").unwrap_or(12.));
+    let unit = js_sys::Reflect::get(&meta, &"unit".into()).ok().and_then(|v| v.as_string()).unwrap_or_else(|| "dB".into());
+    let disp = match (get("display_lo"), get("display_hi")) {
+        (Some(lo), Some(hi)) => (lo, hi),
+        _ if unit == "dB" => (-3., 7.),
+        _ => enc,
+    };
     ensure_tile(get("tile"))?;
     // Optional list of existing tiles, to avoid requests for empty ones.
     let mut exists: Option<HashSet<Key>> = None;
@@ -521,6 +589,32 @@ pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
                 }
             }
             exists = Some(set);
+        }
+    }
+    Ok((Layer { base: base.to_string(), enc, unit, disp, exists }, zmax))
+}
+
+/// Start the globe on a canvas. `bases` is a comma-separated list of tile directories; the first
+/// is required and shown first, the others are optional layers (skipped if they fail to load).
+#[wasm_bindgen]
+pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> {
+    let doc = window().document().ok_or("document")?;
+    let canvas: HtmlCanvasElement = doc.get_element_by_id(&canvas_id).ok_or("canvas")?.dyn_into()?;
+    let gl: GL = canvas.get_context("webgl2")?.ok_or("WebGL2 is not available")?.dyn_into()?;
+    let mut layers = vec![];
+    let mut zmax = 0;
+    for (i, base) in bases.split(',').map(str::trim).filter(|b| !b.is_empty()).enumerate() {
+        match load_layer(base).await {
+            Ok((l, z)) => {
+                if i == 0 {
+                    zmax = z;
+                } else if z != zmax {
+                    continue;
+                }
+                layers.push(l);
+            }
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => {}
         }
     }
 
@@ -557,20 +651,18 @@ pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
         atlas,
         ind,
         canvas: canvas.clone(),
-        base,
         zmax,
-        enc,
+        layers,
+        active: 0,
         tiles: HashMap::new(),
         pending: HashSet::new(),
         missing: HashSet::new(),
-        exists,
         free: (0..LAYERS).rev().collect(),
         frame: 0,
         ind_dirty: true,
         lon0: 3.7f64.to_radians(),
         lat0: (-3.8f64).to_radians(),
         scale: 400.,
-        disp: (-3., 7.),
         grid: true,
         lut: gl_lut,
         palette: "gray".into(),
@@ -639,7 +731,8 @@ pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
                 Some((lon, lat)) => {
                     let place = format!("{:.3}° {}, {:.3}° {}", lat.abs(), if lat < 0. { "S" } else { "N" }, lon.abs(), if lon < 0. { "W" } else { "E" });
                     match g.value(lon, lat) {
-                        Some((db, z)) => format!("{place} &nbsp; {db:+.1} dB <span class=\"dim\">(level {z})</span>"),
+                        Some((v, z)) if g.layer().unit == "dB" => format!("{place} &nbsp; {v:+.1} dB <span class=\"dim\">(level {z})</span>"),
+                        Some((v, z)) => format!("{place} &nbsp; {} {v:.0} <span class=\"dim\">(level {z})</span>", g.layer().unit),
                         None => format!("{place} &nbsp; no data"),
                     }
                 }
