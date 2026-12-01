@@ -31,7 +31,7 @@ for v in "${variants[@]}"; do set -- $v
   sbatch --parsable --ntasks=$5 --mem=$6 -J claude-af-$1 -o "$out/af-$1.log" scripts/slurm-autofocus-points.sh $root "$out/phase-$1.h5" "$prior" \
     "${args[@]}" --half-km 0.5 --step-km 0.03 --block-seconds $2 --lambda $3 --look-seconds $4 $geo > /dev/null
 done
-while squeue -h -u "$USER" -o %j | grep -q '^claude-af-'; do sleep 60; done
+while squeue -h -u "$USER" -o %j | grep -qE '^claude-af-b[0-9]+-l'; do sleep 60; done
 for v in "${variants[@]}"; do set -- $v
   grep -E "regions|Hann looks|objective .*->|span|autofocus:" "$out/af-$1.log" | grep -v iteration | sed "s/^/$1: /"
   for L in 3600 1800; do
