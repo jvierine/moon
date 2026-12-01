@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moon 440 MHz Globe</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #panel { position: absolute; top: 12px; left: 12px; width: 270px; background: rgba(18, 18, 22, 0.88); padding: 10px 12px; border-radius: 6px; }
+  #panel h1 { font-size: 14px; margin: 0; font-weight: 600; }
+  .dim { color: #999; }
+  label { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+  label input[type=range] { flex: 1; }
+  .val { width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+  #sites { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+  #sites button { background: #2a2a30; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 2px 6px; font: inherit; cursor: pointer; }
+  #sites button:hover { background: #3a3a42; }
+  #readout { margin-top: 8px; min-height: 1.4em; font-variant-numeric: tabular-nums; }
+  #error { color: #f88; }
+</style>
+</head>
+<body>
+<canvas id="globe"></canvas>
+<div id="panel">
+  <h1>The Moon at 440 MHz</h1>
+  <div class="dim">Focused delay-Doppler map 1.0, 27 November 2026. Gray is power in dB relative to the map median.</div>
+  <label>Black <input id="lo" type="range" min="-8" max="12" step="0.1" value="-3"><span class="val" id="lov"></span></label>
+  <label>White <input id="hi" type="range" min="-8" max="12" step="0.1" value="7"><span class="val" id="hiv"></span></label>
+  <label><input id="grid" type="checkbox" checked> 10° latitude-longitude grid</label>
+  <div id="sites"></div>
+  <div id="readout">&nbsp;</div>
+  <div class="dim">Drag to rotate, scroll to zoom about the cursor.</div>
+  <div id="error"></div>
+</div>
+<script type="module">
+import init, { start } from './pkg/globe.js';
+const sites = [
+  ['Earth view', 3.7, -3.8, 1900], ['Tycho', -11.2, -43.3, 250], ['Copernicus', -20.1, 9.6, 250],
+  ['Pythagoras', -63.0, 63.5, 300], ['Plato', -9.4, 51.6, 250], ['Imbrium–Frigoris', -15, 45, 700],
+  ['Schiller-Zucchius', -44.2, -55.7, 300], ['South pole', 0, -90, 500], ['North pole', 0, 90, 500],
+];
+try {
+  await init();
+  const g = await start('globe', 'tiles');
+  const lo = document.getElementById('lo'), hi = document.getElementById('hi');
+  const upd = () => {
+    document.getElementById('lov').textContent = (+lo.value).toFixed(1);
+    document.getElementById('hiv').textContent = (+hi.value).toFixed(1);
+    g.set_display(+lo.value, +hi.value);
+  };
+  lo.oninput = hi.oninput = upd; upd();
+  document.getElementById('grid').onchange = e => g.set_grid(e.target.checked);
+  const box = document.getElementById('sites');
+  for (const [name, lon, lat, half] of sites) {
+    const b = document.createElement('button');
+    b.textContent = name; b.onclick = () => g.go_to(lon, lat, half); box.appendChild(b);
+  }
+} catch (e) {
+  document.getElementById('error').textContent = String(e);
+}
+</script>
+</body>
+</html>

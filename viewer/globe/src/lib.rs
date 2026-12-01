@@ -1,0 +1,559 @@
+//! WebGL2 globe for the 440 MHz lunar radar map.
+//!
+//! The fragment shader ray-casts a unit sphere, converts each pixel to longitude and latitude
+//! and samples a virtual texture: an indirection texture over the finest tile grid names, for
+//! every cell, the finest loaded tile covering it (its layer in a texture array and its level).
+//! Tiles (see map-tiles) are fetched on demand for the view's level of detail, with all their
+//! ancestors as fallbacks, and evicted least-recently-used when the array is full.
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    f64::consts::PI,
+    rc::Rc,
+};
+use wasm_bindgen::{prelude::*, JsCast};
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::{HtmlCanvasElement, MouseEvent, Response, WebGl2RenderingContext as GL, WebGlProgram, WebGlTexture, WheelEvent};
+
+const T: usize = 180;
+const LAYERS: i32 = 1024;
+const MAX_PENDING: usize = 24;
+
+type Key = (u32, u32, u32);
+
+struct Tile {
+    slot: i32,
+    used: u64,
+    data: Vec<u8>,
+}
+
+struct Globe {
+    gl: GL,
+    prog: WebGlProgram,
+    atlas: WebGlTexture,
+    ind: WebGlTexture,
+    canvas: HtmlCanvasElement,
+    base: String,
+    zmax: u32,
+    enc: (f64, f64),
+    tiles: HashMap<Key, Tile>,
+    pending: HashSet<Key>,
+    missing: HashSet<Key>,
+    /// Tiles listed in index.json; when present, only these are requested.
+    exists: Option<HashSet<Key>>,
+    free: Vec<i32>,
+    frame: u64,
+    ind_dirty: bool,
+    lon0: f64,
+    lat0: f64,
+    scale: f64,
+    disp: (f64, f64),
+    grid: bool,
+    drag: Option<(f64, f64)>,
+}
+
+fn window() -> web_sys::Window {
+    web_sys::window().expect("window")
+}
+
+fn compile(gl: &GL, kind: u32, src: &str) -> Result<web_sys::WebGlShader, JsValue> {
+    let s = gl.create_shader(kind).ok_or("shader")?;
+    gl.shader_source(&s, src);
+    gl.compile_shader(&s);
+    if !gl.get_shader_parameter(&s, GL::COMPILE_STATUS).as_bool().unwrap_or(false) {
+        return Err(gl.get_shader_info_log(&s).unwrap_or_default().into());
+    }
+    Ok(s)
+}
+
+const VERTEX: &str = "#version 300 es
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}";
+
+const FRAGMENT: &str = "#version 300 es
+precision highp float;
+precision highp int;
+precision highp usampler2D;
+precision highp sampler2DArray;
+uniform vec2 res;
+uniform float scale;
+uniform mat3 rot;
+uniform usampler2D ind;
+uniform sampler2DArray atlas;
+uniform ivec2 cells;
+uniform vec2 enc;
+uniform vec2 disp;
+uniform float grid;
+out vec4 color;
+const float PI = 3.141592653589793;
+const float T = 180.0;
+void main() {
+  vec2 p = (gl_FragCoord.xy - 0.5 * res) / scale;
+  float r2 = dot(p, p);
+  if (r2 > 1.0) { color = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  vec3 c = vec3(p, sqrt(1.0 - r2));
+  vec3 b = rot * c;
+  float lon = atan(b.y, b.x);
+  float lat = asin(clamp(b.z, -1.0, 1.0));
+  float u = (lon + PI) / (2.0 * PI);
+  float v = (0.5 * PI - lat) / PI;
+  ivec2 cell = clamp(ivec2(vec2(u, v) * vec2(cells)), ivec2(0), cells - 1);
+  uvec4 e = texelFetch(ind, cell, 0);
+  float code = 0.0;
+  if (e.a > 0u) {
+    float n = exp2(float(e.b));
+    vec2 f = fract(vec2(u * 2.0 * n, v * n));
+    f = (f * (T - 1.0) + 0.5) / T;
+    code = texture(atlas, vec3(f, float(e.r + 256u * e.g))).r * 255.0;
+  }
+  vec3 col;
+  if (code < 0.5) {
+    col = vec3(0.10, 0.10, 0.11) * (0.5 + 0.5 * c.z);
+  } else {
+    float db = enc.x + (code - 1.0) / 254.0 * (enc.y - enc.x);
+    col = vec3(clamp((db - disp.x) / (disp.y - disp.x), 0.0, 1.0));
+  }
+  if (grid > 0.5) {
+    vec2 d = vec2(lon, lat) * (18.0 / PI);
+    vec2 w = max(fwidth(d), vec2(1e-6));
+    vec2 g = abs(fract(d + 0.5) - 0.5) / w;
+    float line = 1.0 - smoothstep(0.0, 1.0, min(g.x, g.y));
+    col = mix(col, vec3(0.95, 0.65, 0.2), 0.6 * line);
+  }
+  color = vec4(col, 1.0);
+}";
+
+impl Globe {
+    fn size(&self) -> (f64, f64) {
+        (self.canvas.width() as f64, self.canvas.height() as f64)
+    }
+
+    /// Body-fixed east, north and up unit vectors at the view centre.
+    fn basis(&self) -> [[f64; 3]; 3] {
+        let (lo, la) = (self.lon0, self.lat0);
+        [
+            [-lo.sin(), lo.cos(), 0.],
+            [-la.sin() * lo.cos(), -la.sin() * lo.sin(), la.cos()],
+            [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()],
+        ]
+    }
+
+    /// Longitude and latitude (degrees) under a device pixel (origin top-left), if on the Moon.
+    fn lonlat(&self, px: f64, py: f64) -> Option<(f64, f64)> {
+        let (w, h) = self.size();
+        let (x, y) = ((px - 0.5 * w) / self.scale, (0.5 * h - py) / self.scale);
+        let r2 = x * x + y * y;
+        if r2 > 1. {
+            return None;
+        }
+        let z = (1. - r2).sqrt();
+        let [e, n, u] = self.basis();
+        let b: Vec<f64> = (0..3).map(|k| x * e[k] + y * n[k] + z * u[k]).collect();
+        Some((b[1].atan2(b[0]).to_degrees(), b[2].clamp(-1., 1.).asin().to_degrees()))
+    }
+
+    fn tile_of(&self, z: u32, lon: f64, lat: f64) -> Key {
+        let nx = 2u32 << z;
+        let ny = 1u32 << z;
+        let x = (((lon + 180.) / 360. * nx as f64).floor() as i64).clamp(0, nx as i64 - 1) as u32;
+        let y = (((90. - lat) / 180. * ny as f64).floor() as i64).clamp(0, ny as i64 - 1) as u32;
+        (z, x, y)
+    }
+
+    fn level(&self) -> u32 {
+        let z = (self.scale * PI / T as f64).log2().ceil();
+        z.clamp(0., self.zmax as f64) as u32
+    }
+
+    /// Tiles for the current view (and all their ancestors), coarse first.
+    fn needed(&self) -> Vec<Key> {
+        let z = self.level();
+        let (w, h) = self.size();
+        let n = 32;
+        let mut set = HashSet::new();
+        for j in 0..=n {
+            for i in 0..=n {
+                if let Some((lon, lat)) = self.lonlat(w * i as f64 / n as f64, h * j as f64 / n as f64) {
+                    for l in 0..=z {
+                        set.insert(self.tile_of(l, lon, lat));
+                    }
+                }
+            }
+        }
+        if let Some((lon, lat)) = self.lonlat(0.5 * w, 0.5 * h) {
+            for l in 0..=z {
+                set.insert(self.tile_of(l, lon, lat));
+            }
+        }
+        let (clon, clat) = (self.lon0.to_degrees(), self.lat0.to_degrees());
+        let mut v: Vec<Key> = set.into_iter().collect();
+        v.sort_by(|a, b| {
+            let d = |k: &Key| {
+                let n = (2u32 << k.0) as f64;
+                let lon = -180. + (k.1 as f64 + 0.5) * 360. / n;
+                let lat = 90. - (k.2 as f64 + 0.5) * 360. / n;
+                (lon - clon).abs() + (lat - clat).abs()
+            };
+            a.0.cmp(&b.0).then(d(a).total_cmp(&d(b)))
+        });
+        v
+    }
+
+    fn insert(&mut self, key: Key, data: Vec<u8>) {
+        let slot = match self.free.pop() {
+            Some(s) => s,
+            None => {
+                let victim = self.tiles.iter().filter(|(k, t)| k.0 > 1 && t.used < self.frame).min_by_key(|(_, t)| t.used).map(|(k, _)| *k);
+                match victim {
+                    Some(k) => self.tiles.remove(&k).unwrap().slot,
+                    None => return,
+                }
+            }
+        };
+        let gl = &self.gl;
+        gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&self.atlas));
+        gl.pixel_storei(GL::UNPACK_ALIGNMENT, 1);
+        let _ = gl.tex_sub_image_3d_with_opt_u8_array(GL::TEXTURE_2D_ARRAY, 0, 0, 0, slot, T as i32, T as i32, 1, GL::RED, GL::UNSIGNED_BYTE, Some(&data));
+        self.tiles.insert(key, Tile { slot, used: self.frame, data });
+        self.ind_dirty = true;
+    }
+
+    /// Finest loaded tile covering a finest-level cell.
+    fn best(&self, cx: u32, cy: u32) -> Option<(Key, &Tile)> {
+        (0..=self.zmax).rev().find_map(|z| {
+            let k = (z, cx >> (self.zmax - z), cy >> (self.zmax - z));
+            self.tiles.get(&k).map(|t| (k, t))
+        })
+    }
+
+    fn rebuild_indirection(&mut self) {
+        let (gw, gh) = (2u32 << self.zmax, 1u32 << self.zmax);
+        let mut buf = vec![0u8; (gw * gh * 4) as usize];
+        for cy in 0..gh {
+            for cx in 0..gw {
+                if let Some(((z, _, _), t)) = self.best(cx, cy) {
+                    let o = ((cy * gw + cx) * 4) as usize;
+                    buf[o] = (t.slot & 255) as u8;
+                    buf[o + 1] = (t.slot >> 8) as u8;
+                    buf[o + 2] = z as u8;
+                    buf[o + 3] = 1;
+                }
+            }
+        }
+        let gl = &self.gl;
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.ind));
+        gl.pixel_storei(GL::UNPACK_ALIGNMENT, 1);
+        let _ = gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
+            GL::TEXTURE_2D,
+            0,
+            GL::RGBA8UI as i32,
+            gw as i32,
+            gh as i32,
+            0,
+            GL::RGBA_INTEGER,
+            GL::UNSIGNED_BYTE,
+            Some(&buf),
+        );
+        self.ind_dirty = false;
+    }
+
+    /// Mapped power (dB relative to the map median) under a device pixel, from loaded tiles.
+    fn value(&self, lon: f64, lat: f64) -> Option<(f64, u32)> {
+        let (gw, gh) = (2u32 << self.zmax, 1u32 << self.zmax);
+        let (u, v) = ((lon + 180.) / 360., (90. - lat) / 180.);
+        let cx = ((u * gw as f64) as u32).min(gw - 1);
+        let cy = ((v * gh as f64) as u32).min(gh - 1);
+        let ((z, tx, ty), t) = self.best(cx, cy)?;
+        let n = (1u64 << z) as f64;
+        let i = (((u * 2. * n - tx as f64) * T as f64) as usize).min(T - 1);
+        let j = (((v * n - ty as f64) * T as f64) as usize).min(T - 1);
+        let code = t.data[j * T + i];
+        (code > 0).then(|| (self.enc.0 + (code as f64 - 1.) / 254. * (self.enc.1 - self.enc.0), z))
+    }
+
+    fn rotate_by(&mut self, dx: f64, dy: f64) {
+        self.lon0 -= dx / self.scale / self.lat0.cos().max(0.05);
+        self.lat0 = (self.lat0 + dy / self.scale).clamp(-89.99f64.to_radians(), 89.99f64.to_radians());
+    }
+
+    fn draw(&mut self) {
+        let dpr = window().device_pixel_ratio();
+        let (cw, ch) = ((self.canvas.client_width() as f64 * dpr) as u32, (self.canvas.client_height() as f64 * dpr) as u32);
+        if cw != self.canvas.width() || ch != self.canvas.height() {
+            self.canvas.set_width(cw);
+            self.canvas.set_height(ch);
+        }
+        if self.ind_dirty {
+            self.rebuild_indirection();
+        }
+        let gl = &self.gl;
+        gl.viewport(0, 0, cw as i32, ch as i32);
+        gl.use_program(Some(&self.prog));
+        let loc = |n: &str| gl.get_uniform_location(&self.prog, n);
+        gl.uniform2f(loc("res").as_ref(), cw as f32, ch as f32);
+        gl.uniform1f(loc("scale").as_ref(), self.scale as f32);
+        let [e, n, u] = self.basis();
+        let m: Vec<f32> = e.iter().chain(&n).chain(&u).map(|v| *v as f32).collect();
+        gl.uniform_matrix3fv_with_f32_array(loc("rot").as_ref(), false, &m);
+        gl.uniform2i(loc("cells").as_ref(), (2u32 << self.zmax) as i32, (1u32 << self.zmax) as i32);
+        gl.uniform2f(loc("enc").as_ref(), self.enc.0 as f32, self.enc.1 as f32);
+        gl.uniform2f(loc("disp").as_ref(), self.disp.0 as f32, self.disp.1 as f32);
+        gl.uniform1f(loc("grid").as_ref(), if self.grid { 1. } else { 0. });
+        gl.active_texture(GL::TEXTURE0);
+        gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&self.atlas));
+        gl.uniform1i(loc("atlas").as_ref(), 0);
+        gl.active_texture(GL::TEXTURE1);
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.ind));
+        gl.uniform1i(loc("ind").as_ref(), 1);
+        gl.draw_arrays(GL::TRIANGLES, 0, 3);
+    }
+}
+
+async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
+    let resp: Response = JsFuture::from(window().fetch_with_str(url)).await.ok()?.dyn_into().ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let buf = JsFuture::from(resp.array_buffer().ok()?).await.ok()?;
+    Some(js_sys::Uint8Array::new(&buf).to_vec())
+}
+
+fn schedule(rc: &Rc<RefCell<Globe>>) {
+    let requests: Vec<(Key, String)> = {
+        let mut g = rc.borrow_mut();
+        g.frame += 1;
+        let frame = g.frame;
+        let need = g.needed();
+        for k in &need {
+            if let Some(t) = g.tiles.get_mut(k) {
+                t.used = frame;
+            }
+        }
+        let room = MAX_PENDING.saturating_sub(g.pending.len());
+        let new: Vec<Key> = need
+            .into_iter()
+            .filter(|k| !g.tiles.contains_key(k) && !g.pending.contains(k) && !g.missing.contains(k))
+            .filter(|k| g.exists.as_ref().map_or(true, |e| e.contains(k)))
+            .take(room)
+            .collect();
+        for k in &new {
+            g.pending.insert(*k);
+        }
+        new.into_iter().map(|k| (k, format!("{}/{}/{}_{}.bin", g.base, k.0, k.1, k.2))).collect()
+    };
+    for (key, url) in requests {
+        let rc = rc.clone();
+        spawn_local(async move {
+            let data = fetch_bytes(&url).await;
+            let mut g = rc.borrow_mut();
+            g.pending.remove(&key);
+            match data {
+                Some(d) if d.len() == T * T => g.insert(key, d),
+                _ => {
+                    g.missing.insert(key);
+                }
+            }
+        });
+    }
+}
+
+fn set_readout(text: &str) {
+    if let Some(el) = window().document().and_then(|d| d.get_element_by_id("readout")) {
+        el.set_inner_html(text);
+    }
+}
+
+#[wasm_bindgen]
+pub struct Handle(Rc<RefCell<Globe>>);
+
+#[wasm_bindgen]
+impl Handle {
+    /// Grayscale display range in dB relative to the map median.
+    pub fn set_display(&self, lo: f64, hi: f64) {
+        self.0.borrow_mut().disp = (lo, hi.max(lo + 0.1));
+    }
+    pub fn set_grid(&self, on: bool) {
+        self.0.borrow_mut().grid = on;
+    }
+    /// Centre on a site and show about +-half_km across the shorter canvas side.
+    pub fn go_to(&self, lon_deg: f64, lat_deg: f64, half_km: f64) {
+        let mut g = self.0.borrow_mut();
+        let (w, h) = g.size();
+        g.lon0 = lon_deg.to_radians();
+        g.lat0 = lat_deg.clamp(-89.99, 89.99).to_radians();
+        g.scale = 0.5 * w.min(h) * 1737.4 / half_km.max(1.);
+    }
+}
+
+#[wasm_bindgen]
+pub async fn start(canvas_id: String, base: String) -> Result<Handle, JsValue> {
+    let doc = window().document().ok_or("document")?;
+    let canvas: HtmlCanvasElement = doc.get_element_by_id(&canvas_id).ok_or("canvas")?.dyn_into()?;
+    let gl: GL = canvas.get_context("webgl2")?.ok_or("WebGL2 is not available")?.dyn_into()?;
+    let meta = JsFuture::from(window().fetch_with_str(&format!("{base}/meta.json"))).await?;
+    let meta: Response = meta.dyn_into()?;
+    let meta = JsFuture::from(meta.json()?).await?;
+    let get = |k: &str| js_sys::Reflect::get(&meta, &k.into()).ok().and_then(|v| v.as_f64());
+    let zmax = get("max_level").ok_or("meta.json: max_level")? as u32;
+    let enc = (get("db_lo").unwrap_or(-8.), get("db_hi").unwrap_or(12.));
+    ensure_tile(get("tile"))?;
+    // Optional list of existing tiles, to avoid requests for empty ones.
+    let mut exists: Option<HashSet<Key>> = None;
+    if let Some(bytes) = fetch_bytes(&format!("{base}/index.json")).await {
+        if let Ok(idx) = js_sys::JSON::parse(&String::from_utf8_lossy(&bytes)) {
+            let mut set = HashSet::new();
+            for z in 0..=zmax {
+                if let Ok(arr) = js_sys::Reflect::get(&idx, &z.to_string().into()) {
+                    for v in js_sys::Array::from(&arr).iter() {
+                        if let Some((x, y)) = v.as_string().as_deref().and_then(|s| s.split_once('_')) {
+                            if let (Ok(x), Ok(y)) = (x.parse(), y.parse()) {
+                                set.insert((z, x, y));
+                            }
+                        }
+                    }
+                }
+            }
+            exists = Some(set);
+        }
+    }
+
+    let prog = gl.create_program().ok_or("program")?;
+    gl.attach_shader(&prog, &compile(&gl, GL::VERTEX_SHADER, VERTEX)?);
+    gl.attach_shader(&prog, &compile(&gl, GL::FRAGMENT_SHADER, FRAGMENT)?);
+    gl.link_program(&prog);
+    if !gl.get_program_parameter(&prog, GL::LINK_STATUS).as_bool().unwrap_or(false) {
+        return Err(gl.get_program_info_log(&prog).unwrap_or_default().into());
+    }
+    let vao = gl.create_vertex_array().ok_or("vao")?;
+    gl.bind_vertex_array(Some(&vao));
+
+    let atlas = gl.create_texture().ok_or("texture")?;
+    gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&atlas));
+    gl.tex_storage_3d(GL::TEXTURE_2D_ARRAY, 1, GL::R8, T as i32, T as i32, LAYERS);
+    for (p, v) in [(GL::TEXTURE_MIN_FILTER, GL::LINEAR), (GL::TEXTURE_MAG_FILTER, GL::LINEAR), (GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE), (GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE)] {
+        gl.tex_parameteri(GL::TEXTURE_2D_ARRAY, p, v as i32);
+    }
+    let ind = gl.create_texture().ok_or("texture")?;
+    gl.bind_texture(GL::TEXTURE_2D, Some(&ind));
+    for (p, v) in [(GL::TEXTURE_MIN_FILTER, GL::NEAREST), (GL::TEXTURE_MAG_FILTER, GL::NEAREST), (GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE), (GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE)] {
+        gl.tex_parameteri(GL::TEXTURE_2D, p, v as i32);
+    }
+
+    let g = Globe {
+        gl,
+        prog,
+        atlas,
+        ind,
+        canvas: canvas.clone(),
+        base,
+        zmax,
+        enc,
+        tiles: HashMap::new(),
+        pending: HashSet::new(),
+        missing: HashSet::new(),
+        exists,
+        free: (0..LAYERS).rev().collect(),
+        frame: 0,
+        ind_dirty: true,
+        lon0: 3.7f64.to_radians(),
+        lat0: (-3.8f64).to_radians(),
+        scale: 400.,
+        disp: (-3., 7.),
+        grid: true,
+        drag: None,
+    };
+    let rc = Rc::new(RefCell::new(g));
+    {
+        let mut g = rc.borrow_mut();
+        let dpr = window().device_pixel_ratio();
+        let (w, h) = (canvas.client_width() as f64 * dpr, canvas.client_height() as f64 * dpr);
+        canvas.set_width(w as u32);
+        canvas.set_height(h as u32);
+        g.scale = 0.45 * w.min(h);
+    }
+
+    // Mouse: drag to rotate, wheel to zoom about the cursor, readout under the cursor.
+    let dpr = move || window().device_pixel_ratio();
+    {
+        let rc = rc.clone();
+        let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |e: MouseEvent| {
+            rc.borrow_mut().drag = Some((e.offset_x() as f64 * dpr(), e.offset_y() as f64 * dpr()));
+        });
+        canvas.add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref())?;
+        cb.forget();
+    }
+    for ev in ["mouseup", "mouseleave"] {
+        let rc = rc.clone();
+        let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |_e: MouseEvent| {
+            rc.borrow_mut().drag = None;
+        });
+        canvas.add_event_listener_with_callback(ev, cb.as_ref().unchecked_ref())?;
+        cb.forget();
+    }
+    {
+        let rc = rc.clone();
+        let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |e: MouseEvent| {
+            let (x, y) = (e.offset_x() as f64 * dpr(), e.offset_y() as f64 * dpr());
+            let mut g = rc.borrow_mut();
+            if let Some((x0, y0)) = g.drag {
+                g.rotate_by(x - x0, y - y0);
+                g.drag = Some((x, y));
+            }
+            let text = match g.lonlat(x, y) {
+                Some((lon, lat)) => {
+                    let place = format!("{:.3}° {}, {:.3}° {}", lat.abs(), if lat < 0. { "S" } else { "N" }, lon.abs(), if lon < 0. { "W" } else { "E" });
+                    match g.value(lon, lat) {
+                        Some((db, z)) => format!("{place} &nbsp; {db:+.1} dB <span class=\"dim\">(level {z})</span>"),
+                        None => format!("{place} &nbsp; no data"),
+                    }
+                }
+                None => "&nbsp;".into(),
+            };
+            drop(g);
+            set_readout(&text);
+        });
+        canvas.add_event_listener_with_callback("mousemove", cb.as_ref().unchecked_ref())?;
+        cb.forget();
+    }
+    {
+        let rc = rc.clone();
+        let cb = Closure::<dyn FnMut(WheelEvent)>::new(move |e: WheelEvent| {
+            e.prevent_default();
+            let mut g = rc.borrow_mut();
+            let (w, h) = g.size();
+            let (ox, oy) = (e.offset_x() as f64 * dpr() - 0.5 * w, e.offset_y() as f64 * dpr() - 0.5 * h);
+            let s0 = g.scale;
+            let s1 = (s0 * (-e.delta_y() * 0.0015).exp()).clamp(0.2 * w.min(h), 2.0e5);
+            // Keep the surface point under the cursor fixed.
+            let k = 1. / s0 - 1. / s1;
+            g.lon0 += ox * k / g.lat0.cos().max(0.05);
+            g.lat0 = (g.lat0 - oy * k).clamp(-89.99f64.to_radians(), 89.99f64.to_radians());
+            g.scale = s1;
+        });
+        let opts = web_sys::AddEventListenerOptions::new();
+        opts.set_passive(false);
+        canvas.add_event_listener_with_callback_and_add_event_listener_options("wheel", cb.as_ref().unchecked_ref(), &opts)?;
+        cb.forget();
+    }
+
+    // Render loop.
+    let f: Rc<RefCell<Option<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(None));
+    let f2 = f.clone();
+    let rc2 = rc.clone();
+    *f2.borrow_mut() = Some(Closure::new(move || {
+        schedule(&rc2);
+        rc2.borrow_mut().draw();
+        let _ = window().request_animation_frame(f.borrow().as_ref().unwrap().as_ref().unchecked_ref());
+    }));
+    window().request_animation_frame(f2.borrow().as_ref().unwrap().as_ref().unchecked_ref())?;
+    Ok(Handle(rc))
+}
+
+fn ensure_tile(t: Option<f64>) -> Result<(), JsValue> {
+    match t {
+        Some(v) if v as usize == T => Ok(()),
+        _ => Err(format!("tiles must be {T} x {T}").into()),
+    }
+}

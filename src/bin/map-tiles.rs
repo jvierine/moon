@@ -6,7 +6,8 @@
 //! raw unsigned bytes, row-major: 0 = no data, 1..255 = power in dB relative to the map median,
 //! linear from LO to HI (default -8 to +12 dB). Finest-level pixels take the mosaic sample at
 //! their centre; coarser levels average the dB of their valid children. Only tiles holding data
-//! are written, as OUT_DIR/Z/X_Y.bin, with OUT_DIR/meta.json describing the encoding.
+//! are written, as OUT_DIR/Z/X_Y.bin, with OUT_DIR/meta.json describing the encoding and
+//! OUT_DIR/index.json listing the written tiles per level ("X_Y" names).
 use anyhow::{ensure, Result};
 use lunar_sar::read_vec;
 use std::io::Write;
@@ -59,9 +60,11 @@ fn main() -> Result<()> {
     let out = std::path::Path::new(&a[2]);
     let (mut lw, mut lh) = (w, hgt);
     let mut written = 0;
+    let mut index: Vec<(u32, Vec<String>)> = Vec::new();
     for z in (0..=zmax).rev() {
         let dir = out.join(z.to_string());
         std::fs::create_dir_all(&dir)?;
+        let mut names = Vec::new();
         for ty in 0..lh / T {
             for tx in 0..lw / T {
                 let mut buf = vec![0u8; T * T];
@@ -78,10 +81,12 @@ fn main() -> Result<()> {
                 }
                 if any {
                     std::fs::write(dir.join(format!("{tx}_{ty}.bin")), &buf)?;
+                    names.push(format!("\"{tx}_{ty}\""));
                     written += 1;
                 }
             }
         }
+        index.push((z, names));
         if z == 0 {
             break;
         }
@@ -113,6 +118,8 @@ fn main() -> Result<()> {
         "{{\"tile\":{T},\"max_level\":{zmax},\"db_lo\":{},\"db_hi\":{},\"median_db\":{median},\"layout\":\"equirectangular; level z has 2^(z+1) x 2^z tiles; column 0 at 180 W, row 0 at 90 N; bytes 0 = no data, 1..255 linear in dB relative to the map median\"}}",
         range[0], range[1]
     )?;
+    let body: Vec<String> = index.iter().map(|(z, n)| format!("\"{z}\":[{}]", n.join(","))).collect();
+    std::fs::write(out.join("index.json"), format!("{{{}}}", body.join(",")))?;
     println!("{written} tiles written, levels 0..{zmax}, median {median:.2} dB");
     Ok(())
 }
