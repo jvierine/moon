@@ -50,6 +50,10 @@ impl Frame {
         y
     }
     pub fn delay(&self, x: V) -> f64 {
+        self.delay_with_ipp(x, 0.062)
+    }
+    /// Two-way delay with the header time taken as the start of a receive interval of `ipp` s.
+    pub fn delay_with_ipp(&self, x: V, ipp: f64) -> f64 {
         let mut q = 0.02;
         let mut tau = 2.38;
         for _ in 0..4 {
@@ -68,7 +72,7 @@ impl Frame {
                 up = norm(sub(tx, target)) / lunar_sar::LIGHT;
             }
             tau = down + up;
-            q = tau.rem_euclid(0.062);
+            q = tau.rem_euclid(ipp);
         }
         tau
     }

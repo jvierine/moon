@@ -1,15 +1,23 @@
 //! Leading-edge delay of the whole-Moon echo against ephemeris and LOLA topography.
 //!
 //! leading-edge ROOT OUT_H5 [--law LAW_H5] [--bin-seconds B] [--fit-us LO HI] [--shards N]
+//!     [--echo-dir DIR] [--geometry-dir DIR] [--epoch UTC_S] [--span S] [--window-us PRE POST]
+//!     [--search-us S] [--offset-us D] [--native-response]
 //!
 //! Every pulse's deconvolved power is accumulated on a fine grid (1/8 sample) of delay relative
-//! to the predicted sphere sub-radar delay tau_ref(t) = tau_centre(t) - 2R/c, evaluated at the
-//! header time with no time-tag offset or delay bias, in bins of B seconds (default 60).
+//! to the predicted sphere sub-radar delay tau_ref(t) = tau_centre(t) - 2R/c (+ D), evaluated at
+//! the header time with no time-tag offset, in bins of B seconds (default 60).
+//! Geometry is ROOT/sector-states.h5 (consecutive 600 s blocks from the epoch), or with
+//! --geometry-dir one single-block sector-states file per overlapping 600 s frame
+//! (frame-*.h5); each time uses the frame whose centre is nearest. The receive interval (IPP)
+//! and sample rate come from the echo shards.
 //! For each bin a model profile is built from LOLA LDEM_64 facets within 150 km of the sub-radar
 //! point: exact two-way range difference to the radar, the measured angular scattering law at
-//! the local incidence, facet area, convolved with the power point response of the 4 MHz
-//! inverse filter (flat band, outer 10 % half-band cosine taper). The measured profile is fitted
-//! as A * model(tau - s) + B over --fit-us (default -6 to 20 us), giving the delay error s(t).
+//! the local incidence, facet area, convolved with the power point response of the inverse
+//! filter: by default the ideal 4 MHz band (flat, outer 10 % half-band cosine taper); with
+//! --native-response the stored inverse_filter_response_re_im of the first shard. The measured
+//! profile is fitted as A * model(tau - s) + B over --fit-us (default -6 to 20 us), giving the
+//! delay error s(t) (D included).
 //! A time-tag error dt (true geometry at header time + dt) gives s = c + tdot(t) dt, an
 //! ionospheric slant TEC adds +13.9 ns per TECU (two-way group delay at 440 MHz).
 //! Writes per-bin UTC, s, A, B, tdot, fc*tddot, and the measured and model profiles.
@@ -21,6 +29,7 @@ use lunar_sar::{
     *,
 };
 use mpi::{collective::SystemOperation, traits::*};
+use num_complex::Complex64 as C;
 use std::path::Path;
 
 #[path = "patch_support/frame.rs"]
@@ -33,12 +42,7 @@ use frame::Frame;
 
 const R: f64 = 1737.4;
 const FC: f64 = 440e6;
-const FS: f64 = 4e6;
-const IPP: f64 = 0.062;
-const SPAN_S: f64 = 14400.;
 const SUB: usize = 8; // fine bins per sample
-const PRE_US: f64 = 20.;
-const POST_US: f64 = 60.;
 
 fn dot(a: V, b: V) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -50,37 +54,59 @@ fn unit(a: V) -> V {
     mul(a, 1. / norm(a))
 }
 
-struct Cheb(Vec<Vec<f64>>);
-impl Cheb {
-    fn at(&self, t: f64) -> f64 {
-        let b = ((t / 600.) as usize).min(self.0.len() - 1);
-        eval(&self.0[b], ((t - 600. * b as f64 - 300.) / 300.).clamp(-1., 1.))
+/// Chebyshev geometry per 600 s frame: (start UTC, centre-delay coefficients, view coefficients).
+struct Geo(Vec<(f64, Vec<f64>, [Vec<f64>; 3])>);
+impl Geo {
+    fn pick(&self, t: f64) -> (&(f64, Vec<f64>, [Vec<f64>; 3]), f64) {
+        let g = self.0.iter().min_by(|a, b| (t - a.0 - 300.).abs().total_cmp(&(t - b.0 - 300.).abs())).unwrap();
+        (g, ((t - g.0 - 300.) / 300.).clamp(-1., 1.))
+    }
+    fn centre(&self, t: f64) -> f64 {
+        let (g, x) = self.pick(t);
+        eval(&g.1, x)
+    }
+    fn view(&self, t: f64) -> V {
+        let (g, x) = self.pick(t);
+        [eval(&g.2[0], x), eval(&g.2[1], x), eval(&g.2[2], x)]
     }
 }
+fn block(start: f64, frames: &[Frame], ipp: f64) -> (f64, Vec<f64>, [Vec<f64>; 3]) {
+    let c = fit(&frames.iter().map(|f| f.delay_with_ipp([0.; 3], ipp)).collect::<Vec<_>>());
+    let v = [0, 1, 2].map(|k| fit(&frames.iter().map(|f| f.view()[k]).collect::<Vec<_>>()));
+    (start, c, v)
+}
 
-/// Power point response of the inverse filter on the fine grid, offsets -half..=half.
-fn response(half: usize) -> Vec<f64> {
+/// Power point response on the fine grid, offsets -half..=half, from a band amplitude a(f).
+fn power_response(spectrum: &[(f64, C)], half: usize, fs: f64) -> Vec<f64> {
+    (0..=2 * half)
+        .map(|k| {
+            let tau = (k as f64 - half as f64) / (fs * SUB as f64);
+            spectrum.iter().map(|&(f, a)| a * C::from_polar(1., std::f64::consts::TAU * f * tau)).sum::<C>().norm_sqr()
+        })
+        .collect()
+}
+fn ideal_band(fs: f64) -> Vec<(f64, C)> {
     let n = 4000;
-    let band = 0.5 * FS;
-    let w: Vec<(f64, f64)> = (0..n)
+    let band = 0.5 * fs;
+    (0..n)
         .map(|i| {
             let f = -band + (i as f64 + 0.5) * 2. * band / n as f64;
             let edge = 0.9 * band;
             let a = if f.abs() <= edge { 1. } else { 0.5 + 0.5 * (std::f64::consts::PI * (f.abs() - edge) / (band - edge)).cos() };
-            (f, a)
-        })
-        .collect();
-    (0..=2 * half)
-        .map(|k| {
-            let tau = (k as f64 - half as f64) / (FS * SUB as f64);
-            let (mut re, mut im) = (0., 0.);
-            for &(f, a) in &w {
-                re += a * (std::f64::consts::TAU * f * tau).cos();
-                im += a * (std::f64::consts::TAU * f * tau).sin();
-            }
-            re * re + im * im
+            (f, C::new(a, 0.))
         })
         .collect()
+}
+/// Spectrum of a stored time-domain point response (peak moved to zero delay).
+fn stored_band(re_im: &[f64], fs: f64) -> Vec<(f64, C)> {
+    let n = re_im.len() / 2;
+    let x: Vec<C> = re_im.chunks_exact(2).map(|z| C::new(z[0], z[1])).collect();
+    let peak = (0..n).max_by(|&i, &j| x[i].norm_sqr().total_cmp(&x[j].norm_sqr())).unwrap();
+    let mut buf: Vec<C> = (0..n).map(|i| x[(i + peak) % n]).collect();
+    rustfft::FftPlanner::new().plan_fft_forward(n).process(&mut buf);
+    let fl = |k: usize| if k < n / 2 { k as f64 } else { k as f64 - n as f64 } * fs / n as f64;
+    eprintln!("stored response: {n} samples, peak at index {peak}");
+    buf.into_iter().enumerate().filter(|(_, a)| a.norm() > 1e-6 * n as f64).map(|(k, a)| (fl(k), a / n as f64)).collect()
 }
 
 fn main() -> Result<()> {
@@ -88,50 +114,97 @@ fn main() -> Result<()> {
     let world = mpi.world();
     let rank0 = world.rank() == 0;
     let args: Vec<String> = std::env::args().collect();
-    ensure!(args.len() >= 3, "usage: leading-edge ROOT OUT_H5 [--law LAW_H5] [--bin-seconds B] [--fit-us LO HI] [--shards N]");
+    ensure!(args.len() >= 3, "usage: leading-edge ROOT OUT_H5 [options]");
     let root = Path::new(&args[1]);
     let (mut law_path, mut bin_s, mut fit_us, mut nshards) = (root.join("scattering-law.h5"), 60., (-6., 20.), 128usize);
+    let mut echo_dir = root.join("experiment-1652-2100/echoes");
+    let mut geometry_dir: Option<std::path::PathBuf> = None;
+    let mut epoch = chrono::DateTime::parse_from_rfc3339("2026-11-27T16:51:58.952250Z")?.timestamp_micros() as f64 * 1e-6;
+    let (mut span_s, mut pre_us, mut post_us, mut search_us, mut offset_us, mut native) = (14400., 20., 60., 8., 0., false);
     let mut i = 3;
     while i < args.len() {
+        let v = |k: usize| -> Result<f64> { Ok(args.get(i + k).ok_or_else(|| anyhow::anyhow!("missing value"))?.parse()?) };
         match args[i].as_str() {
             "--law" => law_path = args[i + 1].clone().into(),
-            "--bin-seconds" => bin_s = args[i + 1].parse()?,
+            "--bin-seconds" => bin_s = v(1)?,
             "--fit-us" => {
-                fit_us = (args[i + 1].parse()?, args[i + 2].parse()?);
+                fit_us = (v(1)?, v(2)?);
                 i += 1;
             }
-            "--shards" => nshards = args[i + 1].parse()?,
+            "--window-us" => {
+                (pre_us, post_us) = (v(1)?, v(2)?);
+                i += 1;
+            }
+            "--shards" => nshards = v(1)? as usize,
+            "--echo-dir" => echo_dir = root.join(&args[i + 1]),
+            "--geometry-dir" => geometry_dir = Some(root.join(&args[i + 1])),
+            "--epoch" => epoch = v(1)?,
+            "--span" => span_s = v(1)?,
+            "--search-us" => search_us = v(1)?,
+            "--offset-us" => offset_us = v(1)?,
+            "--native-response" => {
+                native = true;
+                i -= 1;
+            }
             o => anyhow::bail!("unknown option {o}"),
         }
         i += 2;
     }
-    let epoch = chrono::DateTime::parse_from_rfc3339("2026-11-27T16:51:58.952250Z")?.timestamp_micros() as f64 * 1e-6;
-    let raw = read_vec(&hdf5::File::open(root.join("sector-states.h5"))?, "frames")?;
-    ensure!(raw.len() == 24 * 13 * 36);
-    let blocks: Vec<Vec<Frame>> = raw.chunks_exact(13 * 36).map(|b| b.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect()).collect();
-    let centre = Cheb(blocks.iter().map(|fr| fit(&fr.iter().map(|f| f.delay([0.; 3])).collect::<Vec<_>>())).collect());
-    let view: Vec<Cheb> = (0..3).map(|k| Cheb(blocks.iter().map(|fr| fit(&fr.iter().map(|f| f.view()[k]).collect::<Vec<_>>())).collect())).collect();
-    let tref = |t: f64| centre.at(t) - 2. * R / LIGHT;
+    let first = hdf5::File::open(echo_dir.join("rank-000.h5"))?;
+    let fs = read_vec(&first, "sample_rate_hz")?[0];
+    let ipp = read_vec(&first, "ipp_s")?[0];
+    let read_blocks = |p: &Path| -> Result<(Vec<f64>, Vec<Vec<Frame>>)> {
+        let h = hdf5::File::open(p)?;
+        let raw = read_vec(&h, "frames")?;
+        ensure!(raw.len() % (13 * 36) == 0);
+        let t0 = read_vec(&h, "prediction_utc_s")?[0];
+        let b: Vec<Vec<Frame>> = raw.chunks_exact(13 * 36).map(|b| b.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect()).collect();
+        Ok(((0..b.len()).map(|k| t0 + 600. * k as f64).collect(), b))
+    };
+    let mut geo = vec![];
+    match &geometry_dir {
+        None => {
+            let (_, b) = read_blocks(&root.join("sector-states.h5"))?;
+            for (k, fr) in b.iter().enumerate() {
+                geo.push(block(epoch + 600. * k as f64, fr, ipp));
+            }
+        }
+        Some(d) => {
+            let mut files: Vec<_> = std::fs::read_dir(d)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "h5")).collect();
+            files.sort();
+            for p in files {
+                let (t, b) = read_blocks(&p)?;
+                for (t, fr) in t.iter().zip(&b) {
+                    geo.push(block(*t, fr, ipp));
+                }
+            }
+        }
+    }
+    let geo = Geo(geo);
+    if rank0 {
+        println!("fs {fs} Hz, ipp {ipp} s, {} geometry frames from {:.3} to {:.3}", geo.0.len(), geo.0[0].0, geo.0[geo.0.len() - 1].0 + 600.);
+    }
+    let tref = |t: f64| geo.centre(epoch + t) - 2. * R / LIGHT + offset_us * 1e-6;
 
     // Accumulate measured power relative to tau_ref.
-    let nbins = (SPAN_S / bin_s).ceil() as usize;
-    let (pre, post) = ((PRE_US * 1e-6 * FS) as i64, (POST_US * 1e-6 * FS) as i64);
+    let nbins = (span_s / bin_s).ceil() as usize;
+    let (pre, post) = ((pre_us * 1e-6 * fs).round() as i64, (post_us * 1e-6 * fs).round() as i64);
     let nfine = ((pre + post) as usize) * SUB + 1;
     let mut acc = vec![0f64; nbins * nfine];
     let mut wsum = vec![0f64; nbins * nfine];
     let mut count = vec![0f64; nbins];
     for shard in (world.rank() as usize..nshards).step_by(world.size() as usize) {
-        let h = hdf5::File::open(root.join(format!("experiment-1652-2100/echoes/rank-{shard:03}.h5")))?;
-        ensure!((read_vec(&h, "sample_rate_hz")?[0] - FS).abs() < 1.);
+        let h = hdf5::File::open(echo_dir.join(format!("rank-{shard:03}.h5")))?;
+        ensure!((read_vec(&h, "sample_rate_hz")?[0] - fs).abs() < 1.);
         let ds = h.dataset("complex_echo")?;
         let ns = ds.shape()[1] as i64;
         let (utc, gate) = (read_vec(&h, "utc_s")?, read_vec(&h, "gate_start_s")?);
         for (row, (&u, &g)) in utc.iter().zip(&gate).enumerate() {
             let t = u - epoch;
-            if !(0. ..SPAN_S).contains(&t) {
+            if !(0. ..span_s).contains(&t) {
                 continue;
             }
-            let n = (tref(t).rem_euclid(IPP) - g) * FS;
+            let n = (tref(t).rem_euclid(ipp) - g) * fs;
             let a = n.floor() as i64 - pre;
             let b = n.ceil() as i64 + post + 1;
             if a < 0 || b > ns {
@@ -174,9 +247,10 @@ fn main() -> Result<()> {
     let terrain = Terrain::open(Path::new(&std::env::var_os("LOLA_DEM_DIR").ok_or_else(|| anyhow::anyhow!("LOLA_DEM_DIR is required"))?))?;
     let law = read_vec(&hdf5::File::open(&law_path)?, "parameters")?;
     ensure!(law.len() == 90);
-    let half = 3 * SUB * 4; // +-3 us of response
-    let h = response(half);
-    let fine_s = 1. / (FS * SUB as f64);
+    let half = ((if native { 40e-6 } else { 3e-6 }) * fs * SUB as f64).round() as usize;
+    let band = if native { stored_band(&read_vec(&first, "inverse_filter_response_re_im")?, fs) } else { ideal_band(fs) };
+    let h = power_response(&band, half, fs);
+    let fine_s = 1. / (fs * SUB as f64);
     let (step, extent) = (0.4, 150.);
     let m = (2. * extent / step) as usize + 1;
     let mut model = vec![0f64; nbins * nfine];
@@ -189,7 +263,7 @@ fn main() -> Result<()> {
         let dh = 2.;
         tdot[bin] = (tref(t + dh) - tref(t - dh)) / (2. * dh);
         fcacc[bin] = FC * (tref(t + dh) - 2. * tref(t) + tref(t - dh)) / (dh * dh);
-        let s: V = [view[0].at(t), view[1].at(t), view[2].at(t)];
+        let s: V = geo.view(epoch + t);
         let u = unit(s);
         let e1 = unit(cross(if u[2].abs() < 0.9 { [0., 0., 1.] } else { [1., 0., 0.] }, u));
         let e2 = cross(u, e1);
@@ -277,7 +351,7 @@ fn main() -> Result<()> {
         }
         let me = &measured[bin * nfine..(bin + 1) * nfine];
         let mo = &model[bin * nfine..(bin + 1) * nfine];
-        let span = (8e-6 / fine_s) as i64;
+        let span = (search_us * 1e-6 / fine_s) as i64;
         let mut best = (f64::MAX, 0.);
         for si in -span..=span {
             let r = solve(me, mo, si as f64).0;
@@ -298,7 +372,7 @@ fn main() -> Result<()> {
             }
         }
         let (_, a, b) = solve(me, mo, s);
-        shift[bin] = s * fine_s;
+        shift[bin] = s * fine_s + offset_us * 1e-6;
         amp[bin] = a;
         floor[bin] = b;
     }
@@ -353,8 +427,11 @@ fn main() -> Result<()> {
     f.new_dataset::<f64>().shape((nbins, nfine)).create("measured_profile")?.write_raw(&measured)?;
     f.new_dataset::<f64>().shape((nbins, nfine)).create("model_profile")?.write_raw(&model)?;
     save_vec(&f, "fit_window_s", &[fit_us.0 * 1e-6, fit_us.1 * 1e-6])?;
-    text(&f, "reference", "Delay relative to tau_centre(t) - 2R/c at the header time (no time-tag offset, no delay bias); DE440s/MOON_ME geometry as in sector-states.h5; R = 1737.4 km.")?;
-    text(&f, "model", "LOLA LDEM_64 facets on a 0.4 km gnomonic grid within 150 km of the sub-radar point; exact two-way range difference; measured angular scattering law at local incidence times facet area; convolved with the power point response of the 4 MHz inverse filter (outer 10% half-band cosine taper). Fit A*model(tau-s)+B.")?;
+    save_vec(&f, "reference_offset_s", &[offset_us * 1e-6])?;
+    save_vec(&f, "ipp_s", &[ipp])?;
+    save_vec(&f, "sample_rate_hz", &[fs])?;
+    text(&f, "reference", "Delay relative to tau_centre(t) - 2R/c + reference_offset_s at the header time (no time-tag offset); DE440s/MOON_ME geometry as in sector-states.h5; R = 1737.4 km. delay_error_s includes reference_offset_s.")?;
+    text(&f, "model", "LOLA LDEM_64 facets on a 0.4 km gnomonic grid within 150 km of the sub-radar point; exact two-way range difference; measured angular scattering law at local incidence times facet area; convolved with the power point response of the inverse filter (ideal band with outer 10% half-band cosine taper, or the stored native response). Fit A*model(tau-s)+B.")?;
     Ok(())
 }
 
