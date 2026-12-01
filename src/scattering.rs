@@ -16,9 +16,21 @@ impl EmpiricalProfile {
         }
     }
     pub fn slightly_smoothed(angle: Vec<f64>, power: Vec<f64>) -> Result<Self> {
+        Self::penalized_log_fit(angle, power, 0.25, 0.35)
+    }
+    /// Smooth empirical trend, retaining measured endpoints and limb support.
+    pub fn smooth_fit(angle: Vec<f64>, power: Vec<f64>) -> Result<Self> {
+        Self::penalized_log_fit(angle, power, 64., f64::INFINITY)
+    }
+    fn penalized_log_fit(
+        angle: Vec<f64>,
+        power: Vec<f64>,
+        mut lambda: f64,
+        maximum_change_db: f64,
+    ) -> Result<Self> {
         let measured = Self::new(angle.clone(), power.clone())?;
         let n = angle.len();
-        let mut lambda = 0.25;
+
         loop {
             let mut a = vec![vec![0.; n]; n];
             let mut b = vec![0.; n];
@@ -64,7 +76,7 @@ impl EmpiricalProfile {
                 .zip(&measured.log_power)
                 .map(|(a, b)| (a - b).abs() * 10. / 10f64.ln())
                 .fold(0f64, f64::max);
-            if change <= 0.35 || lambda < 1e-5 {
+            if change <= maximum_change_db || lambda < 1e-5 {
                 return Self::new(angle, z.iter().map(|v| v.exp()).collect());
             }
             lambda *= 0.5;
@@ -139,6 +151,32 @@ impl EmpiricalProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smooth_fit_removes_short_scale_noise_but_preserves_broad_trend() {
+        let x: Vec<_> = (0..90).map(|i| (i as f64 + 0.5).to_radians()).collect();
+        let trend: Vec<_> = (0..90)
+            .map(|i| -0.035 * i as f64 - 0.0003 * (i as f64 - 65.).max(0.).powi(2))
+            .collect();
+        let noisy: Vec<_> = trend
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v + 0.05 * (std::f64::consts::TAU * i as f64 / 3.).sin())
+            .collect();
+        let m = EmpiricalProfile::smooth_fit(x, noisy.iter().map(|v| v.exp()).collect()).unwrap();
+        let rms = |v: &[f64]| {
+            (v[10..80]
+                .iter()
+                .zip(&trend[10..80])
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>()
+                / 70.)
+                .sqrt()
+        };
+        assert!(rms(&m.log_power) < 0.15 * rms(&noisy));
+        assert!(m.log_power.iter().all(|v| v.is_finite()));
+        // Endpoint change remains below about 0.04 dB.
+        assert!((m.log_power[89] - noisy[89]).abs() < 0.01);
+    }
     #[test]
     fn light_smoothing_preserves_tail_and_reduces_small_wiggles() {
         let x: Vec<_> = (0..90).map(|i| (i as f64 + 0.5).to_radians()).collect();

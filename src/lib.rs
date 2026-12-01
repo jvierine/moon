@@ -371,3 +371,11 @@ pub fn power_colormap() -> rustplotlib::ColorMap {
 pub mod reference_frame;
 pub mod response;
 pub mod terrain;
+
+pub mod native_lfm;
+#[cfg(feature = "mpi")]
+pub mod patch_focus;
+#[cfg(feature = "mpi")]
+pub mod empirical_native;
+#[cfg(feature = "mpi")]
+pub mod patch_decode;

@@ -200,3 +200,7 @@ required-features = ["plot"]
 name = "plot-edge-profile"
 path = "src/bin/plot-edge-profile.rs"
 required-features = ["plot"]
+
+[[bin]]
+name = "decode-patch-echoes"
+required-features = ["mpi"]
