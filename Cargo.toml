@@ -195,3 +195,8 @@ required-features = ["mpi"]
 name = "plot-joint"
 path = "src/bin/plot-joint.rs"
 required-features = ["plot"]
+
+[[bin]]
+name = "plot-edge-profile"
+path = "src/bin/plot-edge-profile.rs"
+required-features = ["plot"]
