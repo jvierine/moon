@@ -157,7 +157,7 @@ fn main() -> Result<()> {
         let h = hdf5::File::open(p)?;
         let raw = read_vec(&h, "frames")?;
         ensure!(raw.len() % (13 * 36) == 0);
-        let t0 = read_vec(&h, "prediction_utc_s")?[0];
+        let t0 = read_vec(&h, "prediction_utc_s").map(|v| v[0]).unwrap_or(epoch);
         let b: Vec<Vec<Frame>> = raw.chunks_exact(13 * 36).map(|b| b.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect()).collect();
         Ok(((0..b.len()).map(|k| t0 + 600. * k as f64).collect(), b))
     };
@@ -193,6 +193,7 @@ fn main() -> Result<()> {
     let mut acc = vec![0f64; nbins * nfine];
     let mut wsum = vec![0f64; nbins * nfine];
     let mut count = vec![0f64; nbins];
+    let mut skipped = 0usize;
     for shard in (world.rank() as usize..nshards).step_by(world.size() as usize) {
         let h = hdf5::File::open(echo_dir.join(format!("rank-{shard:03}.h5")))?;
         ensure!((read_vec(&h, "sample_rate_hz")?[0] - fs).abs() < 1.);
@@ -208,6 +209,7 @@ fn main() -> Result<()> {
             let a = n.floor() as i64 - pre;
             let b = n.ceil() as i64 + post + 1;
             if a < 0 || b > ns {
+                skipped += 1;
                 continue;
             }
             let v: Vec<f32> = ds.read_slice::<f32, _, ndarray::Ix2>((row, a as usize..b as usize, ..))?.into_iter().collect();
@@ -226,6 +228,9 @@ fn main() -> Result<()> {
             }
             count[bin] += 1.;
         }
+    }
+    if skipped > 0 {
+        eprintln!("rank {}: {skipped} pulses outside the gate, {} used", world.rank(), count.iter().sum::<f64>());
     }
     let root_proc = world.process_at_rank(0);
     let mut tot = vec![0f64; acc.len()];
@@ -379,6 +384,12 @@ fn main() -> Result<()> {
 
     // Least-squares fits of s(t): offset + dt*tdot, and offset + dt*tdot + linear time.
     let ok: Vec<usize> = (0..nbins).filter(|&b| shift[b].is_finite() && amp[b] > 0.).collect();
+    for b in 0..nbins {
+        if !ok.contains(&b) {
+            println!("  bin {b}: pulses {} shift {:.3} us amplitude {:.3e}", totc[b], shift[b] * 1e6, amp[b]);
+        }
+    }
+    ensure!(ok.len() > 3, "too few bins with a fit");
     let lsq = |cols: &dyn Fn(usize) -> Vec<f64>| -> (Vec<f64>, Vec<f64>, f64) {
         let k = cols(ok[0]).len();
         let mut a = vec![vec![0.; k]; k];
