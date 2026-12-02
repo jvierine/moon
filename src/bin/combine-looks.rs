@@ -2,6 +2,7 @@
 //!
 //! combine-looks SECTOR_STATES_H5 OUT_DIR PATCH_H5... --min-sep KM [--min-looks N] [--png]
 //! combine-looks SECTOR_STATES_H5 --scan CENTRES_H5 [--look-seconds L] [--within KM]
+//! combine-looks SECTOR_STATES_H5 --coverage OUT_PNG [--min-sep KM] [--min-looks N] [--look-seconds L]
 //!
 //! A point q and its mirror across a look's Doppler equator (the plane q . w = 0, w = u x du/dt,
 //! u the Moon-fixed unit line of sight) have the same delay and Doppler in that look. Far from
@@ -16,6 +17,10 @@
 //! --scan lists the centres (lon_deg, lat_deg from make-centres) whose distance to the Doppler
 //! equator is below --within (default 60 km) in at least one look of L seconds (default 3600),
 //! with the per-look distances.
+//! --coverage maps, on a 0.25 degree grid over the near side, how many looks keep each point at
+//! least KM (default 100) from their Doppler equator while it is visible (incidence cosine above
+//! 0.0175 at the look mid-time); points with fewer than N such looks (default 2) cannot be mapped
+//! from this night. Prints the mappable fraction of the visible area.
 use anyhow::{ensure, Result};
 use lunar_sar::*;
 use rustplotlib::*;
@@ -83,6 +88,65 @@ fn scan(a: &[String]) -> Result<()> {
             println!("{i:5} {lo:8.2} {lat:7.2}  {}", d.iter().map(|v| format!("{v:5.0}")).collect::<Vec<_>>().join(" "), lat = la);
         }
     }
+    Ok(())
+}
+
+fn coverage(a: &[String]) -> Result<()> {
+    let mut a = a.to_vec();
+    let mut take = |flag: &str| a.iter().position(|v| v == flag).map(|i| a.drain(i..i + 2).nth(1).unwrap());
+    let min_sep: f64 = take("--min-sep").map(|s| s.parse()).transpose()?.unwrap_or(100.);
+    let min_looks: usize = take("--min-looks").map(|s| s.parse()).transpose()?.unwrap_or(2);
+    let len: f64 = take("--look-seconds").map(|s| s.parse()).transpose()?.unwrap_or(3600.);
+    let out = take("--coverage").ok_or_else(|| anyhow::anyhow!("--coverage OUT_PNG"))?;
+    let u = units(&a[1])?;
+    let nlooks = ((SPAN_S - len) / (0.5 * len)).floor() as usize + 1;
+    let mids: Vec<f64> = (0..nlooks).map(|k| 0.5 * len * k as f64 + 0.5 * len).collect();
+    let ax: Vec<[f64; 3]> = mids.iter().map(|&t| axis(&u, t)).collect();
+    let view: Vec<[f64; 3]> = mids.iter().map(|&t| u[((t / 600.) as usize).min(u.len() - 1)]).collect();
+    let (step, lo0, lo1) = (0.25, -100., 100.);
+    let (nx, ny) = (((lo1 - lo0) / step) as usize, (180. / step) as usize);
+    let mut count = vec![f64::NAN; nx * ny];
+    let (mut visible, mut mappable) = (0f64, 0f64);
+    for j in 0..ny {
+        let lat = 90. - (j as f64 + 0.5) * step;
+        for i in 0..nx {
+            let lon = lo0 + (i as f64 + 0.5) * step;
+            let q = unit_at(lon, lat);
+            if !view.iter().any(|v| dot(q, *v) > 0.0175) {
+                continue;
+            }
+            let m = (0..nlooks).filter(|&k| dot(q, view[k]) > 0.0175 && R * dot(q, ax[k]).abs() >= min_sep).count();
+            count[j * nx + i] = m as f64;
+            let area = lat.to_radians().cos();
+            visible += area;
+            if m >= min_looks {
+                mappable += area;
+            }
+        }
+    }
+    println!("min-sep {min_sep} km, min-looks {min_looks}: {:.1} % of the visible area mappable", 100. * mappable / visible);
+    let mut fig = Figure::new(IntendedUse::Custom { width_mm: 170., font_pt: 9. });
+    fig.width_mm = 170.;
+    fig.height_mm = 116.;
+    fig.raster_dpi = 300.;
+    let sc = fig.scale(Scale::new([0., nlooks as f64], Normalization::Linear, power_colormap())?);
+    let xe: Vec<f64> = (0..=nx).map(|i| lo0 + i as f64 * step).collect();
+    let ye: Vec<f64> = (0..=ny).map(|j| -90. + j as f64 * step).collect();
+    let flipped: Vec<f64> = (0..ny).rev().flat_map(|j| count[j * nx..(j + 1) * nx].to_vec()).map(|v| if v.is_finite() { v } else { -0.5 }).collect();
+    let mut ax_ = Axes::new([lo0, lo1], [-90., 90.], "Longitude (deg)", "Latitude (deg)");
+    ax_.xticks = (-4..=4).map(|v| 25. * v as f64).collect();
+    ax_.yticks = (-3..=3).map(|v| 30. * v as f64).collect();
+    let mut panel = Panel::new(Rect::new(18., 18., 140., 70.), ax_);
+    panel.push(Layer::Pcolormesh(Field::new(xe, ye, flipped, sc)?));
+    fig.panels.push(panel);
+    let mut bar = Colorbar::new(Rect::new(18., 97., 140., 2.), sc, format!("Looks at least {min_sep:.0} km from their Doppler equator"), (0..=nlooks).map(|v| v as f64).collect());
+    bar.horizontal = true;
+    fig.colorbars.push(bar);
+    fig.heading(
+        "Doppler-equator coverage, 27 November".to_string(),
+        Some(&format!("{nlooks} looks of {:.0} min; {:.0}\\% of the visible area has at least {min_looks}", len / 60., 100. * mappable / visible)),
+    )?;
+    fig.save(&out)?;
     Ok(())
 }
 
@@ -205,6 +269,9 @@ fn render(path: &Path, power: &[f64], used: &[u8], east: &[f64], c: &[f64], look
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
+    if a.iter().any(|v| v == "--coverage") {
+        return coverage(&a);
+    }
     if a.iter().any(|v| v == "--scan") {
         let mut b = a.clone();
         let i = b.iter().position(|v| v == "--scan").unwrap();
