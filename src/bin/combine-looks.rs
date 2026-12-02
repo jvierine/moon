@@ -168,7 +168,7 @@ fn render(path: &Path, power: &[f64], used: &[u8], east: &[f64], c: &[f64], look
     let edges: Vec<f64> = (0..=n).map(|i| east[0] - 0.5 * d + i as f64 * d).collect();
     let mut fig = Figure::new(IntendedUse::Custom { width_mm: 220., font_pt: 9. });
     fig.width_mm = 220.;
-    fig.height_mm = 135.;
+    fig.height_mm = 142.;
     fig.raster_dpi = 300.;
     let sc = fig.scale(Scale::new([lo - med, hi - med], Normalization::Linear, power_colormap())?);
     let sl = fig.scale(Scale::new([0., looks as f64], Normalization::Linear, power_colormap())?);
@@ -179,7 +179,7 @@ fn render(path: &Path, power: &[f64], used: &[u8], east: &[f64], c: &[f64], look
         let mut ax = Axes::new([edges[0], edges[n]], [edges[0], edges[n]], "East (km)", if k == 0 { "North (km)" } else { "" });
         ax.xticks = ticks.clone();
         ax.yticks = ticks.clone();
-        let mut panel = Panel::new(Rect::new(x0, 20., 90., 90.), ax);
+        let mut panel = Panel::new(Rect::new(x0, 27., 90., 90.), ax);
         panel.push(Layer::Pcolormesh(Field::new(edges.clone(), edges.clone(), data, scale)?));
         fig.panels.push(panel);
     }
@@ -187,14 +187,12 @@ fn render(path: &Path, power: &[f64], used: &[u8], east: &[f64], c: &[f64], look
         let s = [1., 2., 4., 5., 10.].into_iter().find(|s| (hi - lo) / s <= 6.).unwrap_or(20.);
         (((lo - med) / s).ceil() as i32..=((hi - med) / s).floor() as i32).map(|i| i as f64 * s).collect()
     };
-    let mut bar = Colorbar::new(Rect::new(16., 120., 90., 2.), sc, "Power relative to median (dB)".to_string(), pt);
+    let mut bar = Colorbar::new(Rect::new(16., 127., 90., 2.), sc, "Power relative to median (dB)".to_string(), pt);
     bar.horizontal = true;
     fig.colorbars.push(bar);
-    let mut bar = Colorbar::new(Rect::new(124., 120., 90., 2.), sl, "Looks used".to_string(), (0..=looks).map(|v| v as f64).collect());
+    let mut bar = Colorbar::new(Rect::new(124., 127., 90., 2.), sl, "Looks used".to_string(), (0..=looks).map(|v| v as f64).collect());
     bar.horizontal = true;
     fig.colorbars.push(bar);
-    fig.panels[0].labels.push(Label::new("(a)", 10., 18.));
-    fig.panels[1].labels.push(Label::new("(b)", 118., 18.));
     let (lon, lat) = ((c[0] + 180.).rem_euclid(360.) - 180., c[1]);
     let place = format!("{:.1}° {}, {:.1}° {}", lat.abs(), if lat < 0. { "S" } else { "N" }, lon.abs(), if lon < 0. { "W" } else { "E" });
     fig.heading(
