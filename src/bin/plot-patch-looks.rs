@@ -144,6 +144,12 @@ fn main() -> Result<()> {
     let centre = read_vec(&h, "centre_lon_lat_deg")?;
     let utc = read_vec(&h, "utc_look_start_end_s")?;
     let arrows = geometry.as_deref().map(|g| directions(g, &centre, &utc)).transpose()?;
+    if let Some(dirs) = &arrows {
+        // Unit east/north directions of increasing delay and Doppler, per look, for analysis.
+        for (k, (r, d)) in dirs.iter().enumerate() {
+            println!("look {:2}: range ({:+.3}, {:+.3}) doppler ({:+.3}, {:+.3})", k + 1, r[0], r[1], d[0], d[1]);
+        }
+    }
     let key = if raw { "look_power" } else { "normalized_look_power" };
     let shape = h.dataset(key)?.shape();
     let (looks, ny0, nx0) = (shape[0], shape[1], shape[2]);
