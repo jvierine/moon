@@ -306,7 +306,9 @@ fn fit_drift(a: &[String]) -> Result<()> {
         }
     }
     // Normal equations with a second-difference penalty and a small ridge (the mean is free).
-    let w: Vec<f64> = mad.iter().map(|s| 1. / (s * s).max(1e-12)).collect();
+    // Formal per-look errors understate the real ones (overlapping looks, blurred reference
+    // stack): add a systematic floor of 0.05 mHz.
+    let w: Vec<f64> = mad.iter().map(|s| 1. / (s * s + 2.5e-9)).collect();
     let wmax = w.iter().cloned().fold(0., f64::max);
     let mut ata = vec![0.; nk * nk];
     let mut atb = vec![0.; nk];
