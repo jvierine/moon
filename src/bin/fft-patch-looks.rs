@@ -2,14 +2,15 @@
 //!
 //! fft-patch-looks ROOT --centre LON_DEG LAT_DEG [--law SCATTERING_LAW_H5] [--out DIR]
 //!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM] [--phase CORRECTION_H5]
-//!     [--look-seconds L] [--cell-km C] [--time-offset S] [--centres CENTRES_H5]
+//!     [--look-seconds L] [--cell-km C] [--cells N] [--time-offset S] [--centres CENTRES_H5]
 //! --centres images every listed centre (lon_deg, lat_deg, index) in one pass over the echoes,
 //! writing patch-NNNNN.h5 for each and skipping those already present.
 //! --time-offset evaluates the reference geometry at pulse time + S seconds (time-tag bias).
 //! --delay-bias D adds D seconds of instrumental group delay to the echo position only.
 //! --chips FILE (east_km, north_km) saves native-resolution power chips of half-width
 //! --chip-half-km (default 2) around each listed point, for every look.
-//! --cell-km sets the output cell (default 0.5 km; 240 cells, so the patch is 240 C wide).
+//! --cell-km sets the output cell (default 0.5 km) and --cells the cells per side (default 240),
+//! so the patch is cells x C wide.
 //!
 //! Looks are Hann windows of L seconds (default 1800) starting every L/2 seconds.
 //!
@@ -56,7 +57,7 @@ const FC: f64 = 440e6;
 const FS: f64 = 4e6;
 const IPP: f64 = 0.062;
 const SPAN_S: f64 = 14400.; // observation length after the epoch
-const CELLS: usize = 240;
+const CELLS: usize = 240; // default cells per side
 const STEP_KM: f64 = 1.0; // finite-difference step for the delay gradient
 
 type V = [f64; 3];
@@ -82,6 +83,7 @@ struct Options {
     chips: Option<PathBuf>,
     chip_half_km: f64,
     centres: Option<PathBuf>,
+    cells: usize,
 }
 
 /// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
@@ -396,10 +398,10 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let dir = o.out.clone().unwrap_or_else(|| root.join("moon-ldem-fft-patch-looks"));
     std::fs::create_dir_all(&dir)?;
 
-    let side = CELLS * o.sub;
+    let side = o.cells * o.sub;
     let cell_km = o.cell_km;
     let fine = cell_km / o.sub as f64;
-    let axis: Vec<f64> = (0..side).map(|i| -0.5 * CELLS as f64 * cell_km + (i as f64 + 0.5) * fine).collect();
+    let axis: Vec<f64> = (0..side).map(|i| -0.5 * o.cells as f64 * cell_km + (i as f64 + 0.5) * fine).collect();
     let len = o.look_s;
     let nlooks = ((SPAN_S - len) / (0.5 * len)).floor() as usize + 1;
     let mut patches = Vec::new();
@@ -641,7 +643,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             continue;
         }
         let wtotal = p.wtotal.clone();
-        let mut power = vec![f64::NAN; nlooks * CELLS * CELLS];
+        let mut power = vec![f64::NAN; nlooks * o.cells * o.cells];
         let mut chips: Vec<f32> = Vec::new();
         let mut psf: Vec<f64> = Vec::new();
         let mut layover = vec![0f64; 2 * nlooks];
@@ -697,8 +699,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     }
                 }
             }
-            for cy in 0..CELLS {
-                for cx in 0..CELLS {
+            for cy in 0..o.cells {
+                for cx in 0..o.cells {
                     let mut acc = 0.;
                     let mut ok = true;
                     for sy in 0..o.sub {
@@ -709,7 +711,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                         }
                     }
                     if ok {
-                        power[(k * CELLS + cy) * CELLS + cx] = acc / (o.sub * o.sub) as f64;
+                        power[(k * o.cells + cy) * o.cells + cx] = acc / (o.sub * o.sub) as f64;
                     }
                 }
             }
@@ -724,8 +726,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         let looks = &p.looks;
         let temp = dir.join(format!("{}.tmp.h5", p.name));
         let out = hdf5::File::create(&temp)?;
-        out.new_dataset::<f64>().shape((nlooks, CELLS, CELLS)).create("normalized_look_power")?.write_raw(&power)?;
-        let cells: Vec<f64> = (0..CELLS).map(|i| -0.5 * CELLS as f64 * cell_km + (i as f64 + 0.5) * cell_km).collect();
+        out.new_dataset::<f64>().shape((nlooks, o.cells, o.cells)).create("normalized_look_power")?.write_raw(&power)?;
+        let cells: Vec<f64> = (0..o.cells).map(|i| -0.5 * o.cells as f64 * cell_km + (i as f64 + 0.5) * cell_km).collect();
         save_vec(&out, "east_km", &cells)?;
         save_vec(&out, "north_km", &cells)?;
         save_vec(&out, "centre_lon_lat_deg", &[p.lon.to_degrees(), p.lat.to_degrees()])?;
@@ -776,7 +778,7 @@ fn terrain_label(dir: &std::ffi::OsStr) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -817,6 +819,11 @@ fn options() -> Result<Options> {
             }
             "--time-offset" => {
                 o.time_offset = value(i)?.parse()?;
+                i += 1;
+            }
+            "--cells" => {
+                o.cells = value(i)?.parse()?;
+                ensure!((16..=4096).contains(&o.cells), "--cells must be 16..4096");
                 i += 1;
             }
             "--cell-km" => {
