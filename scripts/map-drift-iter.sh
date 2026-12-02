@@ -22,7 +22,7 @@ for L in 1800 3600; do
   sbatch --parsable --ntasks=64 --mem=100G --dependency=singleton -J claude-md -o "$out/logs/fine-$L.log" scripts/slurm-fft-batch.sh $root "$out/fine-$L" "$fine/centres.h5" $law $geo \
     --phase "$phase" --cell-km 0.125 --sub 4 --look-seconds $L > /dev/null
 done
-while squeue -h -u "$USER" -o %j | grep -qE '^claude-md-'; do sleep 30; done
+while squeue -h -u "$USER" -o %j | grep -qx 'claude-md'; do sleep 30; done
 srun -n1 -c4 --mem=16G -t 60 -J claude-md bash -c "source scripts/env-sanya.sh
 cd $out
 $repo/target/release/map-drift measure disk.h5 $root/sector-states.h5 disk/patch-*.h5 > logs/measure-disk.txt

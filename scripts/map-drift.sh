@@ -30,7 +30,7 @@ sbatch --parsable --ntasks=64 --mem=100G --dependency=singleton -J claude-md -o 
 for f in "$out"/centres/chunk-*.h5; do
   sbatch --parsable --ntasks=64 --mem=120G --dependency=singleton -J claude-md -o "$out/logs/$(basename "$f" .h5).log" scripts/slurm-fft-batch.sh $root "$out/disk" "$f" $law $geo --phase "$prior" $img > /dev/null
 done
-while squeue -h -u "$USER" -o %j | grep -qE '^claude-md-'; do sleep 30; done
+while squeue -h -u "$USER" -o %j | grep -qx 'claude-md'; do sleep 30; done
 names=$(for k in $(seq 0 11); do printf 'patch-%05d.h5 ' $k; done)
 srun -n1 -c4 --mem=16G -t 60 -J claude-md bash -c "source scripts/env-sanya.sh
 cd $out
