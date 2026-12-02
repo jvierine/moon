@@ -229,6 +229,10 @@ name = "combine-looks"
 required-features = ["plot"]
 
 [[bin]]
+name = "plot-equator-patches"
+required-features = ["plot"]
+
+[[bin]]
 name = "plot-tec-rate"
 required-features = ["plot"]
 

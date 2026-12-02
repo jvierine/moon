@@ -2,7 +2,7 @@
 //!
 //! combine-looks SECTOR_STATES_H5 OUT_DIR PATCH_H5... --min-sep KM [--min-looks N] [--png]
 //! combine-looks SECTOR_STATES_H5 --scan CENTRES_H5 [--look-seconds L] [--within KM]
-//! combine-looks SECTOR_STATES_H5 --coverage OUT_PNG [--min-sep KM] [--min-looks N] [--look-seconds L]
+//! combine-looks SECTOR_STATES_H5 --coverage OUT [--min-sep KM] [--min-looks N] [--look-seconds L] [--no-heading]
 //!
 //! A point q and its mirror across a look's Doppler equator (the plane q . w = 0, w = u x du/dt,
 //! u the Moon-fixed unit line of sight) have the same delay and Doppler in that look. Far from
@@ -93,6 +93,8 @@ fn scan(a: &[String]) -> Result<()> {
 
 fn coverage(a: &[String]) -> Result<()> {
     let mut a = a.to_vec();
+    let heading = !a.iter().any(|v| v == "--no-heading");
+    a.retain(|v| v != "--no-heading");
     let mut take = |flag: &str| a.iter().position(|v| v == flag).map(|i| a.drain(i..i + 2).nth(1).unwrap());
     let min_sep: f64 = take("--min-sep").map(|s| s.parse()).transpose()?.unwrap_or(100.);
     let min_looks: usize = take("--min-looks").map(|s| s.parse()).transpose()?.unwrap_or(2);
@@ -142,10 +144,20 @@ fn coverage(a: &[String]) -> Result<()> {
     let mut bar = Colorbar::new(Rect::new(18., 97., 140., 2.), sc, format!("Looks at least {min_sep:.0} km from their Doppler equator"), (0..=nlooks).map(|v| v as f64).collect());
     bar.horizontal = true;
     fig.colorbars.push(bar);
-    fig.heading(
-        "Doppler-equator coverage, 27 November".to_string(),
-        Some(&format!("{nlooks} looks of {:.0} min; {:.0}\\% of the visible area has at least {min_looks}", len / 60., 100. * mappable / visible)),
-    )?;
+    if heading {
+        fig.heading(
+            "Doppler-equator coverage, 27 November".to_string(),
+            Some(&format!("{nlooks} looks of {:.0} min; {:.0}\\% of the visible area has at least {min_looks}", len / 60., 100. * mappable / visible)),
+        )?;
+    } else {
+        for p in fig.panels.iter_mut() {
+            p.rect.y -= 12.;
+        }
+        for c in fig.colorbars.iter_mut() {
+            c.rect.y -= 12.;
+        }
+        fig.height_mm -= 12.;
+    }
     fig.save(&out)?;
     Ok(())
 }
