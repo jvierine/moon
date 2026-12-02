@@ -1,7 +1,7 @@
 //! Remove long straight stripes of one orientation (opposite-hemisphere returns smeared along
 //! Doppler) from every look, leaving all other structure untouched.
 //!
-//! doppler-notch PATCH_H5 OUT_H5 [--length-km L] [--width-km W] [--search-deg A]
+//! doppler-notch PATCH_H5 OUT_H5 [--length-km L] [--width-km W] [--search-deg A] [--mean-only]
 //! Per look, on dB power:
 //!  1. Stripe orientation: the angle of the strongest line through the origin of the 2-D power
 //!     spectrum (Hann-windowed, mean removed), relative to the ring-average power, searched
@@ -12,6 +12,8 @@
 //!     craters, minus its running mean across the stripes over W km (default 12), so that only
 //!     stripe-scale variation across the stripes remains.
 //!  3. The pattern is subtracted in dB; unsupported cells stay NaN.
+//! --mean-only writes just the mean of the filtered looks (linear power, cells supported in every
+//! look) as one 32-bit plane, with looks_averaged, instead of every look.
 use anyhow::{ensure, Result};
 use lunar_sar::{read_vec, save_vec, text};
 use num_complex::Complex64 as C;
@@ -28,6 +30,8 @@ fn bilinear(img: &[f64], n: usize, x: f64, y: f64) -> Option<f64> {
 
 fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
+    let mean_only = a.iter().any(|v| v == "--mean-only");
+    a.retain(|v| v != "--mean-only");
     let mut opt = |flag: &str, default: f64| -> f64 {
         match a.iter().position(|v| v == flag) {
             Some(i) => {
@@ -162,7 +166,18 @@ fn main() -> Result<()> {
     }
     println!("stripe orientation per look (deg from east): {}", angles.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" "));
     let o = hdf5::File::create(&a[2])?;
-    o.new_dataset::<f64>().shape((looks, n, n)).create("normalized_look_power")?.write_raw(&out)?;
+    if mean_only {
+        let mean: Vec<f32> = (0..n * n)
+            .map(|q| {
+                let v: Vec<f64> = (0..looks).map(|k| out[k * n * n + q]).collect();
+                if v.iter().all(|x| x.is_finite()) { (v.iter().sum::<f64>() / looks as f64) as f32 } else { f32::NAN }
+            })
+            .collect();
+        o.new_dataset::<f32>().shape((1, n, n)).create("normalized_look_power")?.write_raw(&mean)?;
+        save_vec(&o, "looks_averaged", &[looks as f64])?;
+    } else {
+        o.new_dataset::<f64>().shape((looks, n, n)).create("normalized_look_power")?.write_raw(&out)?;
+    }
     for name in ["east_km", "north_km", "centre_lon_lat_deg", "utc_look_start_end_s", "range_axis_east_north", "doppler_rate_rad_per_km_s", "range_delay_s_per_km", "fold_phase_rms_rad_at_10km", "time_offset_s", "delay_bias_s"] {
         if let Ok(v) = read_vec(&h, name) {
             save_vec(&o, name, &v)?;

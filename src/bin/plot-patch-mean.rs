@@ -19,6 +19,8 @@ fn render(path: &Path, out: &Path, median: bool) -> Result<()> {
     let p = ds.read_raw::<f64>()?;
     let east = read_vec(&h, "east_km")?;
     let c = read_vec(&h, "centre_lon_lat_deg")?;
+    // A mean-only product holds one plane; report the looks that went into it.
+    let shown_looks = read_vec(&h, "looks_averaged").ok().and_then(|v| v.first().map(|x| *x as usize)).unwrap_or(looks);
     let mean: Vec<f64> = (0..n * n)
         .map(|k| {
             let v: Vec<f64> = (0..looks).map(|l| p[l * n * n + k]).filter(|x| x.is_finite() && *x > 0.).collect();
@@ -70,7 +72,7 @@ fn render(path: &Path, out: &Path, median: bool) -> Result<()> {
         if lon < 0. { "W" } else { "E" }
     );
     let stem = path.file_stem().unwrap().to_string_lossy().replace('-', " ");
-    fig.heading(format!("{} at {place}", stem.replace("patch", "Patch")), Some(&format!("{} of {looks} looks, {:.0} m cells, 440 MHz", if median { "Median" } else { "Mean" }, 1e3 * d)))?;
+    fig.heading(format!("{} at {place}", stem.replace("patch", "Patch")), Some(&format!("{} of {looks} looks, {:.0} m cells, 440 MHz", if median { "Median" } else { "Mean" }, 1e3 * d).replace(&format!("of {looks} looks"), &format!("of {shown_looks} looks"))))?;
     fig.save(out)?;
     Ok(())
 }
