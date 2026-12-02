@@ -1,16 +1,17 @@
 //! Render the all-look mean power of focused patches, one PNG per patch.
 //!
-//! plot-patch-mean OUTPUT_DIR PATCH_H5...
+//! plot-patch-mean OUTPUT_DIR PATCH_H5... [--median]
 //! Each image shows the mean linear power over all looks on the patch's native focusing cells,
 //! in dB relative to its median, on a grayscale stretched over the 1st..99th percentile (black
 //! low, white high). Cells without support in every look are black. Existing PNGs newer than
-//! their product are skipped.
+//! their product are skipped. --median shows the per-cell median of the looks instead of the
+//! mean, which rejects features present in only a few looks (Doppler streaks, mirror leakage).
 use anyhow::{ensure, Result};
 use lunar_sar::*;
 use rustplotlib::*;
 use std::path::Path;
 
-fn render(path: &Path, out: &Path) -> Result<()> {
+fn render(path: &Path, out: &Path, median: bool) -> Result<()> {
     let h = hdf5::File::open(path)?;
     let ds = h.dataset("normalized_look_power")?;
     let s = ds.shape();
@@ -21,7 +22,16 @@ fn render(path: &Path, out: &Path) -> Result<()> {
     let mean: Vec<f64> = (0..n * n)
         .map(|k| {
             let v: Vec<f64> = (0..looks).map(|l| p[l * n * n + k]).filter(|x| x.is_finite() && *x > 0.).collect();
-            if v.len() < looks { f64::NAN } else { 10. * (v.iter().sum::<f64>() / looks as f64).log10() }
+            if v.len() < looks {
+                f64::NAN
+            } else if median {
+                let mut v = v;
+                v.sort_by(f64::total_cmp);
+                let m = if looks % 2 == 1 { v[looks / 2] } else { 0.5 * (v[looks / 2 - 1] + v[looks / 2]) };
+                10. * m.log10()
+            } else {
+                10. * (v.iter().sum::<f64>() / looks as f64).log10()
+            }
         })
         .collect();
     let mut fin: Vec<f64> = mean.iter().copied().filter(|v| v.is_finite()).collect();
@@ -60,14 +70,16 @@ fn render(path: &Path, out: &Path) -> Result<()> {
         if lon < 0. { "W" } else { "E" }
     );
     let stem = path.file_stem().unwrap().to_string_lossy().replace('-', " ");
-    fig.heading(format!("{} at {place}", stem.replace("patch", "Patch")), Some(&format!("Mean of {looks} looks, {:.2} km cells, 440 MHz", d)))?;
+    fig.heading(format!("{} at {place}", stem.replace("patch", "Patch")), Some(&format!("{} of {looks} looks, {:.0} m cells, 440 MHz", if median { "Median" } else { "Mean" }, 1e3 * d)))?;
     fig.save(out)?;
     Ok(())
 }
 
 fn main() -> Result<()> {
-    let a: Vec<String> = std::env::args().collect();
-    ensure!(a.len() >= 3, "usage: plot-patch-mean OUTPUT_DIR PATCH_H5...");
+    let mut a: Vec<String> = std::env::args().collect();
+    let median = a.iter().any(|v| v == "--median");
+    a.retain(|v| v != "--median");
+    ensure!(a.len() >= 3, "usage: plot-patch-mean OUTPUT_DIR PATCH_H5... [--median]");
     std::fs::create_dir_all(&a[1])?;
     for f in &a[2..] {
         let p = Path::new(f);
@@ -76,7 +88,7 @@ fn main() -> Result<()> {
         if fresh {
             continue;
         }
-        if let Err(e) = render(p, &out) {
+        if let Err(e) = render(p, &out, median) {
             eprintln!("{e:#}");
         }
     }
