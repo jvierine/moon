@@ -19,8 +19,8 @@ for k in \$(seq 0 \$(( (n + $per - 1) / $per - 1 ))); do
   target/release/make-centres $root $out/centres/chunk-\$(printf %03d \$k).h5 --tile 100 --min-mu 0.0175 --first \$((k * $per)) --count $per > /dev/null
 done; echo \$n patches"
 for f in "$out"/centres/chunk-*.h5; do
-  sbatch --parsable --ntasks=64 --mem=100G --time=02:00:00 --dependency=singleton -J claude-md -o "$out/logs/$(basename "$f" .h5).log" \
+  sbatch --parsable --nodes=1 --ntasks=128 --mem=150G --time=02:00:00 --dependency=singleton -J claude-md -o "$out/logs/$(basename "$f" .h5).log" \
     scripts/slurm-fft-batch.sh $root "$out/patches" "$f" $law --time-offset -0.230 --delay-bias 6.43e-6 \
-    --phase "$phase" --cell-km 0.125 --cells 960 --sub 4 --look-seconds 1800 > /dev/null
+    --phase "$phase" --cell-km 0.125 --cells 960 --sub 4 --look-seconds 3600 > /dev/null
 done
 echo "submitted $(ls "$out"/centres/chunk-*.h5 | wc -l) jobs"
