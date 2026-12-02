@@ -2,7 +2,7 @@
 # Near-side map at 125 m: every map-1 patch centre (100 km spacing, incidence <= 89 deg all
 # night) imaged as a 120 km patch with 960 x 960 cells of 125 m and 30-minute looks (15 looks,
 # so that looks ambiguous near the Doppler equator can be dropped when the map is combined),
-# with the adopted geometry and PHASE. 16 patches per pass over the echoes; one 64-core job at a
+# with the adopted geometry and PHASE. 8 patches per pass over the echoes (16 exceeded 100 GB); one 64-core job at a
 # time (shared name, Slurm singleton). Patches already written are skipped, so the run resumes.
 # Usage (login node): scripts/map125.sh OUT PHASE_H5
 set -euo pipefail
@@ -11,7 +11,7 @@ root=/gpfs/pub/data_other/juha/lunar-20261127
 law=/gpfs/pub/data_other/juha/moon/20261127/claude-tycho/inputs/scattering-law.h5
 export PATH=/opt/slurm/slurm-22.05.11/bin:$PATH
 mkdir -p "$out/centres" "$out/patches" "$out/logs"
-per=16
+per=8
 srun -n1 -c4 --mem=8G -t 30 -J claude-md bash -c "source scripts/env-sanya.sh
 cargo build --release --features mpi,plot --bin make-centres --bin fft-patch-looks 2>&1 | tail -1
 n=\$(target/release/make-centres $root /dev/null --tile 100 --min-mu 0.0175 2>/dev/null | grep -o '^[0-9]*')
