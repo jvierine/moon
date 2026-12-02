@@ -104,8 +104,13 @@ fn main() -> Result<()> {
     pb.legend.as_mut().unwrap().position = LegendPosition::OutsideAboveCenter;
     f.panels.push(pb);
     if let Some(r) = &reference {
-        ensure!(r.0 == hours, "reference uses a different time grid");
-        let diff: Vec<f64> = tec.iter().zip(&r.3).map(|(a, b)| a - b).collect();
+        // Reference interpolated onto this curve's samples (both integrals start at zero).
+        let at = |x: f64| {
+            let i = r.0.partition_point(|&s| s < x).clamp(1, r.0.len() - 1);
+            let w = ((x - r.0[i - 1]) / (r.0[i] - r.0[i - 1])).clamp(0., 1.);
+            r.3[i - 1] * (1. - w) + r.3[i] * w
+        };
+        let diff: Vec<f64> = tec.iter().zip(&hours).map(|(a, &h)| a - at(h)).collect();
         let mut ax = Axes::new(x, range(&[&diff]), "Time (UT hours)", "Difference (TECU)");
         ax.xticks = (x[0].ceil() as i32..=x[1].floor() as i32).map(|v| v as f64).collect();
         let mut pc = Panel::new(Rect::new(20., 165., 140., 35.), ax);
