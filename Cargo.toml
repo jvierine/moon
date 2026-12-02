@@ -216,6 +216,9 @@ name = "find-boxes"
 name = "compare-injection"
 
 [[bin]]
+name = "map-drift"
+
+[[bin]]
 name = "inject-phase"
 
 [[bin]]
