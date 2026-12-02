@@ -7,6 +7,8 @@
 #     their look-to-look shifts measured.
 # Usage (login node): scripts/map-drift.sh OUT PRIOR_PHASE_H5 FINE_DIR BASE_DIR [TILE_KM]
 set -euo pipefail
+# Cluster etiquette: one 64-core job at a time on one node (jobs share one name and run as a
+# Slurm singleton).
 out=${1:?}; prior=${2:?}; fine=${3:?}; base=${4:?}; tile=${5:-400}
 root=/gpfs/pub/data_other/juha/lunar-20261127
 law=/gpfs/pub/data_other/juha/moon/20261127/claude-tycho/inputs/scattering-law.h5
@@ -24,9 +26,9 @@ n=\$(target/release/make-centres $root /dev/null --tile $tile --min-mu 0.0175 2>
 for k in \$(seq 0 \$(( (n + 23) / 24 - 1 ))); do
   target/release/make-centres $root $out/centres/chunk-\$k.h5 --tile $tile --min-mu 0.0175 --first \$((k * 24)) --count 24 > /dev/null
 done; echo \$n disk patches"
-sbatch --parsable --ntasks=48 --mem=100G -J claude-md-calib -o "$out/logs/calib.log" scripts/slurm-fft-batch.sh $root "$out/calib" "$fine/centres.h5" $law $geo --phase "$out/calib-phase.h5" $img > /dev/null
+sbatch --parsable --ntasks=64 --mem=100G --dependency=singleton -J claude-md -o "$out/logs/calib.log" scripts/slurm-fft-batch.sh $root "$out/calib" "$fine/centres.h5" $law $geo --phase "$out/calib-phase.h5" $img > /dev/null
 for f in "$out"/centres/chunk-*.h5; do
-  sbatch --parsable --ntasks=48 --mem=120G -J claude-md-disk -o "$out/logs/$(basename "$f" .h5).log" scripts/slurm-fft-batch.sh $root "$out/disk" "$f" $law $geo --phase "$prior" $img > /dev/null
+  sbatch --parsable --ntasks=64 --mem=120G --dependency=singleton -J claude-md -o "$out/logs/$(basename "$f" .h5).log" scripts/slurm-fft-batch.sh $root "$out/disk" "$f" $law $geo --phase "$prior" $img > /dev/null
 done
 while squeue -h -u "$USER" -o %j | grep -qE '^claude-md-'; do sleep 30; done
 names=$(for k in $(seq 0 11); do printf 'patch-%05d.h5 ' $k; done)

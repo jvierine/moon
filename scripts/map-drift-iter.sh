@@ -4,6 +4,8 @@
 # the next correction on top of PHASE.
 # Usage (login node): scripts/map-drift-iter.sh OUT PHASE_H5 DISK_CENTRES_DIR FINE_DIR [MIN_QUALITY]
 set -euo pipefail
+# Cluster etiquette: one 64-core job at a time on one node (jobs share one name and run as a
+# Slurm singleton).
 out=${1:?}; phase=${2:?}; cdir=${3:?}; fine=${4:?}; minq=${5:-4}
 root=/gpfs/pub/data_other/juha/lunar-20261127
 law=/gpfs/pub/data_other/juha/moon/20261127/claude-tycho/inputs/scattering-law.h5
@@ -13,11 +15,11 @@ repo=$(pwd)
 mkdir -p "$out/logs"
 srun -n1 -c8 --mem=16G -t 30 -J claude-build bash -c "source scripts/env-sanya.sh; cargo build --release --features mpi,plot --bin map-drift --bin fft-patch-looks --bin sharpness-report --bin plot-patch-looks --bin plot-patch-mean 2>&1 | tail -1"
 for f in "$cdir"/chunk-*.h5; do
-  sbatch --parsable --ntasks=48 --mem=120G -J claude-md-disk -o "$out/logs/$(basename "$f" .h5).log" scripts/slurm-fft-batch.sh $root "$out/disk" "$f" $law $geo \
+  sbatch --parsable --ntasks=64 --mem=120G --dependency=singleton -J claude-md -o "$out/logs/$(basename "$f" .h5).log" scripts/slurm-fft-batch.sh $root "$out/disk" "$f" $law $geo \
     --phase "$phase" --cell-km 0.125 --sub 4 --look-seconds 1800 > /dev/null
 done
 for L in 1800 3600; do
-  sbatch --parsable --ntasks=48 --mem=100G -J claude-md-fine -o "$out/logs/fine-$L.log" scripts/slurm-fft-batch.sh $root "$out/fine-$L" "$fine/centres.h5" $law $geo \
+  sbatch --parsable --ntasks=64 --mem=100G --dependency=singleton -J claude-md -o "$out/logs/fine-$L.log" scripts/slurm-fft-batch.sh $root "$out/fine-$L" "$fine/centres.h5" $law $geo \
     --phase "$phase" --cell-km 0.125 --sub 4 --look-seconds $L > /dev/null
 done
 while squeue -h -u "$USER" -o %j | grep -qE '^claude-md-'; do sleep 30; done
