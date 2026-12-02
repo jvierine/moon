@@ -225,6 +225,10 @@ name = "inject-phase"
 name = "smooth-phase"
 
 [[bin]]
+name = "combine-looks"
+required-features = ["plot"]
+
+[[bin]]
 name = "plot-tec-rate"
 required-features = ["plot"]
 
