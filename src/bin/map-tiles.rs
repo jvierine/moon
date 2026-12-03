@@ -35,8 +35,11 @@ fn main() -> Result<()> {
             *v = if v.is_finite() && *v > 0. { 10. * v.log10() } else { f32::NAN };
         }
     }
-    let lr = read_vec(&h, "lon_range_deg")?;
-    let ppd = read_vec(&h, "pixels_per_degree")?[0];
+    let lr = read_vec(&h, "lon_range_deg").unwrap_or(vec![-180., 180.]);
+    // Equal-area HEALPix RING input (healpix_nside present): every tile pixel takes the value of
+    // the HEALPix pixel containing its centre (display only; the tiles are the viewer's format).
+    let nside: Option<u64> = read_vec(&h, "healpix_nside").ok().map(|v| v[0] as u64);
+    let ppd = read_vec(&h, "pixels_per_degree").map(|v| v[0]).unwrap_or(1.);
     let mut fin: Vec<f32> = map.iter().copied().filter(|v| v.is_finite()).collect();
     ensure!(!fin.is_empty(), "empty mosaic");
     fin.sort_by(f32::total_cmp);
@@ -49,11 +52,18 @@ fn main() -> Result<()> {
     for j in 0..hgt {
         let lat = 90. - (j as f64 + 0.5) * step;
         let iy = ((90. - lat) * ppd).floor() as usize;
-        if iy >= ny {
+        if nside.is_none() && iy >= ny {
             continue;
         }
         for i in 0..w {
             let lon = -180. + (i as f64 + 0.5) * step;
+            if let Some(ns) = nside {
+                let v = map[lunar_sar::healpix::ang2pix(ns, lat.to_radians().sin(), lon.to_radians()) as usize];
+                if v.is_finite() {
+                    level[j * w + i] = (v as f64 - median) as f32;
+                }
+                continue;
+            }
             let ix = ((lon - lr[0]) * ppd).floor();
             if ix < 0. || ix as usize >= nx {
                 continue;

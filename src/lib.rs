@@ -350,6 +350,7 @@ mod io_tests {
     }
 }
 
+pub mod healpix;
 pub mod resample;
 
 pub mod spice;

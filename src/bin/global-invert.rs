@@ -33,6 +33,7 @@ struct Op {
     frac: Vec<u16>,
     wts: Vec<f64>,         // [look][sample]
     ok: Vec<bool>,         // [look][data cell] finite datum
+    nearest: bool,         // HEALPix: idx is the pixel itself (no bilinear corners)
 }
 
 impl Op {
@@ -57,6 +58,10 @@ impl Op {
                                 continue;
                             }
                             let i = i as usize;
+                            if self.nearest {
+                                acc += self.wts[k * self.m + t] * s[i];
+                                continue;
+                            }
                             let f = self.frac[base + t];
                             let (tx, ty) = ((f & 255) as f64 / 255., (f >> 8) as f64 / 255.);
                             acc += self.wts[k * self.m + t] * (s[i] * (1. - tx) * (1. - ty) + s[i + 1] * tx * (1. - ty) + s[i + self.gx] * (1. - tx) * ty + s[i + self.gx + 1] * tx * ty);
@@ -91,9 +96,13 @@ impl Op {
                                         continue;
                                     }
                                     let i = i as usize;
+                                    let w = rv * self.wts[k * self.m + t];
+                                    if self.nearest {
+                                        g[i] += w;
+                                        continue;
+                                    }
                                     let f = self.frac[base + t];
                                     let (tx, ty) = ((f & 255) as f64 / 255., (f >> 8) as f64 / 255.);
-                                    let w = rv * self.wts[k * self.m + t];
                                     g[i] += w * (1. - tx) * (1. - ty);
                                     g[i + 1] += w * tx * (1. - ty);
                                     g[i + self.gx] += w * (1. - tx) * ty;
@@ -162,6 +171,8 @@ fn main() -> Result<()> {
     let y: Vec<f32> = ds.read_raw::<f32>()?;
     let lr = read_vec(&h, "lon_range_deg")?;
     let ppd = read_vec(&h, "pixels_per_degree")?[0];
+    // Equal-area HEALPix RING pixels when the maps carry healpix_nside.
+    let nside: Option<u64> = read_vec(&h, "healpix_nside").ok().map(|v| v[0] as u64);
     let epoch = chrono::DateTime::parse_from_rfc3339(EPOCH)?.timestamp_micros() as f64 * 1e-6;
     let times: Vec<(f64, f64)> = read_vec(&h, "utc_look_start_end_s")?.chunks_exact(2).map(|w| (w[0] - epoch, w[1] - epoch)).collect();
     ensure!(times.len() == looks, "look times");
@@ -195,14 +206,24 @@ fn main() -> Result<()> {
                 s.spawn(move || {
                     for (cc, (ic, fc)) in ib.chunks_mut(m).zip(fb.chunks_mut(m)).enumerate() {
                         let g = data[q * chunk / m + cc];
-                        let (lon, lat) = ((lr[0] + ((g % gx) as f64 + 0.5) / ppd).to_radians(), (90. - ((g / gx) as f64 + 0.5) / ppd).to_radians());
-                        let u = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+                        let u = match nside {
+                            Some(ns) => lunar_sar::healpix::pix2vec(ns, g as u64),
+                            None => {
+                                let (lon, lat) = ((lr[0] + ((g % gx) as f64 + 0.5) / ppd).to_radians(), (90. - ((g / gx) as f64 + 0.5) / ppd).to_radians());
+                                [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()]
+                            }
+                        };
                         let x = match terrain {
                             Some(t) => t.point(u.map(|v| R * v)),
                             None => u.map(|v| R * v),
                         };
                         for (t, &(w, _)) in ts.iter().enumerate() {
-                            let (lo, la) = lonlat(mirror_on(x, w, terrain));
+                            let mp = mirror_on(x, w, terrain);
+                            if let Some(ns) = nside {
+                                ic[t] = lunar_sar::healpix::vec2pix(ns, mp) as u32;
+                                continue;
+                            }
+                            let (lo, la) = lonlat(mp);
                             let fx = (lo - lr[0]).rem_euclid(360.) * ppd - 0.5;
                             let fy = (90. - la) * ppd - 0.5;
                             if fx < 0. || fy < 0. || fx >= (gx - 1) as f64 || fy >= (gy - 1) as f64 {
@@ -218,7 +239,7 @@ fn main() -> Result<()> {
         });
         println!("look {}: track positions done", k + 1);
     }
-    let op = Op { cells, gx, m, data: data.clone(), idx, frac, wts, ok };
+    let op = Op { cells, gx, m, data: data.clone(), idx, frac, wts, ok, nearest: nside.is_some() };
     // Data, weights and the starting point.
     // Data at the data cells (0 where a look has none; those carry zero weight).
     let mut yd: Vec<Vec<f64>> = (0..looks).map(|k| data.iter().enumerate().map(|(c, &g)| if op.ok[k * nd + c] { y[k * cells + g] as f64 } else { 0. }).collect()).collect();
@@ -341,7 +362,9 @@ fn main() -> Result<()> {
     let leaks: Vec<Vec<f64>> = (0..looks).map(|k| op.leak(k, &s)).collect();
     // Diffuse part: the reflectivity clipped at --clip times its local 9 x 9 mean, so compact
     // bright features (whose leakage is a sharp streak, too narrow for this grid) are left out.
-    let s_diffuse: Vec<f64> = {
+    let s_diffuse: Vec<f64> = if nside.is_some() {
+        s.iter().map(|v| v.max(0.)).collect()
+    } else {
         let h = 4i64;
         let mut out = vec![0f64; cells];
         for &g in &data {
@@ -387,13 +410,17 @@ fn main() -> Result<()> {
     }
     f.new_dataset::<f32>().shape((looks, gy, gx)).create("leakage_diffuse")?.write_raw(&ld)?;
     save_vec(&f, "lon_range_deg", &lr)?;
+    if let Some(ns) = nside {
+        save_vec(&f, "healpix_nside", &[ns as f64])?;
+        text(&f, "grid", "HEALPix RING scheme (Gorski et al. 2005), Moon-fixed; maps are 1 x npix")?;
+    }
     save_vec(&f, "lat_range_deg", &[-90., 90.])?;
     save_vec(&f, "pixels_per_degree", &[ppd])?;
     save_vec(&f, "relative_residual_rms_plain", &r_plain)?;
     save_vec(&f, "relative_residual_rms_joint", &r_sol)?;
     save_vec(&f, "mu_lambda_samples", &[mu, lambda, m as f64])?;
     text(&f, "model", "Y_k = s + A_k s; A_k s(x) = sum_j h_j^2 s(m_j(x)) / sum_j h_j over the look's Hann window, m_j(x) the point with x's delay and Doppler across the Doppler-equator plane at t_j (on LOLA); gain 1 from a simulated point scatterer; weights 1/Ybar^2; Tikhonov towards Ybar/2.")?;
-    if let Some(pre) = png {
+    if let (Some(pre), None) = (png, nside) {
         let lons: Vec<f64> = (0..gx).map(|i| lr[0] + (i as f64 + 0.5) / ppd).collect();
         let lats: Vec<f64> = (0..gy).map(|j| -90. + (j as f64 + 0.5) / ppd).collect();
         let flip = |v: &[f64]| -> Vec<f64> { (0..gy).flat_map(|j| v[(gy - 1 - j) * gx..(gy - j) * gx].iter().zip(&mask[(gy - 1 - j) * gx..(gy - j) * gx]).map(|(a, m)| if *m > 0. { *a } else { f64::NAN }).collect::<Vec<_>>()).collect() };

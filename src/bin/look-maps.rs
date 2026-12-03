@@ -8,6 +8,7 @@
 //! the patch centre on the 1737.4 km sphere. Writes look_power (looks x ny x nx, linear, NaN
 //! where empty), weight (looks x ny x nx), lon_range_deg, lat_range_deg, pixels_per_degree and
 //! utc_look_start_end_s of the first patch.
+//! --healpix NSIDE bins into equal-area HEALPix RING pixels (looks x 1 x 12 NSIDE^2) instead.
 //! --geometry SECTOR_STATES_H5 --min-sep KM leaves out a look's cells closer than KM to that look's
 //! Doppler equator (at the look mid-time), where the delay-Doppler map folds and each image cell
 //! collects power from a strip of surface that widens as 1 / |q . w|. With --geometry every look
@@ -29,12 +30,17 @@ fn main() -> Result<()> {
     let ppd = take("--ppd", 1).map(|v| v[0]).unwrap_or(8.);
     let lr = take("--lon-range", 2).unwrap_or(vec![-100., 100.]);
     let min_sep = take("--min-sep", 1).map(|v| v[0]);
+    // --healpix NSIDE: equal-area HEALPix RING pixels instead of the cylindrical grid.
+    let nside = take("--healpix", 1).map(|v| v[0] as u64);
     let geometry = a.iter().position(|v| v == "--geometry").map(|i| a.drain(i..i + 2).nth(1).unwrap());
     ensure!(min_sep.is_none() || geometry.is_some(), "--min-sep needs --geometry");
     let view = geometry.as_deref().map(View::open).transpose()?;
     let epoch = chrono::DateTime::parse_from_rfc3339(EPOCH)?.timestamp_micros() as f64 * 1e-6;
     ensure!(a.len() == 3, "usage: look-maps PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1]");
-    let (nx, ny) = (((lr[1] - lr[0]) * ppd).round() as usize, (180. * ppd).round() as usize);
+    let (nx, ny) = match nside {
+        Some(ns) => (lunar_sar::healpix::npix(ns) as usize, 1),
+        None => (((lr[1] - lr[0]) * ppd).round() as usize, (180. * ppd).round() as usize),
+    };
     let mut files: Vec<_> = std::fs::read_dir(&a[1])?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("patch-") && n.to_string_lossy().ends_with(".h5"))).collect();
     files.sort();
     let mut looks = 0;
@@ -83,14 +89,19 @@ fn main() -> Result<()> {
                 let th = r / R;
                 let sc = if r > 0. { th.sin() / r } else { 0. };
                 let u: [f64; 3] = [0, 1, 2].map(|k| th.cos() * up[k] + sc * (x * eb[k] + y * nb[k]));
-                let lon = u[1].atan2(u[0]).to_degrees();
-                let lat = u[2].clamp(-1., 1.).asin().to_degrees();
-                let ix = ((lon - lr[0]).rem_euclid(360.) * ppd).floor();
-                let iy = ((90. - lat) * ppd).floor();
-                if ix < 0. || ix >= nx as f64 || iy < 0. || iy >= ny as f64 {
-                    continue;
-                }
-                let g = iy as usize * nx + ix as usize;
+                let g = match nside {
+                    Some(ns) => lunar_sar::healpix::vec2pix(ns, u) as usize,
+                    None => {
+                        let lon = u[1].atan2(u[0]).to_degrees();
+                        let lat = u[2].clamp(-1., 1.).asin().to_degrees();
+                        let ix = ((lon - lr[0]).rem_euclid(360.) * ppd).floor();
+                        let iy = ((90. - lat) * ppd).floor();
+                        if ix < 0. || ix >= nx as f64 || iy < 0. || iy >= ny as f64 {
+                            continue;
+                        }
+                        iy as usize * nx + ix as usize
+                    }
+                };
                 let w = ((hp * x).cos() * (hp * y).cos()).powi(2);
                 for k in 0..looks {
                     // Area density: power of a distributed target is proportional to the
@@ -126,6 +137,10 @@ fn main() -> Result<()> {
     save_vec(&f, "utc_look_start_end_s", &times)?;
     text(&f, "method", "Per-look linear-power weighted mean of all 125 m patch cells in each grid cell (patch taper cos^2 cos^2), normalized_look_power units, times the area density 1e6 |q . (u x du/dt)| per look when a geometry is given.")?;
     save_vec(&f, "min_sep_km", &[min_sep.unwrap_or(0.)])?;
+    if let Some(ns) = nside {
+        save_vec(&f, "healpix_nside", &[ns as f64])?;
+        text(&f, "grid", "HEALPix RING scheme (Gorski et al. 2005), Moon-fixed; look_power is looks x 1 x npix")?;
+    }
     println!("{} patches, {looks} looks, grid {nx} x {ny} at {ppd} per degree", files.len());
     Ok(())
 }
