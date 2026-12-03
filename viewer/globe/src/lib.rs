@@ -326,7 +326,12 @@ impl Globe {
         let s0 = self.scale;
         let s1 = (s0 * factor).clamp(0.2 * w.min(h), 2.0e5);
         let k = 1. / s0 - 1. / s1;
-        self.lon0 += ox * k / self.lat0.cos().max(0.05);
+        // Anchoring the cursor in longitude needs a longitude step of 1 / cos(latitude), which
+        // spins the north-up view near the poles; fade it out above about 70 degrees, so zooming
+        // there is about the centre in longitude.
+        let c = self.lat0.cos();
+        let fade = ((c - 0.2) / 0.3).clamp(0., 1.);
+        self.lon0 += fade * ox * k / c.max(0.05);
         self.lat0 = (self.lat0 - oy * k).clamp(-89.99f64.to_radians(), 89.99f64.to_radians());
         self.scale = s1;
     }
