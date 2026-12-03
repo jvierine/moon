@@ -2,7 +2,7 @@
 //!
 //! mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD] [--no-area]
 //!        [--geometry SECTOR_STATES_H5] [--density-floor F] [--min-sep KM] [--combine mean|median]
-//!        [--min-looks N]
+//!        [--min-looks N] [--lat-range B0 B1] [--leak-km L] [--png OUT_PNG]
 //! Every patch-NNNNN.h5 contributes the mean linear power of its looks, in dB. Unless --no-area,
 //! each look is first multiplied by its focused k-space support density, the product of the
 //! delay gradient along range (s/km) and the cross-range Doppler rate (rad/km/s) at the patch
@@ -32,6 +32,13 @@
 //! contaminated (it is biased low by a constant factor for speckle, the same everywhere).
 //! Cells with fewer than --min-looks usable looks (default 1, or 3 with --min-sep) are empty;
 //! a patch's blend weight is multiplied by its fraction of usable looks at the cell.
+//! --leak-km L (needs --geometry) weights each remaining look at a cell by d^2 / (d^2 + L^2), d the
+//! cell's distance from that look's Doppler equator, so looks with more expected leakage from the
+//! other hemisphere count less; the looks are then combined as a weighted mean of linear power.
+//! --lat-range limits the map to latitudes B0..B1 (default all) and only reads patches whose centre
+//! lies within 2.5 degrees of the region. The output also holds patch_spread_db, the weighted
+//! standard deviation across overlapping patches (NaN where one patch covers the pixel), as a
+//! seam check. --png renders the region (grayscale, 1st..99th percentile).
 use anyhow::{ensure, Result};
 use lunar_sar::{read_vec, save_vec, text};
 
@@ -63,6 +70,38 @@ fn apparent_rotation(units: &[[f64; 3]], epoch: f64, t: f64) -> [f64; 3] {
     cross(u, du)
 }
 
+/// Grayscale rendering of the region in longitude and latitude (1st..99th percentile, black low).
+fn render(out: &str, map: &[f32], nx: usize, ny: usize, lon0: f64, top: f64, ppd: f64) -> Result<()> {
+    use rustplotlib::*;
+    let mut fin: Vec<f64> = map.iter().filter(|v| v.is_finite()).map(|v| *v as f64).collect();
+    ensure!(fin.len() > 100, "nothing to render");
+    fin.sort_by(f64::total_cmp);
+    let (lo, hi, med) = (fin[fin.len() / 100], fin[fin.len() * 99 / 100], fin[fin.len() / 2]);
+    let xe: Vec<f64> = (0..=nx).map(|i| lon0 + i as f64 / ppd).collect();
+    let ye: Vec<f64> = (0..=ny).map(|j| top - ny as f64 / ppd + j as f64 / ppd).collect();
+    // Field rows run from the bottom (south) up.
+    let data: Vec<f64> = (0..ny).rev().flat_map(|j| map[j * nx..(j + 1) * nx].to_vec()).map(|v| if v.is_finite() { (v as f64).clamp(lo, hi) - med } else { lo - med }).collect();
+    let aspect = (ny as f64 / nx as f64) / ((top - 0.5 * ny as f64 / ppd).to_radians().cos().max(0.05));
+    let w = 150.;
+    let h = (w * aspect).min(180.);
+    let mut fig = Figure::new(IntendedUse::Custom { width_mm: 170., font_pt: 9. });
+    fig.width_mm = 170.;
+    fig.height_mm = h + 30.;
+    fig.raster_dpi = 300.;
+    let sc = fig.scale(Scale::new([lo - med, hi - med], Normalization::Linear, lunar_sar::power_colormap())?);
+    let ax = Axes::new([xe[0], xe[nx]], [ye[0], ye[ny]], "Longitude (deg)", "Latitude (deg)");
+    let mut panel = Panel::new(Rect::new(14., 4., w, h), ax);
+    panel.push(Layer::Pcolormesh(Field::new(xe, ye, data, sc)?));
+    fig.panels.push(panel);
+    let st = [1., 2., 4., 5.].into_iter().find(|s| (hi - lo) / s <= 6.).unwrap_or(10.);
+    let ticks: Vec<f64> = (((lo - med) / st).ceil() as i32..=((hi - med) / st).floor() as i32).map(|i| i as f64 * st).collect();
+    let mut bar = Colorbar::new(Rect::new(14., h + 14., w, 2.), sc, "Power relative to the region median (dB)".to_string(), ticks);
+    bar.horizontal = true;
+    fig.colorbars.push(bar);
+    fig.save(out)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
     let mut take = |flag: &str, k: usize| -> Option<Vec<f64>> {
@@ -73,6 +112,8 @@ fn main() -> Result<()> {
     let fold_limit = take("--fold-limit", 1).map(|v| v[0]).unwrap_or(3.);
     let floor = take("--density-floor", 1).map(|v| v[0]).unwrap_or(0.1);
     let min_sep = take("--min-sep", 1).map(|v| v[0]);
+    let leak_km = take("--leak-km", 1).map(|v| v[0]);
+    let br = take("--lat-range", 2).unwrap_or(vec![-90., 90.]);
     let min_looks = take("--min-looks", 1).map(|v| v[0] as usize).unwrap_or(if min_sep.is_some() { 3 } else { 1 });
     let median = match a.iter().position(|v| v == "--combine") {
         Some(i) => {
@@ -82,6 +123,7 @@ fn main() -> Result<()> {
         }
         None => false,
     };
+    let png = a.iter().position(|v| v == "--png").map(|i| a.drain(i..i + 2).nth(1).unwrap());
     let area = !a.iter().any(|v| v == "--no-area");
     a.retain(|v| v != "--no-area");
     let geometry = a.iter().position(|v| v == "--geometry").map(|i| a.drain(i..i + 2).nth(1).unwrap());
@@ -99,9 +141,14 @@ fn main() -> Result<()> {
     };
     ensure!(a.len() == 3, "usage: mosaic PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1] [--fold-limit RAD] [--no-area] [--geometry G] [--min-sep KM] [--combine mean|median]");
     ensure!(min_sep.is_none() || !units.is_empty(), "--min-sep needs --geometry");
-    let (nx, ny) = (((lr[1] - lr[0]) * ppd).round() as usize, (180. * ppd).round() as usize);
+    ensure!(leak_km.is_none() || !units.is_empty(), "--leak-km needs --geometry");
+    ensure!(br[0] < br[1] && br[0] >= -90. && br[1] <= 90., "--lat-range B0 B1 within -90..90");
+    let (nx, ny) = (((lr[1] - lr[0]) * ppd).round() as usize, ((br[1] - br[0]) * ppd).round() as usize);
+    let top = br[1];
     let mut sum = vec![0f32; nx * ny];
     let mut wts = vec![0f32; nx * ny];
+    let mut sum2 = vec![0f32; nx * ny];
+    let mut npatch = vec![0u16; nx * ny];
     let mut files: Vec<_> = std::fs::read_dir(&a[1])?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "h5") && !p.to_string_lossy().contains(".tmp."))
@@ -152,6 +199,10 @@ fn main() -> Result<()> {
         let p = ds.read_raw::<f64>()?;
         let east = read_vec(&h, "east_km")?;
         let c = read_vec(&h, "centre_lon_lat_deg")?;
+        let clon = (c[0] + 180.).rem_euclid(360.) - 180.;
+        if c[1] < br[0] - 2.5 || c[1] > br[1] + 2.5 || clon < lr[0] - 2.5 / c[1].to_radians().cos().max(0.05) || clon > lr[1] + 2.5 / c[1].to_radians().cos().max(0.05) {
+            continue;
+        }
         let fold = read_vec(&h, "fold_phase_rms_rad_at_10km")?.into_iter().fold(0., f64::max);
         let quality = if fold > fold_limit { flagged += 1; 0.2 } else { 1. };
         let density: Vec<f64> = if area {
@@ -203,11 +254,18 @@ fn main() -> Result<()> {
         // --min-sep a cell needs every look (as before); with it, at least min_looks.
         let combined: Vec<(f64, f64)> = (0..n * n)
             .map(|c| {
-                let mut v: Vec<f64> = (0..looks)
+                let kept: Vec<(f64, f64)> = (0..looks)
                     .filter(|&k| min_sep.is_none_or(|d| sep(k, c) >= d))
-                    .map(|k| p[k * n * n + c] * cell_density(k, c))
-                    .filter(|x| x.is_finite() && *x > 0.)
+                    .map(|k| {
+                        let w = leak_km.map_or(1., |l| {
+                            let d = sep(k, c);
+                            d * d / (d * d + l * l)
+                        });
+                        (p[k * n * n + c] * cell_density(k, c), w)
+                    })
+                    .filter(|(x, _)| x.is_finite() && *x > 0.)
                     .collect();
+                let mut v: Vec<f64> = kept.iter().map(|x| x.0).collect();
                 let need = if min_sep.is_some() { min_looks } else { looks.max(min_looks) };
                 if v.len() < need || v.is_empty() {
                     return (f64::NAN, 0.);
@@ -216,6 +274,12 @@ fn main() -> Result<()> {
                     v.sort_by(f64::total_cmp);
                     let m = v.len();
                     if m % 2 == 1 { v[m / 2] } else { 0.5 * (v[m / 2 - 1] + v[m / 2]) }
+                } else if leak_km.is_some() {
+                    let ws: f64 = kept.iter().map(|x| x.1).sum();
+                    if ws <= 0. {
+                        return (f64::NAN, 0.);
+                    }
+                    kept.iter().map(|x| x.0 * x.1).sum::<f64>() / ws
                 } else {
                     v.iter().sum::<f64>() / v.len() as f64
                 };
@@ -233,10 +297,13 @@ fn main() -> Result<()> {
             let dlon = dlat / la0.to_radians().cos().min(la1.to_radians().cos()).max(1e-3);
             (c[0] - dlon, c[0] + dlon)
         };
-        let iy0 = ((90. - la1) * ppd).floor().max(0.) as usize;
-        let iy1 = (((90. - la0) * ppd).ceil() as usize).min(ny);
+        if la1 < br[0] || la0 > br[1] {
+            continue;
+        }
+        let iy0 = ((top - la1) * ppd).floor().max(0.) as usize;
+        let iy1 = (((top - la0) * ppd).ceil().max(0.) as usize).min(ny);
         for iy in iy0..iy1 {
-            let lat = (90. - (iy as f64 + 0.5) / ppd).to_radians();
+            let lat = (top - (iy as f64 + 0.5) / ppd).to_radians();
             for lon_shift in [-360., 0., 360.] {
                 let (a0, a1) = (lo0 + lon_shift, lo1 + lon_shift);
                 let ix0 = ((a0.max(lr[0]) - lr[0]) * ppd).floor().max(0.) as usize;
@@ -280,19 +347,31 @@ fn main() -> Result<()> {
                     let w = quality * (fr / ws) * ((hp * x).cos() * (hp * y).cos()).powi(2);
                     let k = iy * nx + ix;
                     sum[k] += (w * s / ws) as f32;
+                    sum2[k] += (w * (s / ws) * (s / ws)) as f32;
                     wts[k] += w as f32;
+                    npatch[k] += 1;
                 }
             }
         }
         used += 1;
     }
     let map: Vec<f32> = sum.iter().zip(&wts).map(|(s, w)| if *w > 0. { s / w } else { f32::NAN }).collect();
+    let spread: Vec<f32> = (0..nx * ny)
+        .map(|k| if npatch[k] >= 2 && wts[k] > 0. { (sum2[k] / wts[k] - map[k] * map[k]).max(0.).sqrt() } else { f32::NAN })
+        .collect();
+    let mut sp: Vec<f32> = spread.iter().copied().filter(|v| v.is_finite()).collect();
+    sp.sort_by(f32::total_cmp);
+    if !sp.is_empty() {
+        println!("patch overlap spread: median {:.2} dB, 90th percentile {:.2} dB over {} pixels", sp[sp.len() / 2], sp[sp.len() * 9 / 10], sp.len());
+    }
     let f = hdf5::File::create(&a[2])?;
     f.new_dataset::<f32>().shape((ny, nx)).create("power_db")?.write_raw(&map)?;
     f.new_dataset::<f32>().shape((ny, nx)).create("weight")?.write_raw(&wts)?;
+    f.new_dataset::<f32>().shape((ny, nx)).create("patch_spread_db")?.write_raw(&spread)?;
     save_vec(&f, "lon_range_deg", &lr)?;
+    save_vec(&f, "lat_range_deg", &br)?;
     save_vec(&f, "pixels_per_degree", &[ppd])?;
-    text(&f, "layout", "Simple cylindrical: row 0 at 90 N, pixel edges at multiples of 1/ppd degrees; longitude east from lon_range_deg[0].")?;
+    text(&f, "layout", "Simple cylindrical: row 0 at lat_range_deg[1], pixel edges at multiples of 1/ppd degrees from there; longitude east from lon_range_deg[0].")?;
     text(
         &f,
         "content",
@@ -303,5 +382,8 @@ fn main() -> Result<()> {
         },
     )?;
     println!("{used} patches used ({flagged} down-weighted near the Doppler equator); map {nx} x {ny}");
+    if let Some(out) = png {
+        render(&out, &map, nx, ny, lr[0], top, ppd)?;
+    }
     Ok(())
 }

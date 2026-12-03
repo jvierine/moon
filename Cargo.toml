@@ -171,6 +171,7 @@ path = "src/bin/sharpness-report.rs"
 [[bin]]
 name = "mosaic"
 path = "src/bin/mosaic.rs"
+required-features = ["plot"]
 
 [[bin]]
 name = "plot-map"
