@@ -12,4 +12,6 @@ filtering from matched filtering. Quantify phase interpolation, pulse support, s
 PSFs and coherence before interpreting a focused image. State the terrain/shape model.
 Preserve historical reference scripts under legacy; production work is Rust.
 Power-map colormaps must be grayscale: black is low power, white is high power.
+Never use a latitude-longitude grid for anything on a sphere (maps, inversions, binning,
+statistics); always use an equal-area grid.
 Keep spatial display weights distinct from the temporal aperture and range-filter tapers.
