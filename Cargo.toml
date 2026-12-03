@@ -263,3 +263,7 @@ required-features = ["plot"]
 
 [[bin]]
 name = "bright-points"
+
+[[bin]]
+name = "sim-track"
+required-features = ["plot"]
