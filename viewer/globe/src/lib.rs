@@ -34,6 +34,9 @@ struct Layer {
     disp: (f64, f64),
     /// Tiles listed in index.json; when present, only these are requested.
     exists: Option<HashSet<Key>>,
+    /// Finest tile level of this layer (layers may differ; zoomed in further, its finest tiles
+    /// are magnified).
+    zmax: u32,
 }
 
 struct Tile {
@@ -196,7 +199,7 @@ impl Globe {
 
     fn level(&self) -> u32 {
         let z = (self.scale * PI / T as f64).log2().ceil();
-        z.clamp(0., self.zmax as f64) as u32
+        z.clamp(0., self.layer().zmax.min(self.zmax) as f64) as u32
     }
 
     /// Tiles for the current view (and all their ancestors), coarse first.
@@ -596,7 +599,7 @@ async fn load_layer(base: &str) -> Result<(Layer, u32), JsValue> {
             exists = Some(set);
         }
     }
-    Ok((Layer { base: base.to_string(), enc, unit, disp, exists }, zmax))
+    Ok((Layer { base: base.to_string(), enc, unit, disp, exists, zmax }, zmax))
 }
 
 /// Start the globe on a canvas. `bases` is a comma-separated list of tile directories; the first
@@ -611,11 +614,8 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
     for (i, base) in bases.split(',').map(str::trim).filter(|b| !b.is_empty()).enumerate() {
         match load_layer(base).await {
             Ok((l, z)) => {
-                if i == 0 {
-                    zmax = z;
-                } else if z != zmax {
-                    continue;
-                }
+                // The indirection grid follows the deepest layer.
+                zmax = zmax.max(z);
                 layers.push(l);
             }
             Err(e) if i == 0 => return Err(e),
