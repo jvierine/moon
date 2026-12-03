@@ -385,6 +385,8 @@ fn main() -> Result<()> {
     // w = 1 / (1 + (excess / (kappa sigma))^2), sigma the noise scale of the along-path average
     // (3 iterations). Looks are down-weighted, never subtracted or dropped.
     let kappa: f64 = take("--kappa").map(|s| s.parse()).transpose()?.unwrap_or(2.);
+    let global_leak = take("--global-leak");
+    let global_cut: f64 = take("--global-cut-km").map(|s| s.parse()).transpose()?.unwrap_or(100.);
     let passes: usize = take("--passes").map(|s| s.parse()).transpose()?.unwrap_or(2);
     let short_km: f64 = take("--short-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
     let gap_km: f64 = take("--gap-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
@@ -412,6 +414,54 @@ fn main() -> Result<()> {
         None => None,
     };
     let ok: Vec<bool> = (0..nn).map(|c| (0..looks).all(|k| y[k * nn + c].is_finite() && y[k * nn + c] > 0.)).collect();
+    // Diffuse leakage from the global two-hemisphere inversion (global-invert, area-corrected
+    // units): per look, bilinear at each cell, divided by the look's area density 1e6 |q . (u x
+    // du/dt)| to patch units, and subtracted. Look-cells within --global-cut-km of the look's
+    // Doppler equator (no data in the inversion) get zero weight in the leakage-weighted mean.
+    let y0 = y.clone();
+    let mut cut = vec![0f64; looks * nn];
+    if let Some(path) = &global_leak {
+        let g = geo.as_ref().ok_or_else(|| anyhow::anyhow!("--global-leak needs --geometry"))?;
+        let gh = hdf5::File::open(path)?;
+        let gds = gh.dataset("leakage")?;
+        let (gk, gy, gx) = (gds.shape()[0], gds.shape()[1], gds.shape()[2]);
+        ensure!(gk == looks, "global leakage has {gk} looks");
+        let gl = gds.read_raw::<f32>()?;
+        let glr = read_vec(&gh, "lon_range_deg")?;
+        let gppd = read_vec(&gh, "pixels_per_degree")?[0];
+        let mut removed = 0.;
+        for k in 0..looks {
+            let (t0, t1) = g.patch.times[k];
+            let tm = 0.5 * (t0 + t1);
+            let (va, vb, vu) = (g.view.at(tm - 1.), g.view.at(tm + 1.), g.view.at(tm));
+            let w = cross(vu, [0, 1, 2].map(|q| (vb[q] - va[q]) / 2.));
+            let wn = dot(w, w).sqrt();
+            for c in 0..nn {
+                let q = g.patch.point(c % n, c / n);
+                if R * dot(q, w).abs() / wn < global_cut {
+                    cut[k * nn + c] = 1.;
+                    continue;
+                }
+                let (lo, la) = lonlat(q);
+                let fx = (lo - glr[0]).rem_euclid(360.) * gppd - 0.5;
+                let fy = (90. - la) * gppd - 0.5;
+                if fx < 0. || fy < 0. || fx >= (gx - 1) as f64 || fy >= (gy - 1) as f64 {
+                    continue;
+                }
+                let (i, j) = (fx as usize, fy as usize);
+                let (tx, ty) = (fx - i as f64, fy - j as f64);
+                let at = |ii: usize, jj: usize| -> f64 { let v = gl[k * gx * gy + jj * gx + ii] as f64; if v.is_finite() { v } else { 0. } };
+                let l = at(i, j) * (1. - tx) * (1. - ty) + at(i + 1, j) * tx * (1. - ty) + at(i, j + 1) * (1. - tx) * ty + at(i + 1, j + 1) * tx * ty;
+                let lp = l / (1e6 * dot(q, w).abs());
+                y[k * nn + c] -= lp;
+                if ok[c] {
+                    removed += lp / y0[k * nn + c];
+                }
+            }
+        }
+        let okn = ok.iter().filter(|v| **v).count() as f64;
+        println!("global diffuse leakage removed: mean {:.3} of the look power; {:.1} % of look-cells within {global_cut} km of their Doppler equator", removed / (looks as f64 * okn), 100. * cut.iter().sum::<f64>() / (looks * nn) as f64);
+    }
     let mut mask = vec![0u8; looks * nn];
     for pass in 0..passes {
     let prev = mask.clone();
@@ -556,7 +606,7 @@ fn main() -> Result<()> {
             println!("cleaning iteration {}: mean removed fraction of look power {:.3}", it + 1, frac);
         }
         // Leakage-weighted mean.
-        let mut w = vec![1f64; looks * nn];
+        let mut w: Vec<f64> = cut.iter().map(|c| 1. - c).collect();
         for it in 0..3 {
             let mut next = w.clone();
             for k in 0..looks {
@@ -570,21 +620,21 @@ fn main() -> Result<()> {
                             a += w[q * nn + c] * y[q * nn + c];
                             b += w[q * nn + c];
                         }
-                        y[k * nn + c] / (a / b) - 1.
+                        if b <= 0. { 0. } else { y[k * nn + c] / (a / b) - 1. }
                     })
                     .collect();
                 let lk = traced_along(&rel, n, &tang[k].0, &tang[k].1, ch);
                 let z = normalise(&lk);
                 for c in 0..nn {
                     let e = if z[c].is_finite() { z[c].max(0.) } else { 0. };
-                    next[k * nn + c] = 1. / (1. + (e / kappa).powi(2));
+                    next[k * nn + c] = (1. - cut[k * nn + c]) / (1. + (e / kappa).powi(2));
                 }
             }
             w = next;
             let low = w.iter().enumerate().filter(|(q, v)| ok[q % nn] && **v < 0.5).count() as f64 / (looks * ok.iter().filter(|v| **v).count()) as f64;
             println!("weighting iteration {}: {:.2} % of look-cells below half weight", it + 1, 100. * low);
         }
-        weighted_mean = Some((0..nn).map(|c| if ok[c] { let (a, b) = (0..looks).fold((0., 0.), |(a, b), k| (a + w[k * nn + c] * y[k * nn + c], b + w[k * nn + c])); a / b } else { f64::NAN }).collect());
+        weighted_mean = Some((0..nn).map(|c| if ok[c] { let (a, b) = (0..looks).fold((0., 0.), |(a, b), k| (a + w[k * nn + c] * y[k * nn + c], b + w[k * nn + c])); if b > 0. { a / b } else { f64::NAN } } else { f64::NAN }).collect());
         clean_mean = Some((0..nn).map(|c| if ok[c] { (0..looks).map(|k| yc[k * nn + c]).sum::<f64>() / looks as f64 } else { f64::NAN }).collect());
         cleaned = Some(yc);
     }
@@ -600,7 +650,7 @@ fn main() -> Result<()> {
         used[c] = ks.len() as u8;
         masked[c] = ks.iter().map(|&k| y[k * nn + c]).sum::<f64>() / ks.len() as f64;
         mean[c] = ks.iter().map(|&k| y[k * nn + c] - bg[k * nn + c]).sum::<f64>() / ks.len() as f64;
-        plain[c] = (0..looks).map(|k| y[k * nn + c]).sum::<f64>() / looks as f64;
+        plain[c] = (0..looks).map(|k| y0[k * nn + c]).sum::<f64>() / looks as f64;
     }
     // Look-to-look spread of log power over the kept looks (5 x 5 cell blocks), before and after
     // the background subtraction.
