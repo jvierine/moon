@@ -219,7 +219,8 @@ fn main() -> Result<()> {
     }
     let op = Op { cells, gx, m, data: data.clone(), idx, frac, wts, ok };
     // Data, weights and the starting point.
-    let mut yd: Vec<Vec<f64>> = (0..looks).map(|k| data.iter().map(|&g| y[k * cells + g] as f64).collect()).collect();
+    // Data at the data cells (0 where a look has none; those carry zero weight).
+    let mut yd: Vec<Vec<f64>> = (0..looks).map(|k| data.iter().enumerate().map(|(c, &g)| if op.ok[k * nd + c] { y[k * cells + g] as f64 } else { 0. }).collect()).collect();
     let mut s_true: Option<Vec<f64>> = None;
     if let Some(noise) = synthetic {
         let mut st = vec![0f64; cells];
