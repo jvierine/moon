@@ -8,6 +8,8 @@
 //! their centre; coarser levels average the dB of their valid children. Only tiles holding data
 //! are written, as OUT_DIR/Z/X_Y.bin, with OUT_DIR/meta.json describing the encoding and
 //! OUT_DIR/index.json listing the written tiles per level ("X_Y" names).
+//! --linear NAME reads the dataset NAME as linear power (e.g. reflectivity from global-invert)
+//! instead of power_db; non-positive values are empty.
 use anyhow::{ensure, Result};
 use lunar_sar::read_vec;
 use std::io::Write;
@@ -21,12 +23,18 @@ fn main() -> Result<()> {
     };
     let zmax = take("--max-level", 1).map(|v| v[0] as u32).unwrap_or(6);
     let range = take("--db-range", 2).unwrap_or(vec![-8., 12.]);
+    let linear = a.iter().position(|v| v == "--linear").map(|i| a.drain(i..i + 2).nth(1).unwrap());
     ensure!(a.len() == 3, "usage: map-tiles MOSAIC_H5 OUT_DIR [--max-level Z] [--db-range LO HI]");
     let h = hdf5::File::open(&a[1])?;
-    let ds = h.dataset("power_db")?;
+    let ds = h.dataset(linear.as_deref().unwrap_or("power_db"))?;
     let s = ds.shape();
     let (ny, nx) = (s[0], s[1]);
-    let map: Vec<f32> = ds.read_raw()?;
+    let mut map: Vec<f32> = ds.read_raw()?;
+    if linear.is_some() {
+        for v in map.iter_mut() {
+            *v = if v.is_finite() && *v > 0. { 10. * v.log10() } else { f32::NAN };
+        }
+    }
     let lr = read_vec(&h, "lon_range_deg")?;
     let ppd = read_vec(&h, "pixels_per_degree")?[0];
     let mut fin: Vec<f32> = map.iter().copied().filter(|v| v.is_finite()).collect();
