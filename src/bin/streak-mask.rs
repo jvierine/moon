@@ -93,6 +93,70 @@ impl Geo {
     }
 }
 
+/// Follow streaks from the long-filter detections (best > z) along the traced path, allowing
+/// +-lateral cells of sideways movement per step to stay on the ridge of the short-window response
+/// where the terrain model misplaces the path. Returns the accepted cells.
+#[allow(clippy::too_many_arguments)]
+fn track(best: &[f64], short: &[f64], tx: &[f64], ty: &[f64], n: usize, z: f64, z_low: f64, gap: usize, lateral: i64) -> Vec<usize> {
+    let mut seeds: Vec<usize> = (0..n * n).filter(|&c| best[c] > z).collect();
+    seeds.sort_by(|&a, &b| best[b].total_cmp(&best[a]));
+    let mut visited = vec![false; n * n];
+    let mut out = Vec::new();
+    for s0 in seeds {
+        if visited[s0] {
+            continue;
+        }
+        visited[s0] = true;
+        for sign in [-1., 1.] {
+            let (mut x, mut y) = ((s0 % n) as f64, (s0 / n) as f64);
+            let (mut px, mut py) = (tx[s0], ty[s0]);
+            let mut misses = 0;
+            for _ in 0..4 * n {
+                let (ax, ay) = (bil(tx, n, x, y), bil(ty, n, x, y));
+                if !ax.is_finite() {
+                    break;
+                }
+                let (ax, ay) = if ax * px + ay * py < 0. { (-ax, -ay) } else { (ax, ay) };
+                px = ax;
+                py = ay;
+                let (cx, cy) = (x + sign * ax, y + sign * ay);
+                // Best candidate across the path.
+                let mut bestc: Option<(f64, f64, f64)> = None;
+                for o in -lateral..=lateral {
+                    let (qx, qy) = (cx - o as f64 * ay, cy + o as f64 * ax);
+                    let (i, j) = (qx.round(), qy.round());
+                    if i < 0. || j < 0. || i >= n as f64 || j >= n as f64 {
+                        continue;
+                    }
+                    let v = short[j as usize * n + i as usize];
+                    // Prefer staying near the path: small penalty per cell of sideways movement.
+                    let score = v - 0.25 * (o as f64).abs();
+                    if v.is_finite() && bestc.is_none_or(|b| score > b.0) {
+                        bestc = Some((score, qx, qy));
+                    }
+                }
+                let Some((_, qx, qy)) = bestc else { break };
+                let c = qy.round() as usize * n + qx.round() as usize;
+                if short[c] > z_low {
+                    misses = 0;
+                    (x, y) = (qx, qy);
+                    if !visited[c] {
+                        out.push(c);
+                    }
+                    visited[c] = true;
+                } else {
+                    misses += 1;
+                    if misses > gap {
+                        break;
+                    }
+                    (x, y) = (cx, cy);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// (x - median) / robust standard deviation.
 fn normalise(resp: &[f64]) -> Vec<f64> {
     let mut v: Vec<f64> = resp.iter().copied().filter(|x| x.is_finite()).collect();
@@ -255,6 +319,17 @@ fn main() -> Result<()> {
     let z: f64 = take("--z").map(|s| s.parse()).transpose()?.unwrap_or(4.);
     let len_km: f64 = take("--length-km").map(|s| s.parse()).transpose()?.unwrap_or(30.);
     let geometry = take("--geometry");
+    // Tracking from the long-filter detections (needs --geometry): along the traced path, one cell
+    // per step, the best of +-lateral cells across it on the short-window response, accepted above
+    // z_low; up to gap steps below it are bridged. --z-low none disables tracking.
+    let z_low: f64 = match take("--z-low").as_deref() {
+        Some("none") => f64::NAN,
+        Some(v) => v.parse()?,
+        None => 2.5,
+    };
+    let short_km: f64 = take("--short-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
+    let gap_km: f64 = take("--gap-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
+    let lateral: i64 = take("--lateral").map(|s| s.parse()).transpose()?.unwrap_or(2);
     let grow: usize = take("--grow").map(|s| s.parse()).transpose()?.unwrap_or(2);
     let png = take("--png");
     ensure!(a.len() == 3, "usage: streak-mask PATCH_H5 OUT_H5 [--geometry SECTOR_STATES_H5] [--z 4] [--length-km 30] [--grow 2] [--png PREFIX]");
@@ -271,6 +346,8 @@ fn main() -> Result<()> {
     let east = read_vec(&h, "east_km")?;
     let d = east[1] - east[0];
     let half_len = ((0.5 * len_km / d).round() as usize).max(1);
+    let short_half = ((0.5 * short_km / d).round() as usize).max(1);
+    let gap = ((gap_km / d).round() as usize).max(1);
     let geo = match &geometry {
         Some(g) => Some(Geo::open(g, &a[1])?),
         None => None,
@@ -287,11 +364,16 @@ fn main() -> Result<()> {
                 (y[k * nn + c] / o - 1.).clamp(-1., 10.)
             })
             .collect();
+        let mut tracked: Vec<usize> = Vec::new();
         let best = match &geo {
             Some(g) => {
                 let (tx, ty) = g.tangents(k, n, &east);
-                let resp = traced_response(&r, n, &tx, &ty, half_len);
-                normalise(&resp)
+                let best = normalise(&traced_response(&r, n, &tx, &ty, half_len));
+                if z_low.is_finite() {
+                    let short = normalise(&traced_response(&r, n, &tx, &ty, short_half));
+                    tracked = track(&best, &short, &tx, &ty, n, z, z_low, gap, lateral);
+                }
+                best
             }
             None => {
                 // Dominant orientation (structure tensor of r; streaks run across the main gradient).
@@ -318,7 +400,10 @@ fn main() -> Result<()> {
                 best
             }
         };
-        let flagged: Vec<usize> = (0..nn).filter(|&c| ok[c] && best[c] > z).collect();
+        let mut flagged: Vec<usize> = (0..nn).filter(|&c| ok[c] && best[c] > z).collect();
+        let seeds = flagged.len();
+        let false_alarms = (0..nn).filter(|&c| ok[c] && best[c] < -z).count();
+        flagged.extend(tracked.iter().copied().filter(|&c| ok[c]));
         for &c in &flagged {
             let (i, j) = (c % n, c / n);
             for jj in j.saturating_sub(grow)..(j + grow + 1).min(n) {
@@ -328,7 +413,7 @@ fn main() -> Result<()> {
             }
         }
         let frac = mask[k * nn..(k + 1) * nn].iter().filter(|v| **v > 0).count() as f64 / nn as f64;
-        println!("look {}: {:.2} % of cells flagged", k + 1, 100. * frac);
+        println!("look {}: {:.2} % of cells flagged ({:.2} % detected by the long filter, {:.2} % by tracking; false-alarm estimate {:.3} %)", k + 1, 100. * frac, 100. * seeds as f64 / nn as f64, 100. * tracked.len() as f64 / nn as f64, 100. * false_alarms as f64 / nn as f64);
     }
     let mut used = vec![0u8; nn];
     let mut mean = vec![f64::NAN; nn];
