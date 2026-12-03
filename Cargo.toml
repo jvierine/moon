@@ -270,3 +270,6 @@ required-features = ["plot"]
 
 [[bin]]
 name = "echo-profile"
+
+[[bin]]
+name = "streak-energy"
