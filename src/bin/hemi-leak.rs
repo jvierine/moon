@@ -52,6 +52,9 @@ fn main() -> Result<()> {
     // point scatterer: per look and time sample, the surface point with the scatterer's delay and
     // Doppler, x(t) = mirror of p across the plane at t (on the terrain), with its Hann^2 weight.
     let delta = take("--delta");
+    // --map-smooth-km S: Gaussian-smooth the mirror-region map first, so only its diffuse part
+    // is modelled (compact bright features, which make sharp streaks, are handled elsewhere).
+    let map_smooth: Option<f64> = take("--map-smooth-km").map(|s| s.parse()).transpose()?;
     let fixed_scale: Option<f64> = take("--scale").map(|s| s.parse()).transpose()?;
     let phase = take("--phase");
     let phase_sign: f64 = take("--phase-sign").map(|s| s.parse()).transpose()?.unwrap_or(1.);
@@ -136,7 +139,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(a.len() == 5, "need MIRROR_MAP_H5 OUT_H5");
-    let map = Raster::open(&a[3])?;
+    let mut map = Raster::open(&a[3])?;
+    if let Some(km) = map_smooth {
+        map.smooth(km);
+        println!("mirror-region map smoothed with a Gaussian of {km} km (diffuse part only)");
+    }
     let terrain = match std::env::var_os("LOLA_DEM_DIR") {
         Some(d) => Some(Terrain::open(Path::new(&d))?),
         None => None,

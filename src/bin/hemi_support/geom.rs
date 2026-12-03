@@ -163,6 +163,74 @@ impl Raster {
             ppd: read_vec(&h, "pixels_per_degree")?[0],
         })
     }
+    /// Separable Gaussian smoothing of the linear map with standard deviation km (longitude
+    /// pixels scaled by the cosine of the latitude of each row).
+    pub fn smooth(&mut self, km: f64) {
+        let (nx, ny) = (self.nx, self.ny);
+        let pix_km = R * std::f64::consts::PI / 180. / self.ppd;
+        let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8);
+        let kernel = |sig: f64| -> Vec<f32> {
+            let h = (3. * sig).ceil().max(1.) as i64;
+            (-h..=h).map(|i| (-0.5 * (i as f64 / sig).powi(2)).exp() as f32).collect()
+        };
+        // Along longitude, per row.
+        let src = self.lin.clone();
+        let rows = ny.div_ceil(threads);
+        let top = self.top;
+        let ppd = self.ppd;
+        std::thread::scope(|s| {
+            for (c, ch) in self.lin.chunks_mut(rows * nx).enumerate() {
+                let src = &src;
+                s.spawn(move || {
+                    for (jj, row) in ch.chunks_mut(nx).enumerate() {
+                        let j = c * rows + jj;
+                        let lat = (top - (j as f64 + 0.5) / ppd).to_radians();
+                        let sig = (km / (pix_km * lat.cos().max(0.05))).min(nx as f64 / 4.);
+                        let k = kernel(sig);
+                        let h = (k.len() / 2) as i64;
+                        let line = &src[j * nx..(j + 1) * nx];
+                        for (i, v) in row.iter_mut().enumerate() {
+                            let (mut a, mut w) = (0f32, 0f32);
+                            for (q, kq) in k.iter().enumerate() {
+                                let ii = i as i64 + q as i64 - h;
+                                if ii >= 0 && (ii as usize) < nx {
+                                    a += kq * line[ii as usize];
+                                    w += kq;
+                                }
+                            }
+                            *v = if w > 0. { a / w } else { 0. };
+                        }
+                    }
+                });
+            }
+        });
+        // Along latitude, per column block.
+        let src = self.lin.clone();
+        let k = kernel(km / pix_km);
+        let h = (k.len() / 2) as i64;
+        let rows = ny.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (c, ch) in self.lin.chunks_mut(rows * nx).enumerate() {
+                let (src, k) = (&src, &k);
+                s.spawn(move || {
+                    for (jj, row) in ch.chunks_mut(nx).enumerate() {
+                        let j = (c * rows + jj) as i64;
+                        for (i, v) in row.iter_mut().enumerate() {
+                            let (mut a, mut w) = (0f32, 0f32);
+                            for (q, kq) in k.iter().enumerate() {
+                                let jq = j + q as i64 - h;
+                                if jq >= 0 && (jq as usize) < ny {
+                                    a += kq * src[jq as usize * nx + i];
+                                    w += kq;
+                                }
+                            }
+                            *v = if w > 0. { a / w } else { 0. };
+                        }
+                    }
+                });
+            }
+        });
+    }
     pub fn at(&self, lon: f64, lat: f64) -> f64 {
         let lon = (lon - self.lon0).rem_euclid(360.);
         let (fx, fy) = (lon * self.ppd - 0.5, (self.top - lat) * self.ppd - 0.5);
