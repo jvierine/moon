@@ -280,3 +280,6 @@ name = "look-maps"
 [[bin]]
 name = "global-invert"
 required-features = ["plot"]
+
+[[bin]]
+name = "patch-tiles"
