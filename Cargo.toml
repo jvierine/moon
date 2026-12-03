@@ -267,3 +267,6 @@ name = "bright-points"
 [[bin]]
 name = "sim-track"
 required-features = ["plot"]
+
+[[bin]]
+name = "echo-profile"
