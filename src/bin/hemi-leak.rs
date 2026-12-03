@@ -48,6 +48,10 @@ fn main() -> Result<()> {
     // (phi - phi smoothed over --phase-smooth seconds; 0 keeps all of phi), phi the focusing phase
     // correction (utc_s, phase_rad). The mirror point is moved along the iso-delay Doppler gradient
     // by -f_err / |grad f| so its Doppler, f_x - f_err, matches the focused cell.
+    // --delta LON,LAT[,OUT_H5]: predicted leakage track in the patch of one opposite-hemisphere
+    // point scatterer: per look and time sample, the surface point with the scatterer's delay and
+    // Doppler, x(t) = mirror of p across the plane at t (on the terrain), with its Hann^2 weight.
+    let delta = take("--delta");
     let phase = take("--phase");
     let phase_sign: f64 = take("--phase-sign").map(|s| s.parse()).transpose()?.unwrap_or(1.);
     let phase_smooth: f64 = take("--phase-smooth").map(|s| s.parse()).transpose()?.unwrap_or(900.);
@@ -90,6 +94,43 @@ fn main() -> Result<()> {
             let (de, dn) = (dot(d, pa.eb), dot(d, pa.nb));
             let ang = dn.atan2(de).to_degrees();
             println!("look {}: streak direction {:.1} deg from east (mod 180: {:.1}); mirror point lon {:.2} lat {:.2}; speed {:.3} km/min", k + 1, ang, ang.rem_euclid(180.), lonlat(p).0, lonlat(p).1, R * dot(d, d).sqrt() / 2.);
+        }
+        return Ok(());
+    }
+    if let Some(spec) = &delta {
+        let v: Vec<&str> = spec.split(',').collect();
+        let (lo, la): (f64, f64) = (v[0].parse()?, v[1].parse()?);
+        let terrain = match std::env::var_os("LOLA_DEM_DIR") {
+            Some(d) => Some(Terrain::open(Path::new(&d))?),
+            None => None,
+        };
+        let terrain = terrain.as_ref();
+        let (lr, br) = (lo.to_radians(), la.to_radians());
+        let u = [br.cos() * lr.cos(), br.cos() * lr.sin(), br.sin()];
+        let p = match terrain {
+            Some(t) => t.point(u.map(|v| R * v)),
+            None => u.map(|v| R * v),
+        };
+        let mut rows: Vec<f64> = Vec::new();
+        for (k, &(t0, t1)) in pa.times.iter().enumerate() {
+            for (t, h) in samples(t0, t1, 20000) {
+                let x = unit(mirror_on(p, view.axis(t), terrain));
+                let th = dot(x, pa.up).clamp(-1., 1.).acos();
+                let sc = if th > 1e-12 { R * th / th.sin() } else { R };
+                let (e, nn) = (sc * dot(x, pa.eb), sc * dot(x, pa.nb));
+                if e.abs() <= 60. && nn.abs() <= 60. {
+                    rows.extend([k as f64, t, e, nn, h * h]);
+                }
+            }
+        }
+        println!("delta at lon {lo} lat {la}: offset east {:.2} km north {:.2} km from the patch centre; {} track samples inside the patch", {
+            let x = unit(p); let th = dot(x, pa.up).clamp(-1., 1.).acos(); R * th / th.sin() * dot(x, pa.eb)
+        }, {
+            let x = unit(p); let th = dot(x, pa.up).clamp(-1., 1.).acos(); R * th / th.sin() * dot(x, pa.nb)
+        }, rows.len() / 5);
+        if let Some(out) = v.get(2) {
+            let f = hdf5::File::create(out)?;
+            f.new_dataset::<f64>().shape((rows.len() / 5, 5)).create("track_look_time_east_north_weight")?.write_raw(&rows)?;
         }
         return Ok(());
     }
