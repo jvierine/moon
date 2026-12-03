@@ -11,7 +11,8 @@
 //! hemi-leak product), the observed looks are taken as the sum of the two.
 //!
 //! A streak is a look-specific excess: for look k the relative deviation from the other looks,
-//! r_k = y_k / median_{q != k} y_q - 1, removes the terrain (common to all looks). Streaks of one look
+//! r_k = y_k / mean_{q != k} y_q - 1, removes the terrain (common to all looks). In a
+//! second pass (--passes) the reference leaves out the streak cells found in the other looks. Streaks of one look
 //! are nearly parallel, so the dominant orientation of each look is found from the structure tensor
 //! of r_k, and r_k is filtered with oriented line detectors within +-20 degrees of it (5 degree
 //! steps; short enough, --length-km, to follow streaks that bend at the terrain). Each detector
@@ -157,7 +158,39 @@ fn track(best: &[f64], short: &[f64], tx: &[f64], ty: &[f64], n: usize, z: f64, 
     out
 }
 
-/// (x - median) / robust standard deviation.
+/// Gaussian smoothing (sigma in cells), separable, ignoring non-finite cells.
+fn gauss(img: &[f64], n: usize, sig: f64) -> Vec<f64> {
+    let h = (3. * sig).ceil() as i64;
+    let w: Vec<f64> = (-h..=h).map(|i| (-0.5 * (i as f64 / sig).powi(2)).exp()).collect();
+    let pass = |src: &[f64], horiz: bool| -> Vec<f64> {
+        let mut out = vec![f64::NAN; n * n];
+        for j in 0..n {
+            for i in 0..n {
+                let (mut a, mut ws) = (0., 0.);
+                for (q, wq) in w.iter().enumerate() {
+                    let o = q as i64 - h;
+                    let (ii, jj) = if horiz { (i as i64 + o, j as i64) } else { (i as i64, j as i64 + o) };
+                    if ii < 0 || jj < 0 || ii >= n as i64 || jj >= n as i64 {
+                        continue;
+                    }
+                    let v = src[jj as usize * n + ii as usize];
+                    if v.is_finite() {
+                        a += wq * v;
+                        ws += wq;
+                    }
+                }
+                if ws > 0. {
+                    out[j * n + i] = a / ws;
+                }
+            }
+        }
+        out
+    };
+    pass(&pass(img, true), false)
+}
+
+/// (x - median) / robust standard deviation of a matched-filter response (noise scale for the
+/// detection threshold only).
 fn normalise(resp: &[f64]) -> Vec<f64> {
     let mut v: Vec<f64> = resp.iter().copied().filter(|x| x.is_finite()).collect();
     if v.is_empty() {
@@ -327,6 +360,12 @@ fn main() -> Result<()> {
         Some(v) => v.parse()?,
         None => 2.5,
     };
+    // Faint background leakage: a hemi-leak product on the same grid; its leakage_model, smoothed
+    // with a Gaussian of --smooth-km (so placement errors of a few hundred metres do not matter),
+    // is scaled by least squares on the cells not flagged and subtracted from each look.
+    let leak_model = take("--leak-model");
+    let smooth_km: f64 = take("--smooth-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
+    let passes: usize = take("--passes").map(|s| s.parse()).transpose()?.unwrap_or(2);
     let short_km: f64 = take("--short-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
     let gap_km: f64 = take("--gap-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
     let lateral: i64 = take("--lateral").map(|s| s.parse()).transpose()?.unwrap_or(2);
@@ -354,17 +393,26 @@ fn main() -> Result<()> {
     };
     let ok: Vec<bool> = (0..nn).map(|c| (0..looks).all(|k| y[k * nn + c].is_finite() && y[k * nn + c] > 0.)).collect();
     let mut mask = vec![0u8; looks * nn];
+    for pass in 0..passes {
+    let prev = mask.clone();
+    mask.iter_mut().for_each(|v| *v = 0);
+    if passes > 1 {
+        println!("pass {}", pass + 1);
+    }
     for k in 0..looks {
         let r: Vec<f64> = (0..nn)
             .map(|c| {
                 if !ok[c] {
                     return 0.;
                 }
-                // Reference: median of the other looks, so streaks of other looks do not dig false
-                // dips into this one (detection only; the map remains a plain mean).
-                let mut v: Vec<f64> = (0..looks).filter(|&q| q != k).map(|q| y[q * nn + c]).collect();
-                v.sort_by(f64::total_cmp);
-                let o = if v.len() % 2 == 1 { v[v.len() / 2] } else { 0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2]) };
+                // Reference: mean of the other looks, leaving out their streak cells found in the
+                // previous pass (all other looks if none remain).
+                let keep: Vec<usize> = (0..looks).filter(|&q| q != k && prev[q * nn + c] == 0).collect();
+                let o = if keep.is_empty() {
+                    (0..looks).filter(|&q| q != k).map(|q| y[q * nn + c]).sum::<f64>() / (looks - 1) as f64
+                } else {
+                    keep.iter().map(|&q| y[q * nn + c]).sum::<f64>() / keep.len() as f64
+                };
                 (y[k * nn + c] / o - 1.).clamp(-1., 10.)
             })
             .collect();
@@ -406,7 +454,6 @@ fn main() -> Result<()> {
         };
         let mut flagged: Vec<usize> = (0..nn).filter(|&c| ok[c] && best[c] > z).collect();
         let seeds = flagged.len();
-        let false_alarms = (0..nn).filter(|&c| ok[c] && best[c] < -z).count();
         flagged.extend(tracked.iter().copied().filter(|&c| ok[c]));
         for &c in &flagged {
             let (i, j) = (c % n, c / n);
@@ -417,21 +464,91 @@ fn main() -> Result<()> {
             }
         }
         let frac = mask[k * nn..(k + 1) * nn].iter().filter(|v| **v > 0).count() as f64 / nn as f64;
-        println!("look {}: {:.2} % of cells flagged ({:.2} % detected by the long filter, {:.2} % by tracking; false-alarm estimate {:.3} %)", k + 1, 100. * frac, 100. * seeds as f64 / nn as f64, 100. * tracked.len() as f64 / nn as f64, 100. * false_alarms as f64 / nn as f64);
+        println!("look {}: {:.2} % of cells flagged ({:.2} % detected by the long filter, {:.2} % by tracking)", k + 1, 100. * frac, 100. * seeds as f64 / nn as f64, 100. * tracked.len() as f64 / nn as f64);
+    }
+    }
+    let keep_of = |c: usize| -> Vec<usize> {
+        let keep: Vec<usize> = (0..looks).filter(|&k| mask[k * nn + c] == 0).collect();
+        if keep.len() >= 2 { keep } else { (0..looks).collect() }
+    };
+    // Smoothed background leakage per look, scaled.
+    let mut bg = vec![0f64; looks * nn];
+    let mut bg_scale = f64::NAN;
+    if let Some(path) = &leak_model {
+        let lm: Vec<f64> = hdf5::File::open(path)?.dataset("leakage_model")?.read_raw::<f32>()?.iter().map(|v| *v as f64).collect();
+        ensure!(lm.len() == looks * nn, "leakage model grid differs from the patch");
+        let sig = smooth_km / d;
+        for k in 0..looks {
+            let sm = gauss(&lm[k * nn..(k + 1) * nn], n, sig);
+            bg[k * nn..(k + 1) * nn].copy_from_slice(&sm);
+        }
+        let (mut sxy, mut sxx) = (0., 0.);
+        for c in 0..nn {
+            if !ok[c] {
+                continue;
+            }
+            let ks = keep_of(c);
+            let m = ks.len() as f64;
+            let yb = ks.iter().map(|&k| y[k * nn + c]).sum::<f64>() / m;
+            let lb = ks.iter().map(|&k| bg[k * nn + c]).sum::<f64>() / m;
+            if !lb.is_finite() {
+                continue;
+            }
+            for &k in &ks {
+                let dl = bg[k * nn + c] - lb;
+                sxy += (y[k * nn + c] - yb) * dl / (yb * yb);
+                sxx += dl * dl / (yb * yb);
+            }
+        }
+        bg_scale = if sxx > 0. { sxy / sxx } else { 0. };
+        for v in bg.iter_mut() {
+            *v = if v.is_finite() { *v * bg_scale } else { 0. };
+        }
+        println!("background leakage scale {bg_scale:.3} (smoothing {smooth_km} km)");
     }
     let mut used = vec![0u8; nn];
     let mut mean = vec![f64::NAN; nn];
+    let mut masked = vec![f64::NAN; nn];
     let mut plain = vec![f64::NAN; nn];
     for c in 0..nn {
         if !ok[c] {
             continue;
         }
-        let keep: Vec<usize> = (0..looks).filter(|&k| mask[k * nn + c] == 0).collect();
-        let ks: Vec<usize> = if keep.len() >= 2 { keep } else { (0..looks).collect() };
+        let ks = keep_of(c);
         used[c] = ks.len() as u8;
-        mean[c] = ks.iter().map(|&k| y[k * nn + c]).sum::<f64>() / ks.len() as f64;
+        masked[c] = ks.iter().map(|&k| y[k * nn + c]).sum::<f64>() / ks.len() as f64;
+        mean[c] = ks.iter().map(|&k| y[k * nn + c] - bg[k * nn + c]).sum::<f64>() / ks.len() as f64;
         plain[c] = (0..looks).map(|k| y[k * nn + c]).sum::<f64>() / looks as f64;
     }
+    // Look-to-look spread of log power over the kept looks (5 x 5 cell blocks), before and after
+    // the background subtraction.
+    let spread = |sub: bool| -> f64 {
+        let b = 5;
+        let (mut s2, mut cnt) = (0., 0.);
+        for jb in 0..n / b {
+            for ib in 0..n / b {
+                let cs: Vec<usize> = (0..b * b).map(|q| (jb * b + q / b) * n + ib * b + q % b).collect();
+                if !cs.iter().all(|&c| ok[c]) {
+                    continue;
+                }
+                // Looks kept in every cell of the block.
+                let ks: Vec<usize> = (0..looks).filter(|&k| cs.iter().all(|&c| mask[k * nn + c] == 0)).collect();
+                if ks.len() < 2 {
+                    continue;
+                }
+                let v: Vec<f64> = ks.iter().map(|&k| cs.iter().map(|&c| y[k * nn + c] - if sub { bg[k * nn + c] } else { 0. }).sum::<f64>() / (b * b) as f64).collect();
+                if v.iter().any(|x| *x <= 0.) {
+                    continue;
+                }
+                let v: Vec<f64> = v.iter().map(|x| 10. * x.log10()).collect();
+                let mu = v.iter().sum::<f64>() / v.len() as f64;
+                s2 += v.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / (v.len() - 1) as f64;
+                cnt += 1.;
+            }
+        }
+        (s2 / cnt).sqrt()
+    };
+    println!("look-to-look spread of kept looks (5 x 5 cells): {:.3} dB{}", spread(false), if leak_model.is_some() { format!(" -> {:.3} dB after the background subtraction", spread(true)) } else { String::new() });
     let f = hdf5::File::create(&a[2])?;
     f.new_dataset::<u8>().shape((looks, n, n)).create("streak_mask")?.write_raw(&mask)?;
     f.new_dataset::<u8>().shape((n, n)).create("looks_averaged")?.write_raw(&used)?;
@@ -442,10 +559,19 @@ fn main() -> Result<()> {
         }
     }
     save_vec(&f, "z_length_km_grow", &[z, len_km, grow as f64])?;
+    if leak_model.is_some() {
+        save_vec(&f, "background_scale_smoothing_km", &[bg_scale, smooth_km])?;
+        f.new_dataset::<f32>().shape((looks, n, n)).create("background_leakage")?.write_raw(&bg.iter().map(|v| *v as f32).collect::<Vec<_>>())?;
+    }
     text(&f, "streak_mask_method", "Per look, relative deviation from the mean of the other looks, filtered with oriented line detectors (+-20 deg of the look's dominant streak orientation; along-line mean, zero-mean 3-cell cross profile); cells above z robust standard deviations, grown by the given number of cells, are left out of the look mean (all looks used where fewer than two remain).")?;
     if let Some(p) = png {
         render(&format!("{p}-before.png"), &plain, &east, None)?;
-        render(&format!("{p}-after.png"), &mean, &east, Some(&plain))?;
+        render(&format!("{p}-after.png"), &masked, &east, Some(&plain))?;
+        if leak_model.is_some() {
+            render(&format!("{p}-after-bg.png"), &mean, &east, Some(&plain))?;
+            let bgm: Vec<f64> = (0..nn).map(|c| if ok[c] { (0..looks).map(|k| bg[k * nn + c]).sum::<f64>() / looks as f64 + 1e-12 } else { f64::NAN }).collect();
+            render(&format!("{p}-bg.png"), &bgm, &east, Some(&plain))?;
+        }
         let nm: Vec<f64> = (0..nn).map(|c| (0..looks).filter(|&k| mask[k * nn + c] > 0).count() as f64).collect();
         render_lin(&format!("{p}-mask.png"), &nm, &east, looks as f64)?;
     }
