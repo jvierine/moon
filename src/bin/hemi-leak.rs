@@ -204,6 +204,11 @@ fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
     let mut take = |flag: &str| a.iter().position(|v| v == flag).map(|i| a.drain(i..i + 2).nth(1).unwrap());
     let m: usize = take("--samples").map(|s| s.parse()).transpose()?.unwrap_or(600);
+    // Time weighting of the mirror reflectivity: "h" (Hann), "h2" (Hann squared, the stationary-
+    // phase form: each mirror feature adds in proportion to 1 / its speed), or "h2v" (h^2 / speed
+    // per sample, i.e. 1 / speed^2 per feature).
+    let weight = take("--weight").unwrap_or_else(|| "h2".into());
+    ensure!(["h", "h2", "h2v"].contains(&weight.as_str()), "--weight h|h2|h2v");
     let png = take("--png");
     let bounds = a.iter().any(|v| v == "--bounds");
     a.retain(|v| v != "--directions");
@@ -264,7 +269,7 @@ fn main() -> Result<()> {
         // Floor on the mirror-point motion per sample: one 125 m cell over the whole look.
         let vmin = 0.125 / m as f64;
         let rows = n.div_ceil(threads);
-        let (pa, map, ts) = (&pa, &map, &ts);
+        let (pa, map, ts, weight) = (&pa, &map, &ts, &weight);
         std::thread::scope(|s| {
             for (c, chunk) in leak[k * n * n..(k + 1) * n * n].chunks_mut(rows * n).enumerate() {
                 s.spawn(move || {
@@ -287,7 +292,12 @@ fn main() -> Result<()> {
                                     continue;
                                 }
                                 let (lo, la) = lonlat(mq);
-                                acc += h * h * map.at(lo, la) / step.max(vmin);
+                                let wt = match weight.as_str() {
+                                    "h" => h,
+                                    "h2" => h * h,
+                                    _ => h * h / step.max(vmin),
+                                };
+                                acc += wt * map.at(lo, la);
                             }
                             *v = acc / hs;
                         }
