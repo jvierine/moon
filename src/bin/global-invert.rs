@@ -151,6 +151,9 @@ fn main() -> Result<()> {
     let iters: usize = take("--iters").map(|s| s.parse()).transpose()?.unwrap_or(40);
     let mu: f64 = take("--mu").map(|s| s.parse()).transpose()?.unwrap_or(1e-3);
     let png = take("--png");
+    // --synthetic NOISE: replace the data by F_k s_true times (1 + NOISE g), s_true = 0.6 x the look
+    // mean, g Gaussian, to validate the inversion; reports the reflectivity error.
+    let synthetic: Option<f64> = take("--synthetic").map(|s| s.parse()).transpose()?;
     ensure!(a.len() == 4, "usage: global-invert LOOK_MAPS_H5 SECTOR_STATES_H5 OUT_H5 [options]");
     let h = hdf5::File::open(&a[1])?;
     let ds = h.dataset("look_power")?;
@@ -216,7 +219,32 @@ fn main() -> Result<()> {
     }
     let op = Op { cells, gx, m, data: data.clone(), idx, frac, wts, ok };
     // Data, weights and the starting point.
-    let yd: Vec<Vec<f64>> = (0..looks).map(|k| data.iter().map(|&g| y[k * cells + g] as f64).collect()).collect();
+    let mut yd: Vec<Vec<f64>> = (0..looks).map(|k| data.iter().map(|&g| y[k * cells + g] as f64).collect()).collect();
+    let mut s_true: Option<Vec<f64>> = None;
+    if let Some(noise) = synthetic {
+        let mut st = vec![0f64; cells];
+        for (c, &g) in data.iter().enumerate() {
+            let v: Vec<f64> = (0..looks).filter(|&k| op.ok[k * nd + c]).map(|k| yd[k][c]).collect();
+            st[g] = 0.6 * v.iter().sum::<f64>() / v.len() as f64;
+        }
+        let mut seed: u64 = 12345;
+        let mut gauss = || {
+            let mut u = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+            };
+            let (a, b) = (u(), u());
+            (-2. * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()
+        };
+        for k in 0..looks {
+            let f = op.forward(k, &st);
+            for c in 0..nd {
+                yd[k][c] = f[c] * (1. + noise * gauss());
+            }
+        }
+        println!("synthetic data: s_true = 0.6 x look mean, relative noise {noise}");
+        s_true = Some(st);
+    }
     let ybar: Vec<f64> = (0..nd)
         .map(|c| {
             let v: Vec<f64> = (0..looks).filter(|&k| op.ok[k * nd + c]).map(|k| yd[k][c]).collect();
@@ -296,6 +324,11 @@ fn main() -> Result<()> {
     let r_sol = rel_rms(&s, true);
     println!("relative residual rms per look, joint model: {}", r_sol.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(" "));
     let neg = data.iter().filter(|&&g| s[g] < 0.).count() as f64 / nd as f64;
+    if let Some(st) = &s_true {
+        let e: f64 = data.iter().map(|&g| ((s[g] - st[g]) / st[g]).powi(2)).sum::<f64>() / nd as f64;
+        let e0: f64 = data.iter().map(|&g| ((plain[g] - st[g]) / st[g]).powi(2)).sum::<f64>() / nd as f64;
+        println!("synthetic: relative reflectivity error rms {:.3} (look mean without leakage model: {:.3})", e.sqrt(), e0.sqrt());
+    }
     let leaks: Vec<Vec<f64>> = (0..looks).map(|k| op.leak(k, &s)).collect();
     let frac_leak: f64 = (0..nd).map(|c| (0..looks).map(|k| leaks[k][c]).sum::<f64>() / looks as f64 / ybar[c]).sum::<f64>() / nd as f64;
     println!("mean leakage fraction of the look power {:.3}; {:.2} % of cells with negative reflectivity", frac_leak, 100. * neg);
