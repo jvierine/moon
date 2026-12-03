@@ -253,3 +253,10 @@ required-features = ["plot"]
 [[bin]]
 name = "lroc-tiles"
 path = "src/bin/lroc-tiles.rs"
+
+[[bin]]
+name = "streak-offset"
+
+[[bin]]
+name = "streak-mask"
+required-features = ["plot"]
