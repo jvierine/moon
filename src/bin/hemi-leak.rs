@@ -56,9 +56,11 @@ impl View {
         Ok(View { u })
     }
     fn at(&self, t: f64) -> V {
+        // Midpoints at 300 + 600 i s; beyond the first and last midpoint the end segments are
+        // extrapolated (f outside 0..1), so the derivative stays finite over the whole night.
         let n = self.u.len();
-        let x = (t / 600. - 0.5).clamp(0., (n - 1) as f64 - 1e-9);
-        let i = x as usize;
+        let x = t / 600. - 0.5;
+        let i = (x.floor().max(0.) as usize).min(n - 2);
         let f = x - i as f64;
         let g = |k: i64| self.u[k.clamp(0, n as i64 - 1) as usize];
         let (p0, p1, p2, p3) = (g(i as i64 - 1), g(i as i64), g(i as i64 + 1), g(i as i64 + 2));
@@ -234,7 +236,7 @@ fn main() -> Result<()> {
     let ok: Vec<bool> = (0..n * n).map(|c| (0..looks).all(|k| { let v = pa.p[k * n * n + c]; v.is_finite() && v > 0. })).collect();
     let (mut sxy, mut sxx) = (0., 0.);
     for c in 0..n * n {
-        if !ok[c] {
+        if !ok[c] || (0..looks).any(|k| !leak[k * n * n + c].is_finite()) {
             continue;
         }
         let ym = (0..looks).map(|k| pa.p[k * n * n + c]).sum::<f64>() / looks as f64;
