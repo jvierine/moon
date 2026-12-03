@@ -208,6 +208,40 @@ fn normalise(resp: &[f64]) -> Vec<f64> {
 /// field through each cell (half_len one-cell steps each way, midpoint integration; at least a third
 /// of the path inside the patch), then the zero-mean cross profile across the local direction.
 fn traced_response(r: &[f64], n: usize, tx: &[f64], ty: &[f64], half_len: usize) -> Vec<f64> {
+    let along = traced_along(r, n, tx, ty, half_len);
+    let rows = n.div_ceil(threads());
+    let mut out = vec![f64::NAN; n * n];
+    let along = &along;
+    std::thread::scope(|s| {
+        for (c, ch) in out.chunks_mut(rows * n).enumerate() {
+            s.spawn(move || {
+                for (q, v) in ch.iter_mut().enumerate() {
+                    let cell = c * rows * n + q;
+                    let (i, j) = ((cell % n) as f64, (cell / n) as f64);
+                    let (nx, ny) = (-ty[cell], tx[cell]);
+                    let mut acc = 0.;
+                    let mut good = true;
+                    for (o, w) in [(-4., -0.5), (-3., -0.5), (-2., -0.5), (-1., 1.), (0., 1.), (1., 1.), (2., -0.5), (3., -0.5), (4., -0.5)] {
+                        let g = bil(along, n, i + o * nx, j + o * ny);
+                        if !g.is_finite() {
+                            good = false;
+                            break;
+                        }
+                        acc += w * g;
+                    }
+                    if good {
+                        *v = acc;
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Mean of r along the streamline of the tangent field through each cell (half_len one-cell steps
+/// each way, midpoint integration); NaN where less than a third of the path is inside the patch.
+fn traced_along(r: &[f64], n: usize, tx: &[f64], ty: &[f64], half_len: usize) -> Vec<f64> {
     let mut along = vec![f64::NAN; n * n];
     let rows = n.div_ceil(threads());
     std::thread::scope(|s| {
@@ -253,33 +287,7 @@ fn traced_response(r: &[f64], n: usize, tx: &[f64], ty: &[f64], half_len: usize)
             });
         }
     });
-    let mut out = vec![f64::NAN; n * n];
-    let along = &along;
-    std::thread::scope(|s| {
-        for (c, ch) in out.chunks_mut(rows * n).enumerate() {
-            s.spawn(move || {
-                for (q, v) in ch.iter_mut().enumerate() {
-                    let cell = c * rows * n + q;
-                    let (i, j) = ((cell % n) as f64, (cell / n) as f64);
-                    let (nx, ny) = (-ty[cell], tx[cell]);
-                    let mut acc = 0.;
-                    let mut good = true;
-                    for (o, w) in [(-4., -0.5), (-3., -0.5), (-2., -0.5), (-1., 1.), (0., 1.), (1., 1.), (2., -0.5), (3., -0.5), (4., -0.5)] {
-                        let g = bil(along, n, i + o * nx, j + o * ny);
-                        if !g.is_finite() {
-                            good = false;
-                            break;
-                        }
-                        acc += w * g;
-                    }
-                    if good {
-                        *v = acc;
-                    }
-                }
-            });
-        }
-    });
-    out
+    along
 }
 
 fn threads() -> usize {
@@ -365,6 +373,10 @@ fn main() -> Result<()> {
     // is scaled by least squares on the cells not flagged and subtracted from each look.
     let leak_model = take("--leak-model");
     let smooth_km: f64 = take("--smooth-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
+    // Data-driven leakage removal (needs --geometry): each look's positive deviation from the
+    // mean of the other (cleaned) looks, averaged along that look's traced streak paths over
+    // --clean-km, is taken as its leakage and subtracted (3 iterations); 0 disables.
+    let clean_km: f64 = take("--clean-km").map(|s| s.parse()).transpose()?.unwrap_or(10.);
     let passes: usize = take("--passes").map(|s| s.parse()).transpose()?.unwrap_or(2);
     let short_km: f64 = take("--short-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
     let gap_km: f64 = take("--gap-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
@@ -506,6 +518,37 @@ fn main() -> Result<()> {
         }
         println!("background leakage scale {bg_scale:.3} (smoothing {smooth_km} km)");
     }
+    let mut clean_mean: Option<Vec<f64>> = None;
+    let mut cleaned: Option<Vec<f64>> = None;
+    if let (Some(g), true) = (&geo, clean_km > 0.) {
+        let ch = ((0.5 * clean_km / d).round() as usize).max(1);
+        let tang: Vec<(Vec<f64>, Vec<f64>)> = (0..looks).map(|k| g.tangents(k, n, &east)).collect();
+        let mut yc = y.clone();
+        for it in 0..3 {
+            let mut next = yc.clone();
+            for k in 0..looks {
+                let dev: Vec<f64> = (0..nn)
+                    .map(|c| {
+                        if !ok[c] {
+                            return f64::NAN;
+                        }
+                        let o = (0..looks).filter(|&q| q != k).map(|q| yc[q * nn + c]).sum::<f64>() / (looks - 1) as f64;
+                        y[k * nn + c] - o
+                    })
+                    .collect();
+                let lk = traced_along(&dev, n, &tang[k].0, &tang[k].1, ch);
+                for c in 0..nn {
+                    let l = if lk[c].is_finite() { lk[c].max(0.) } else { 0. };
+                    next[k * nn + c] = y[k * nn + c] - l;
+                }
+            }
+            yc = next;
+            let frac: f64 = (0..looks * nn).filter(|&q| ok[q % nn]).map(|q| (y[q] - yc[q]) / y[q].max(1e-30)).sum::<f64>() / (looks * ok.iter().filter(|v| **v).count()) as f64;
+            println!("cleaning iteration {}: mean removed fraction of look power {:.3}", it + 1, frac);
+        }
+        clean_mean = Some((0..nn).map(|c| if ok[c] { (0..looks).map(|k| yc[k * nn + c]).sum::<f64>() / looks as f64 } else { f64::NAN }).collect());
+        cleaned = Some(yc);
+    }
     let mut used = vec![0u8; nn];
     let mut mean = vec![f64::NAN; nn];
     let mut masked = vec![f64::NAN; nn];
@@ -548,6 +591,30 @@ fn main() -> Result<()> {
         }
         (s2 / cnt).sqrt()
     };
+    if let Some(yc) = &cleaned {
+        let sp = |img: &[f64]| -> f64 {
+            let b = 5;
+            let (mut s2, mut cnt) = (0., 0.);
+            for jb in 0..n / b {
+                for ib in 0..n / b {
+                    let cs: Vec<usize> = (0..b * b).map(|q| (jb * b + q / b) * n + ib * b + q % b).collect();
+                    if !cs.iter().all(|&c| ok[c]) {
+                        continue;
+                    }
+                    let v: Vec<f64> = (0..looks).map(|k| cs.iter().map(|&c| img[k * nn + c]).sum::<f64>() / (b * b) as f64).collect();
+                    if v.iter().any(|x| *x <= 0.) {
+                        continue;
+                    }
+                    let v: Vec<f64> = v.iter().map(|x| 10. * x.log10()).collect();
+                    let mu = v.iter().sum::<f64>() / looks as f64;
+                    s2 += v.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / (looks - 1) as f64;
+                    cnt += 1.;
+                }
+            }
+            (s2 / cnt).sqrt()
+        };
+        println!("look-to-look spread of all looks (5 x 5 cells): {:.3} dB plain, {:.3} dB after the along-path cleaning", sp(&y), sp(yc));
+    }
     println!("look-to-look spread of kept looks (5 x 5 cells): {:.3} dB{}", spread(false), if leak_model.is_some() { format!(" -> {:.3} dB after the background subtraction", spread(true)) } else { String::new() });
     let f = hdf5::File::create(&a[2])?;
     f.new_dataset::<u8>().shape((looks, n, n)).create("streak_mask")?.write_raw(&mask)?;
@@ -559,6 +626,11 @@ fn main() -> Result<()> {
         }
     }
     save_vec(&f, "z_length_km_grow", &[z, len_km, grow as f64])?;
+    if let (Some(cm), Some(yc)) = (&clean_mean, &cleaned) {
+        f.new_dataset::<f32>().shape((1, n, n)).create("cleaned_mean")?.write_raw(&cm.iter().map(|v| *v as f32).collect::<Vec<_>>())?;
+        f.new_dataset::<f32>().shape((looks, n, n)).create("cleaned_looks")?.write_raw(&yc.iter().map(|v| *v as f32).collect::<Vec<_>>())?;
+        save_vec(&f, "clean_km", &[clean_km])?;
+    }
     if leak_model.is_some() {
         save_vec(&f, "background_scale_smoothing_km", &[bg_scale, smooth_km])?;
         f.new_dataset::<f32>().shape((looks, n, n)).create("background_leakage")?.write_raw(&bg.iter().map(|v| *v as f32).collect::<Vec<_>>())?;
@@ -567,6 +639,9 @@ fn main() -> Result<()> {
     if let Some(p) = png {
         render(&format!("{p}-before.png"), &plain, &east, None)?;
         render(&format!("{p}-after.png"), &masked, &east, Some(&plain))?;
+        if let Some(cm) = &clean_mean {
+            render(&format!("{p}-clean.png"), cm, &east, Some(&plain))?;
+        }
         if leak_model.is_some() {
             render(&format!("{p}-after-bg.png"), &mean, &east, Some(&plain))?;
             let bgm: Vec<f64> = (0..nn).map(|c| if ok[c] { (0..looks).map(|k| bg[k * nn + c]).sum::<f64>() / looks as f64 + 1e-12 } else { f64::NAN }).collect();
