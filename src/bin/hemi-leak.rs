@@ -8,9 +8,12 @@
 //! In a look, the echo at surface point x arrives with the same delay and Doppler as the echo of
 //! its mirror point m(t) = x - 2 (x . w) w, the reflection across the Doppler-equator plane (w the
 //! unit apparent rotation axis u x du/dt at time t). As w turns during the look, m(t) moves, so a
-//! bright mirror feature is smeared into a line traced by its reflection. The focused look power at
-//! x therefore holds, besides the reflectivity of x, the Hann-weighted time average over the look
-//! of the reflectivity at m(t):  L_k(x) = sum_j h_j s(m_kj(x)) / sum_j h_j.
+//! bright mirror feature is smeared into a line traced by its reflection. A mirror feature adds to
+//! the focused power at x coherently only while m(t) stays within one resolution cell, so its
+//! contribution grows with the square of that dwell time, which is inversely proportional to the
+//! speed v of m(t):  L_k(x) = sum_j h_j^2 s(m_kj(x)) dt / max(v_kj, v_min)  (up to a constant,
+//! absorbed by the fitted scale; v_min = 0.125 km over the look length caps it at the Doppler
+//! equator, where the mirror point stands still).
 //! s is read from MIRROR_MAP_H5 (a mosaic power_db raster without the area correction, the same
 //! normalisation as the patches; the incidence of x and m(t) is the same since their delay is).
 //! The mirror map holds the plain look mean there, so the model is first order.
@@ -211,6 +214,8 @@ fn main() -> Result<()> {
     for (k, &(t0, t1)) in pa.times.iter().enumerate() {
         let ts: Vec<(V, f64)> = samples(t0, t1, m).into_iter().map(|(t, h)| (view.axis(t), h)).collect();
         let hs: f64 = ts.iter().map(|x| x.1).sum();
+        // Floor on the mirror-point motion per sample: one 125 m cell over the whole look.
+        let vmin = 0.125 / m as f64;
         let rows = n.div_ceil(threads);
         let (pa, map, ts) = (&pa, &map, &ts);
         std::thread::scope(|s| {
@@ -221,9 +226,17 @@ fn main() -> Result<()> {
                         for (i, v) in row.iter_mut().enumerate() {
                             let q = pa.point(i, j);
                             let mut acc = 0.;
+                            let mut prev: Option<V> = None;
                             for &(w, h) in ts {
-                                let (lo, la) = lonlat(reflect(q, w));
-                                acc += h * map.at(lo, la);
+                                let mq = reflect(q, w);
+                                // Speed of the mirror point (km per sample step).
+                                let step = prev.map_or(f64::NAN, |p| R * dot([0, 1, 2].map(|k| mq[k] - p[k]), [0, 1, 2].map(|k| mq[k] - p[k])).sqrt());
+                                prev = Some(mq);
+                                if !step.is_finite() {
+                                    continue;
+                                }
+                                let (lo, la) = lonlat(mq);
+                                acc += h * h * map.at(lo, la) / step.max(vmin);
                             }
                             *v = acc / hs;
                         }
@@ -248,6 +261,25 @@ fn main() -> Result<()> {
         }
     }
     let scale = if sxx > 0. { sxy / sxx } else { 0. };
+    // Per-look correlation of the observed and modelled deviations from the look mean.
+    let corr_k: Vec<f64> = (0..looks)
+        .map(|k| {
+            let (mut xy, mut xx, mut yy) = (0., 0., 0.);
+            for c in 0..n * n {
+                if !ok[c] || (0..looks).any(|q| !leak[q * n * n + c].is_finite()) {
+                    continue;
+                }
+                let ym = (0..looks).map(|q| pa.p[q * n * n + c]).sum::<f64>() / looks as f64;
+                let lm = (0..looks).map(|q| leak[q * n * n + c]).sum::<f64>() / looks as f64;
+                let (dy, dl) = (pa.p[k * n * n + c] - ym, leak[k * n * n + c] - lm);
+                xy += dy * dl;
+                xx += dl * dl;
+                yy += dy * dy;
+            }
+            xy / (xx * yy).sqrt()
+        })
+        .collect();
+    println!("correlation of observed and modelled look deviations per look: {}", corr_k.iter().map(|v| format!("{v:+.3}")).collect::<Vec<_>>().join(" "));
     let means: Vec<f64> = (0..looks)
         .map(|k| {
             let v: Vec<f64> = (0..n * n).filter(|&c| ok[c]).map(|c| pa.p[k * n * n + c]).collect();
