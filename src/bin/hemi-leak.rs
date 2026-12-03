@@ -17,6 +17,9 @@
 //! s is read from MIRROR_MAP_H5 (a mosaic power_db raster without the area correction, the same
 //! normalisation as the patches; the incidence of x and m(t) is the same since their delay is).
 //! The mirror map holds the plain look mean there, so the model is first order.
+//! Terrain: moving along w keeps delay and Doppler fixed, so with LOLA heights (LOLA_DEM_DIR set)
+//! the cell is placed on the LOLA surface and its mirror point is where the line through the
+//! reflection along w meets the LOLA surface (two iterations); without it, both lie on a sphere.
 //! The leakage scale a is fitted by least squares from the look-to-look differences, where the
 //! surface term cancels: y_k - ybar = a (L_k - Lbar). Each look is then corrected, y_k - a L_k
 //! (floored at 1 percent of the look mean), and the corrected looks are averaged. Reports the mean
@@ -24,7 +27,8 @@
 //! corrected looks in the patch layout, the leakage model, the fitted scale and the spreads.
 //! --png writes PREFIX-before.png, PREFIX-model.png and PREFIX-after.png (look means).
 use anyhow::{ensure, Result};
-use lunar_sar::*;
+use lunar_sar::{terrain::Terrain, *};
+use std::path::Path;
 
 #[path = "patch_support/frame.rs"]
 #[allow(dead_code)]
@@ -133,8 +137,29 @@ fn reflect(q: V, w: V) -> V {
     [0, 1, 2].map(|k| q[k] - 2. * d * w[k])
 }
 
+/// The surface point with the delay and Doppler of x in the look whose plane normal is w.
+fn mirror_on(x: V, w: V, terrain: Option<&Terrain>) -> V {
+    let m = reflect(x, w);
+    let Some(t) = terrain else { return m };
+    let c = dot(m, w);
+    let mm = dot(m, m);
+    let mut p = m;
+    for _ in 0..2 {
+        let r = dot(t.point(p), t.point(p)).sqrt();
+        let disc = c * c - mm + r * r;
+        if disc < 0. {
+            return m;
+        }
+        let (s1, s2) = (-c + disc.sqrt(), -c - disc.sqrt());
+        let s = if s1.abs() < s2.abs() { s1 } else { s2 };
+        p = [0, 1, 2].map(|k| m[k] + s * w[k]);
+    }
+    p
+}
+
 fn lonlat(q: V) -> (f64, f64) {
-    (q[1].atan2(q[0]).to_degrees(), q[2].clamp(-1., 1.).asin().to_degrees())
+    let r = dot(q, q).sqrt();
+    (q[1].atan2(q[0]).to_degrees(), (q[2] / r).clamp(-1., 1.).asin().to_degrees())
 }
 
 struct Raster {
@@ -181,6 +206,7 @@ fn main() -> Result<()> {
     let m: usize = take("--samples").map(|s| s.parse()).transpose()?.unwrap_or(600);
     let png = take("--png");
     let bounds = a.iter().any(|v| v == "--bounds");
+    a.retain(|v| v != "--directions");
     a.retain(|v| v != "--bounds");
     let epoch = chrono::DateTime::parse_from_rfc3339(EPOCH)?.timestamp_micros() as f64 * 1e-6;
     ensure!(a.len() >= 3, "usage: hemi-leak SECTOR_STATES_H5 PATCH_H5 (--bounds | MIRROR_MAP_H5 OUT_H5) [--samples N] [--png PREFIX]");
@@ -206,8 +232,29 @@ fn main() -> Result<()> {
         println!("{:.2} {:.2} {:.2} {:.2}", lo0 - 0.5, lo1 + 0.5, (la0 - 0.5).max(-90.), (la1 + 0.5).min(90.));
         return Ok(());
     }
+    if a.len() == 3 && a.iter().any(|v| v == "--directions") || std::env::args().any(|v| v == "--directions") {
+        // Predicted streak direction at the patch centre: the path of the reflection of the
+        // centre's mirror point (fixed at the look mid-time) as the plane turns.
+        for (k, &(t0, t1)) in pa.times.iter().enumerate() {
+            let tm = 0.5 * (t0 + t1);
+            let c = pa.point(n / 2, n / 2);
+            let p = reflect(c, view.axis(tm));
+            let (a1, b1) = (reflect(p, view.axis(tm - 60.)), reflect(p, view.axis(tm + 60.)));
+            let d = [0, 1, 2].map(|q| b1[q] - a1[q]);
+            let (de, dn) = (dot(d, pa.eb), dot(d, pa.nb));
+            let ang = dn.atan2(de).to_degrees();
+            println!("look {}: streak direction {:.1} deg from east (mod 180: {:.1}); mirror point lon {:.2} lat {:.2}; speed {:.3} km/min", k + 1, ang, ang.rem_euclid(180.), lonlat(p).0, lonlat(p).1, R * dot(d, d).sqrt() / 2.);
+        }
+        return Ok(());
+    }
     ensure!(a.len() == 5, "need MIRROR_MAP_H5 OUT_H5");
     let map = Raster::open(&a[3])?;
+    let terrain = match std::env::var_os("LOLA_DEM_DIR") {
+        Some(d) => Some(Terrain::open(Path::new(&d))?),
+        None => None,
+    };
+    println!("terrain: {}", if terrain.is_some() { "LOLA" } else { "sphere" });
+    let terrain = terrain.as_ref();
     // Leakage model per look, parallel over rows.
     let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8);
     let mut leak = vec![0f64; looks * n * n];
@@ -224,11 +271,15 @@ fn main() -> Result<()> {
                     for (jj, row) in chunk.chunks_mut(n).enumerate() {
                         let j = c * rows + jj;
                         for (i, v) in row.iter_mut().enumerate() {
-                            let q = pa.point(i, j);
+                            let q0 = pa.point(i, j);
+                            let q = match terrain {
+                                Some(t) => t.point(q0.map(|v| R * v)),
+                                None => q0.map(|v| R * v),
+                            };
                             let mut acc = 0.;
                             let mut prev: Option<V> = None;
                             for &(w, h) in ts {
-                                let mq = reflect(q, w);
+                                let mq = mirror_on(q, w, terrain).map(|v| v / R);
                                 // Speed of the mirror point (km per sample step).
                                 let step = prev.map_or(f64::NAN, |p| R * dot([0, 1, 2].map(|k| mq[k] - p[k]), [0, 1, 2].map(|k| mq[k] - p[k])).sqrt());
                                 prev = Some(mq);
