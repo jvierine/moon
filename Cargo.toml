@@ -273,3 +273,6 @@ name = "echo-profile"
 
 [[bin]]
 name = "streak-energy"
+
+[[bin]]
+name = "look-maps"
