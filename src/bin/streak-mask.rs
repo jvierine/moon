@@ -736,7 +736,7 @@ fn main() -> Result<()> {
             render(&format!("{p}-clean.png"), cm, &east, Some(&plain))?;
         }
         if let Some(wm) = &weighted_mean {
-            render(&format!("{p}-weighted.png"), wm, &east, Some(&plain))?;
+            render(&format!("{p}-weighted.png"), wm, &east, None)?;
         }
         if leak_model.is_some() {
             render(&format!("{p}-after-bg.png"), &mean, &east, Some(&plain))?;
