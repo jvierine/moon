@@ -429,7 +429,7 @@ fn main() -> Result<()> {
         let gl = gds.read_raw::<f32>()?;
         let glr = read_vec(&gh, "lon_range_deg")?;
         let gppd = read_vec(&gh, "pixels_per_degree")?[0];
-        let mut removed = 0.;
+        let (mut removed, mut total) = (0., 0.);
         for k in 0..looks {
             let (t0, t1) = g.patch.times[k];
             let tm = 0.5 * (t0 + t1);
@@ -455,12 +455,12 @@ fn main() -> Result<()> {
                 let lp = l / (1e6 * dot(q, w).abs());
                 y[k * nn + c] -= lp;
                 if ok[c] {
-                    removed += lp / y0[k * nn + c];
+                    removed += lp;
+                    total += y0[k * nn + c];
                 }
             }
         }
-        let okn = ok.iter().filter(|v| **v).count() as f64;
-        println!("global diffuse leakage removed: mean {:.3} of the look power; {:.1} % of look-cells within {global_cut} km of their Doppler equator", removed / (looks as f64 * okn), 100. * cut.iter().sum::<f64>() / (looks * nn) as f64);
+        println!("global diffuse leakage removed: {:.3} of the total look power; {:.1} % of look-cells within {global_cut} km of their Doppler equator", removed / total, 100. * cut.iter().sum::<f64>() / (looks * nn) as f64);
     }
     let mut mask = vec![0u8; looks * nn];
     for pass in 0..passes {
