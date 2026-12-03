@@ -151,6 +151,7 @@ fn main() -> Result<()> {
     let iters: usize = take("--iters").map(|s| s.parse()).transpose()?.unwrap_or(40);
     let mu: f64 = take("--mu").map(|s| s.parse()).transpose()?.unwrap_or(1e-3);
     let png = take("--png");
+    let clip: f64 = take("--clip").map(|s| s.parse()).transpose()?.unwrap_or(2.);
     // --synthetic NOISE: replace the data by F_k s_true times (1 + NOISE g), s_true = 0.6 x the look
     // mean, g Gaussian, to validate the inversion; reports the reflectivity error.
     let synthetic: Option<f64> = take("--synthetic").map(|s| s.parse()).transpose()?;
@@ -330,7 +331,42 @@ fn main() -> Result<()> {
         let e0: f64 = data.iter().map(|&g| ((plain[g] - st[g]) / st[g]).powi(2)).sum::<f64>() / nd as f64;
         println!("synthetic: relative reflectivity error rms {:.3} (look mean without leakage model: {:.3})", e.sqrt(), e0.sqrt());
     }
+    let mask_d: Vec<f64> = {
+        let mut v = vec![0f64; cells];
+        for &g in &data {
+            v[g] = 1.;
+        }
+        v
+    };
     let leaks: Vec<Vec<f64>> = (0..looks).map(|k| op.leak(k, &s)).collect();
+    // Diffuse part: the reflectivity clipped at --clip times its local 9 x 9 mean, so compact
+    // bright features (whose leakage is a sharp streak, too narrow for this grid) are left out.
+    let s_diffuse: Vec<f64> = {
+        let h = 4i64;
+        let mut out = vec![0f64; cells];
+        for &g in &data {
+            let (i, j) = ((g % gx) as i64, (g / gx) as i64);
+            let (mut a, mut b) = (0f64, 0f64);
+            for dj in -h..=h {
+                for di in -h..=h {
+                    let (ii, jj) = (i + di, j + dj);
+                    if ii < 0 || jj < 0 || ii >= gx as i64 || jj >= gy as i64 {
+                        continue;
+                    }
+                    let q = jj as usize * gx + ii as usize;
+                    if mask_d[q] > 0. {
+                        a += s[q].max(0.);
+                        b += 1.;
+                    }
+                }
+            }
+            out[g] = s[g].max(0.).min(clip * a / b.max(1.));
+        }
+        out
+    };
+    let leaks_d: Vec<Vec<f64>> = (0..looks).map(|k| op.leak(k, &s_diffuse)).collect();
+    let fd: f64 = (0..nd).map(|c| (0..looks).map(|k| leaks_d[k][c]).sum::<f64>() / looks as f64 / ybar[c]).sum::<f64>() / nd as f64;
+    println!("diffuse leakage (reflectivity clipped at {clip} x its 9 x 9 mean): mean fraction {fd:.3} of the look power");
     let frac_leak: f64 = (0..nd).map(|c| (0..looks).map(|k| leaks[k][c]).sum::<f64>() / looks as f64 / ybar[c]).sum::<f64>() / nd as f64;
     println!("mean leakage fraction of the look power {:.3}; {:.2} % of cells with negative reflectivity", frac_leak, 100. * neg);
     let f = hdf5::File::create(&a[3])?;
@@ -343,6 +379,13 @@ fn main() -> Result<()> {
         }
     }
     f.new_dataset::<f32>().shape((looks, gy, gx)).create("leakage")?.write_raw(&lg)?;
+    let mut ld = vec![f32::NAN; looks * cells];
+    for k in 0..looks {
+        for (c, &g) in data.iter().enumerate() {
+            ld[k * cells + g] = leaks_d[k][c] as f32;
+        }
+    }
+    f.new_dataset::<f32>().shape((looks, gy, gx)).create("leakage_diffuse")?.write_raw(&ld)?;
     save_vec(&f, "lon_range_deg", &lr)?;
     save_vec(&f, "lat_range_deg", &[-90., 90.])?;
     save_vec(&f, "pixels_per_degree", &[ppd])?;

@@ -386,6 +386,7 @@ fn main() -> Result<()> {
     // (3 iterations). Looks are down-weighted, never subtracted or dropped.
     let kappa: f64 = take("--kappa").map(|s| s.parse()).transpose()?.unwrap_or(2.);
     let global_leak = take("--global-leak");
+    let global_dataset = take("--global-dataset").unwrap_or_else(|| "leakage".into());
     let global_cut: f64 = take("--global-cut-km").map(|s| s.parse()).transpose()?.unwrap_or(100.);
     let passes: usize = take("--passes").map(|s| s.parse()).transpose()?.unwrap_or(2);
     let short_km: f64 = take("--short-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
@@ -423,7 +424,7 @@ fn main() -> Result<()> {
     if let Some(path) = &global_leak {
         let g = geo.as_ref().ok_or_else(|| anyhow::anyhow!("--global-leak needs --geometry"))?;
         let gh = hdf5::File::open(path)?;
-        let gds = gh.dataset("leakage")?;
+        let gds = gh.dataset(&global_dataset)?;
         let (gk, gy, gx) = (gds.shape()[0], gds.shape()[1], gds.shape()[2]);
         ensure!(gk == looks, "global leakage has {gk} looks");
         let gl = gds.read_raw::<f32>()?;
