@@ -260,3 +260,6 @@ name = "streak-offset"
 [[bin]]
 name = "streak-mask"
 required-features = ["plot"]
+
+[[bin]]
+name = "bright-points"
