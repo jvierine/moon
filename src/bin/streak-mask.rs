@@ -356,6 +356,9 @@ fn response(r: &[f64], n: usize, th: f64, half_len: usize) -> Vec<f64> {
 
 fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
+    // --bg-fixed: use the model's own scale (e.g. hemi-leak --scale from simulation), no fit.
+    let bg_fixed = a.iter().any(|v| v == "--bg-fixed");
+    a.retain(|v| v != "--bg-fixed");
     let mut take = |flag: &str| a.iter().position(|v| v == flag).map(|i| a.drain(i..i + 2).nth(1).unwrap());
     let z: f64 = take("--z").map(|s| s.parse()).transpose()?.unwrap_or(4.);
     let len_km: f64 = take("--length-km").map(|s| s.parse()).transpose()?.unwrap_or(30.);
@@ -517,7 +520,7 @@ fn main() -> Result<()> {
                 sxx += dl * dl / (yb * yb);
             }
         }
-        bg_scale = if sxx > 0. { sxy / sxx } else { 0. };
+        bg_scale = if bg_fixed { 1. } else if sxx > 0. { sxy / sxx } else { 0. };
         for v in bg.iter_mut() {
             *v = if v.is_finite() { *v * bg_scale } else { 0. };
         }

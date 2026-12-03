@@ -52,6 +52,7 @@ fn main() -> Result<()> {
     // point scatterer: per look and time sample, the surface point with the scatterer's delay and
     // Doppler, x(t) = mirror of p across the plane at t (on the terrain), with its Hann^2 weight.
     let delta = take("--delta");
+    let fixed_scale: Option<f64> = take("--scale").map(|s| s.parse()).transpose()?;
     let phase = take("--phase");
     let phase_sign: f64 = take("--phase-sign").map(|s| s.parse()).transpose()?.unwrap_or(1.);
     let phase_smooth: f64 = take("--phase-smooth").map(|s| s.parse()).transpose()?.unwrap_or(900.);
@@ -253,7 +254,12 @@ fn main() -> Result<()> {
             sxx += dl * dl;
         }
     }
-    let scale = if sxx > 0. { sxy / sxx } else { 0. };
+    let fitted = if sxx > 0. { sxy / sxx } else { 0. };
+    // --scale fixes the leakage gain (e.g. from a point-scatterer simulation) instead of fitting it.
+    let scale = fixed_scale.unwrap_or(fitted);
+    if fixed_scale.is_some() {
+        println!("leakage gain fixed at {scale:.3} (least-squares fit would give {fitted:.3})");
+    }
     // Per-look correlation of the observed and modelled deviations from the look mean.
     let corr_k: Vec<f64> = (0..looks)
         .map(|k| {
