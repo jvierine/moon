@@ -57,10 +57,8 @@ struct Globe {
     free: Vec<i32>,
     frame: u64,
     ind_dirty: bool,
-    /// View orientation: body-fixed screen-right, screen-up and towards-viewer unit vectors.
-    /// Kept as a rotation (not a centre longitude/latitude), so dragging and zooming behave the
-    /// same everywhere, including at the poles.
-    view: [[f64; 3]; 3],
+    lon0: f64,
+    lat0: f64,
     scale: f64,
     grid: bool,
     lut: WebGlTexture,
@@ -164,46 +162,14 @@ impl Globe {
         (self.canvas.width() as f64, self.canvas.height() as f64)
     }
 
-    /// Body-fixed screen-right, screen-up and towards-viewer unit vectors.
+    /// Body-fixed east, north and up unit vectors at the view centre.
     fn basis(&self) -> [[f64; 3]; 3] {
-        self.view
-    }
-
-    /// North-up orientation centred on (lon, lat), radians.
-    fn north_up(lo: f64, la: f64) -> [[f64; 3]; 3] {
+        let (lo, la) = (self.lon0, self.lat0);
         [
             [-lo.sin(), lo.cos(), 0.],
             [-la.sin() * lo.cos(), -la.sin() * lo.sin(), la.cos()],
             [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()],
         ]
-    }
-
-    /// Move the view centre by small angles a (towards screen right) and b (towards screen up),
-    /// radians, by rotating the view; the axes are re-orthonormalised.
-    fn turn(&mut self, a: f64, b: f64) {
-        let [e, n, u] = self.view;
-        let comb = |p: [f64; 3], cp: f64, q: [f64; 3], cq: f64| [0, 1, 2].map(|k| cp * p[k] + cq * q[k]);
-        // Horizontal: rotate in the (e, u) plane.
-        let (ca, sa) = (a.cos(), a.sin());
-        let u = comb(u, ca, e, sa);
-        // Vertical: rotate in the (n, u) plane.
-        let (cb, sb) = (b.cos(), b.sin());
-        let (n, u) = (comb(n, cb, u, -sb), comb(u, cb, n, sb));
-        let norm = |v: [f64; 3]| {
-            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            v.map(|x| x / l)
-        };
-        let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
-        let u = norm(u);
-        let n = norm(comb(n, 1., u, -dot(n, u)));
-        let e = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
-        self.view = [e, n, u];
-    }
-
-    /// Longitude and latitude of the view centre, radians.
-    fn centre(&self) -> (f64, f64) {
-        let u = self.view[2];
-        (u[1].atan2(u[0]), u[2].clamp(-1., 1.).asin())
     }
 
     /// Longitude and latitude (degrees) under a device pixel (origin top-left), if on the Moon.
@@ -253,7 +219,7 @@ impl Globe {
                 set.insert(self.tile_of(l, lon, lat));
             }
         }
-        let (clon, clat) = { let (lo, la) = self.centre(); (lo.to_degrees(), la.to_degrees()) };
+        let (clon, clat) = (self.lon0.to_degrees(), self.lat0.to_degrees());
         let mut v: Vec<Key> = set.into_iter().collect();
         v.sort_by(|a, b| {
             let d = |k: &Key| {
@@ -360,7 +326,8 @@ impl Globe {
         let s0 = self.scale;
         let s1 = (s0 * factor).clamp(0.2 * w.min(h), 2.0e5);
         let k = 1. / s0 - 1. / s1;
-        self.turn(ox * k, -oy * k);
+        self.lon0 += ox * k / self.lat0.cos().max(0.05);
+        self.lat0 = (self.lat0 - oy * k).clamp(-89.99f64.to_radians(), 89.99f64.to_radians());
         self.scale = s1;
     }
 
@@ -422,7 +389,8 @@ impl Globe {
     }
 
     fn rotate_by(&mut self, dx: f64, dy: f64) {
-        self.turn(-dx / self.scale, dy / self.scale);
+        self.lon0 -= dx / self.scale / self.lat0.cos().max(0.05);
+        self.lat0 = (self.lat0 + dy / self.scale).clamp(-89.99f64.to_radians(), 89.99f64.to_radians());
     }
 
     fn draw(&mut self) {
@@ -580,7 +548,8 @@ impl Handle {
     pub fn go_to(&self, lon_deg: f64, lat_deg: f64, half_km: f64) {
         let mut g = self.0.borrow_mut();
         let (w, h) = g.size();
-        g.view = Globe::north_up(lon_deg.to_radians(), lat_deg.clamp(-89.99, 89.99).to_radians());
+        g.lon0 = lon_deg.to_radians();
+        g.lat0 = lat_deg.clamp(-89.99, 89.99).to_radians();
         g.scale = 0.5 * w.min(h) * 1737.4 / half_km.max(1.);
     }
 }
@@ -691,7 +660,8 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         free: (0..LAYERS).rev().collect(),
         frame: 0,
         ind_dirty: true,
-        view: Globe::north_up(3.7f64.to_radians(), (-3.8f64).to_radians()),
+        lon0: 3.7f64.to_radians(),
+        lat0: (-3.8f64).to_radians(),
         scale: 400.,
         grid: true,
         lut: gl_lut,
