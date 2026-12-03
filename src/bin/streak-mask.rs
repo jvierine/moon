@@ -377,6 +377,11 @@ fn main() -> Result<()> {
     // mean of the other (cleaned) looks, averaged along that look's traced streak paths over
     // --clean-km, is taken as its leakage and subtracted (3 iterations); 0 disables.
     let clean_km: f64 = take("--clean-km").map(|s| s.parse()).transpose()?.unwrap_or(10.);
+    // Leakage-weighted mean (needs --geometry): each look's relative excess over the weighted mean
+    // of the other looks, averaged along that look's traced paths over --clean-km, sets its weight
+    // w = 1 / (1 + (excess / (kappa sigma))^2), sigma the noise scale of the along-path average
+    // (3 iterations). Looks are down-weighted, never subtracted or dropped.
+    let kappa: f64 = take("--kappa").map(|s| s.parse()).transpose()?.unwrap_or(2.);
     let passes: usize = take("--passes").map(|s| s.parse()).transpose()?.unwrap_or(2);
     let short_km: f64 = take("--short-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
     let gap_km: f64 = take("--gap-km").map(|s| s.parse()).transpose()?.unwrap_or(1.);
@@ -519,6 +524,7 @@ fn main() -> Result<()> {
         println!("background leakage scale {bg_scale:.3} (smoothing {smooth_km} km)");
     }
     let mut clean_mean: Option<Vec<f64>> = None;
+    let mut weighted_mean: Option<Vec<f64>> = None;
     let mut cleaned: Option<Vec<f64>> = None;
     if let (Some(g), true) = (&geo, clean_km > 0.) {
         let ch = ((0.5 * clean_km / d).round() as usize).max(1);
@@ -546,6 +552,36 @@ fn main() -> Result<()> {
             let frac: f64 = (0..looks * nn).filter(|&q| ok[q % nn]).map(|q| (y[q] - yc[q]) / y[q].max(1e-30)).sum::<f64>() / (looks * ok.iter().filter(|v| **v).count()) as f64;
             println!("cleaning iteration {}: mean removed fraction of look power {:.3}", it + 1, frac);
         }
+        // Leakage-weighted mean.
+        let mut w = vec![1f64; looks * nn];
+        for it in 0..3 {
+            let mut next = w.clone();
+            for k in 0..looks {
+                let rel: Vec<f64> = (0..nn)
+                    .map(|c| {
+                        if !ok[c] {
+                            return f64::NAN;
+                        }
+                        let (mut a, mut b) = (0., 0.);
+                        for q in (0..looks).filter(|&q| q != k) {
+                            a += w[q * nn + c] * y[q * nn + c];
+                            b += w[q * nn + c];
+                        }
+                        y[k * nn + c] / (a / b) - 1.
+                    })
+                    .collect();
+                let lk = traced_along(&rel, n, &tang[k].0, &tang[k].1, ch);
+                let z = normalise(&lk);
+                for c in 0..nn {
+                    let e = if z[c].is_finite() { z[c].max(0.) } else { 0. };
+                    next[k * nn + c] = 1. / (1. + (e / kappa).powi(2));
+                }
+            }
+            w = next;
+            let low = w.iter().enumerate().filter(|(q, v)| ok[q % nn] && **v < 0.5).count() as f64 / (looks * ok.iter().filter(|v| **v).count()) as f64;
+            println!("weighting iteration {}: {:.2} % of look-cells below half weight", it + 1, 100. * low);
+        }
+        weighted_mean = Some((0..nn).map(|c| if ok[c] { let (a, b) = (0..looks).fold((0., 0.), |(a, b), k| (a + w[k * nn + c] * y[k * nn + c], b + w[k * nn + c])); a / b } else { f64::NAN }).collect());
         clean_mean = Some((0..nn).map(|c| if ok[c] { (0..looks).map(|k| yc[k * nn + c]).sum::<f64>() / looks as f64 } else { f64::NAN }).collect());
         cleaned = Some(yc);
     }
@@ -630,6 +666,10 @@ fn main() -> Result<()> {
         f.new_dataset::<f32>().shape((1, n, n)).create("cleaned_mean")?.write_raw(&cm.iter().map(|v| *v as f32).collect::<Vec<_>>())?;
         f.new_dataset::<f32>().shape((looks, n, n)).create("cleaned_looks")?.write_raw(&yc.iter().map(|v| *v as f32).collect::<Vec<_>>())?;
         save_vec(&f, "clean_km", &[clean_km])?;
+        if let Some(wm) = &weighted_mean {
+            f.new_dataset::<f32>().shape((1, n, n)).create("leakage_weighted_mean")?.write_raw(&wm.iter().map(|v| *v as f32).collect::<Vec<_>>())?;
+            save_vec(&f, "kappa", &[kappa])?;
+        }
     }
     if leak_model.is_some() {
         save_vec(&f, "background_scale_smoothing_km", &[bg_scale, smooth_km])?;
@@ -641,6 +681,9 @@ fn main() -> Result<()> {
         render(&format!("{p}-after.png"), &masked, &east, Some(&plain))?;
         if let Some(cm) = &clean_mean {
             render(&format!("{p}-clean.png"), cm, &east, Some(&plain))?;
+        }
+        if let Some(wm) = &weighted_mean {
+            render(&format!("{p}-weighted.png"), wm, &east, Some(&plain))?;
         }
         if leak_model.is_some() {
             render(&format!("{p}-after-bg.png"), &mean, &east, Some(&plain))?;
