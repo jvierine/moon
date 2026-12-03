@@ -300,7 +300,7 @@ fn main() -> Result<()> {
         Some(d) => Some(Terrain::open(Path::new(&d))?),
         None => None,
     };
-    println!("terrain: {}", if terrain.is_some() { "LOLA" } else { "sphere" });
+    println!("terrain: {}", terrain.as_ref().map_or("sphere".to_string(), |t| format!("LOLA, {} pixels per degree", t.pixels_per_degree())));
     let terrain = terrain.as_ref();
 
     // Mirror grid over the swept box.
