@@ -8,10 +8,18 @@
 //! the patch centre on the 1737.4 km sphere. Writes look_power (looks x ny x nx, linear, NaN
 //! where empty), weight (looks x ny x nx), lon_range_deg, lat_range_deg, pixels_per_degree and
 //! utc_look_start_end_s of the first patch.
+//! --geometry SECTOR_STATES_H5 --min-sep KM leaves out a look's cells closer than KM to that look's
+//! Doppler equator (at the look mid-time), where the delay-Doppler map folds and each image cell
+//! collects power from a strip of surface that widens as 1 / |q . w|. With --geometry every look
+//! cell is also multiplied by the area density 1e6 |q . (u x du/dt)| (s^-1), so the maps are
+//! backscatter up to one constant: the power of a distributed target is proportional to the
+//! resolution-cell area, and that area is the same at a point and its mirror.
 use anyhow::{ensure, Result};
 use lunar_sar::*;
 
-const R: f64 = 1737.4;
+#[path = "hemi_support/geom.rs"]
+mod geom;
+use geom::{cross, dot, View, EPOCH, R};
 
 fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
@@ -20,6 +28,11 @@ fn main() -> Result<()> {
     };
     let ppd = take("--ppd", 1).map(|v| v[0]).unwrap_or(8.);
     let lr = take("--lon-range", 2).unwrap_or(vec![-100., 100.]);
+    let min_sep = take("--min-sep", 1).map(|v| v[0]);
+    let geometry = a.iter().position(|v| v == "--geometry").map(|i| a.drain(i..i + 2).nth(1).unwrap());
+    ensure!(min_sep.is_none() || geometry.is_some(), "--min-sep needs --geometry");
+    let view = geometry.as_deref().map(View::open).transpose()?;
+    let epoch = chrono::DateTime::parse_from_rfc3339(EPOCH)?.timestamp_micros() as f64 * 1e-6;
     ensure!(a.len() == 3, "usage: look-maps PATCH_DIR OUT_H5 [--ppd P] [--lon-range L0 L1]");
     let (nx, ny) = (((lr[1] - lr[0]) * ppd).round() as usize, (180. * ppd).round() as usize);
     let mut files: Vec<_> = std::fs::read_dir(&a[1])?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("patch-") && n.to_string_lossy().ends_with(".h5"))).collect();
@@ -35,6 +48,18 @@ fn main() -> Result<()> {
         };
         let ds = h.dataset("normalized_look_power")?;
         let (lk, n) = (ds.shape()[0], ds.shape()[1]);
+        // Per look: apparent rotation u x du/dt (per second) at the look mid-time.
+        let axes: Vec<[f64; 3]> = match &view {
+            Some(v) => read_vec(&h, "utc_look_start_end_s")?
+                .chunks_exact(2)
+                .map(|w| {
+                    let t = 0.5 * (w[0] + w[1]) - epoch;
+                    let (a, b, u) = (v.at(t - 1.), v.at(t + 1.), v.at(t));
+                    cross(u, [0, 1, 2].map(|k| (b[k] - a[k]) / 2.))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         if looks == 0 {
             looks = lk;
             sum = vec![0.; looks * nx * ny];
@@ -68,7 +93,18 @@ fn main() -> Result<()> {
                 let g = iy as usize * nx + ix as usize;
                 let w = ((hp * x).cos() * (hp * y).cos()).powi(2);
                 for k in 0..looks {
-                    let v = p[k * n * n + j * n + i];
+                    // Area density: power of a distributed target is proportional to the
+                    // resolution-cell area, which scales as 1 / |q . (u x du/dt)| (the mosaic's
+                    // correction; one global constant). Applied with --geometry.
+                    let mut dens = 1.;
+                    if let Some(w) = axes.get(k) {
+                        let qw = dot(u, *w).abs();
+                        if min_sep.is_some_and(|d| R * qw / dot(*w, *w).sqrt() < d) {
+                            continue;
+                        }
+                        dens = 1e6 * qw;
+                    }
+                    let v = dens * p[k * n * n + j * n + i];
                     if v.is_finite() && v > 0. {
                         sum[k * nx * ny + g] += w * v;
                         wts[k * nx * ny + g] += w;
@@ -88,7 +124,8 @@ fn main() -> Result<()> {
     save_vec(&f, "lat_range_deg", &[-90., 90.])?;
     save_vec(&f, "pixels_per_degree", &[ppd])?;
     save_vec(&f, "utc_look_start_end_s", &times)?;
-    text(&f, "method", "Per-look linear-power weighted mean of all 125 m patch cells in each grid cell (patch taper cos^2 cos^2), normalized_look_power units without area correction.")?;
+    text(&f, "method", "Per-look linear-power weighted mean of all 125 m patch cells in each grid cell (patch taper cos^2 cos^2), normalized_look_power units, times the area density 1e6 |q . (u x du/dt)| per look when a geometry is given.")?;
+    save_vec(&f, "min_sep_km", &[min_sep.unwrap_or(0.)])?;
     println!("{} patches, {looks} looks, grid {nx} x {ny} at {ppd} per degree", files.len());
     Ok(())
 }
