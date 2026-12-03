@@ -1,7 +1,12 @@
 //! Detect bright opposite-hemisphere streaks in individual looks with an oriented matched filter
 //! and leave the affected look-cells out of the look average.
 //!
-//! streak-mask PATCH_H5 OUT_H5 [--z 4] [--length-km 2.5] [--grow 2] [--png PREFIX]
+//! streak-mask PATCH_H5 OUT_H5 [--geometry SECTOR_STATES_H5] [--z 4] [--length-km 30] [--grow 2] [--png PREFIX]
+//! With --geometry (and LOLA_DEM_DIR), the line detectors follow each look's predicted streak path
+//! on the terrain (see Geo below), so streaks that bend at craters are matched and crater walls,
+//! which do not follow these paths over the template length, are not. The problematic streaks are
+//! longer than 30 km, hence the default template length. Without --geometry, straight detectors
+//! within +-20 degrees of each look's dominant orientation are used.
 //! PATCH_H5 holds normalized_look_power (looks x n x n). If it also holds leakage_model (a
 //! hemi-leak product), the observed looks are taken as the sum of the two.
 //!
@@ -18,7 +23,167 @@
 //! the number of looks used and the combined mean; --png writes PREFIX-before.png (plain mean),
 //! PREFIX-after.png and PREFIX-mask.png (number of flagged looks).
 use anyhow::{ensure, Result};
-use lunar_sar::*;
+use lunar_sar::{terrain::Terrain, *};
+use std::path::Path;
+
+#[path = "hemi_support/geom.rs"]
+mod geom;
+use geom::*;
+
+/// Streak geometry of a patch: for a cell x at the look mid-time, the opposite-hemisphere point p
+/// with the same delay and Doppler (on the LOLA surface), and the path x(t) along which p's echo
+/// moves as the Doppler-equator plane turns, also on the LOLA surface. That path is the streak; it
+/// bends where the terrain at x is sloped.
+struct Geo {
+    view: View,
+    patch: Patch,
+    terrain: Option<Terrain>,
+}
+impl Geo {
+    fn open(states: &str, patch: &str) -> Result<Self> {
+        let epoch = chrono::DateTime::parse_from_rfc3339(EPOCH)?.timestamp_micros() as f64 * 1e-6;
+        let terrain = match std::env::var_os("LOLA_DEM_DIR") {
+            Some(d) => Some(Terrain::open(Path::new(&d))?),
+            None => None,
+        };
+        println!("streak paths traced on {}", terrain.as_ref().map_or("a sphere".to_string(), |t| format!("LOLA, {} pixels per degree", t.pixels_per_degree())));
+        Ok(Geo { view: View::open(states)?, patch: Patch::open(patch, epoch)?, terrain })
+    }
+    /// Fractional grid position of a surface point.
+    fn grid(&self, x: V, east: &[f64]) -> (f64, f64) {
+        let pa = &self.patch;
+        let u = unit(x);
+        let th = dot(u, pa.up).clamp(-1., 1.).acos();
+        let s = th.sin();
+        let k = if s > 1e-12 { R * th / s } else { R };
+        let d = east[1] - east[0];
+        ((k * dot(u, pa.eb) - east[0]) / d, (k * dot(u, pa.nb) - east[0]) / d)
+    }
+    /// Unit streak direction (grid units) at every cell for look k.
+    fn tangents(&self, k: usize, n: usize, east: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let (t0, t1) = self.patch.times[k];
+        let tm = 0.5 * (t0 + t1);
+        let (w0, wa, wb) = (self.view.axis(tm), self.view.axis(tm - 5.), self.view.axis(tm + 5.));
+        let ter = self.terrain.as_ref();
+        let mut tx = vec![0.; n * n];
+        let mut ty = vec![0.; n * n];
+        let rows = n.div_ceil(threads());
+        std::thread::scope(|s| {
+            for (c, (cx, cy)) in tx.chunks_mut(rows * n).zip(ty.chunks_mut(rows * n)).enumerate() {
+                s.spawn(move || {
+                    for q in 0..cx.len() {
+                        let cell = c * rows * n + q;
+                        let (i, j) = (cell % n, cell / n);
+                        let q0 = self.patch.point(i, j).map(|v| R * v);
+                        let x = match ter {
+                            Some(t) => t.point(q0),
+                            None => q0,
+                        };
+                        let p = mirror_on(x, w0, ter);
+                        let (a, b) = (self.grid(mirror_on(p, wa, ter), east), self.grid(mirror_on(p, wb, ter), east));
+                        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                        let l = dx.hypot(dy).max(1e-12);
+                        cx[q] = dx / l;
+                        cy[q] = dy / l;
+                    }
+                });
+            }
+        });
+        (tx, ty)
+    }
+}
+
+/// (x - median) / robust standard deviation.
+fn normalise(resp: &[f64]) -> Vec<f64> {
+    let mut v: Vec<f64> = resp.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return resp.to_vec();
+    }
+    v.sort_by(f64::total_cmp);
+    let med = v[v.len() / 2];
+    let mut dev: Vec<f64> = v.iter().map(|x| (x - med).abs()).collect();
+    dev.sort_by(f64::total_cmp);
+    let sig = 1.4826 * dev[dev.len() / 2];
+    resp.iter().map(|x| (x - med) / sig).collect()
+}
+
+/// Matched filter along the traced streak paths: mean of r along the streamline of the tangent
+/// field through each cell (half_len one-cell steps each way, midpoint integration; at least a third
+/// of the path inside the patch), then the zero-mean cross profile across the local direction.
+fn traced_response(r: &[f64], n: usize, tx: &[f64], ty: &[f64], half_len: usize) -> Vec<f64> {
+    let mut along = vec![f64::NAN; n * n];
+    let rows = n.div_ceil(threads());
+    std::thread::scope(|s| {
+        for (c, ch) in along.chunks_mut(rows * n).enumerate() {
+            s.spawn(move || {
+                for (q, v) in ch.iter_mut().enumerate() {
+                    let cell = c * rows * n + q;
+                    let (i0, j0) = ((cell % n) as f64, (cell / n) as f64);
+                    let (mut acc, mut cnt) = (r[cell], 1.);
+                    for sign in [-1., 1.] {
+                        let (mut x, mut y) = (i0, j0);
+                        let (mut px, mut py) = (tx[cell], ty[cell]);
+                        for _ in 0..half_len {
+                            let (ax, ay) = (bil(tx, n, x, y), bil(ty, n, x, y));
+                            if !ax.is_finite() {
+                                break;
+                            }
+                            // Keep a consistent sense along the path.
+                            let (ax, ay) = if ax * px + ay * py < 0. { (-ax, -ay) } else { (ax, ay) };
+                            let (mx, my) = (x + 0.5 * sign * ax, y + 0.5 * sign * ay);
+                            let (bx, by) = (bil(tx, n, mx, my), bil(ty, n, mx, my));
+                            if !bx.is_finite() {
+                                break;
+                            }
+                            let (bx, by) = if bx * ax + by * ay < 0. { (-bx, -by) } else { (bx, by) };
+                            let l = bx.hypot(by).max(1e-12);
+                            x += sign * bx / l;
+                            y += sign * by / l;
+                            px = bx;
+                            py = by;
+                            let g = bil(r, n, x, y);
+                            if !g.is_finite() {
+                                break;
+                            }
+                            acc += g;
+                            cnt += 1.;
+                        }
+                    }
+                    if cnt >= (2 * half_len + 1) as f64 / 3. {
+                        *v = acc / cnt;
+                    }
+                }
+            });
+        }
+    });
+    let mut out = vec![f64::NAN; n * n];
+    let along = &along;
+    std::thread::scope(|s| {
+        for (c, ch) in out.chunks_mut(rows * n).enumerate() {
+            s.spawn(move || {
+                for (q, v) in ch.iter_mut().enumerate() {
+                    let cell = c * rows * n + q;
+                    let (i, j) = ((cell % n) as f64, (cell / n) as f64);
+                    let (nx, ny) = (-ty[cell], tx[cell]);
+                    let mut acc = 0.;
+                    let mut good = true;
+                    for (o, w) in [(-4., -0.5), (-3., -0.5), (-2., -0.5), (-1., 1.), (0., 1.), (1., 1.), (2., -0.5), (3., -0.5), (4., -0.5)] {
+                        let g = bil(along, n, i + o * nx, j + o * ny);
+                        if !g.is_finite() {
+                            good = false;
+                            break;
+                        }
+                        acc += w * g;
+                    }
+                    if good {
+                        *v = acc;
+                    }
+                }
+            });
+        }
+    });
+    out
+}
 
 fn threads() -> usize {
     std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8)
@@ -88,10 +253,11 @@ fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
     let mut take = |flag: &str| a.iter().position(|v| v == flag).map(|i| a.drain(i..i + 2).nth(1).unwrap());
     let z: f64 = take("--z").map(|s| s.parse()).transpose()?.unwrap_or(4.);
-    let len_km: f64 = take("--length-km").map(|s| s.parse()).transpose()?.unwrap_or(2.5);
+    let len_km: f64 = take("--length-km").map(|s| s.parse()).transpose()?.unwrap_or(30.);
+    let geometry = take("--geometry");
     let grow: usize = take("--grow").map(|s| s.parse()).transpose()?.unwrap_or(2);
     let png = take("--png");
-    ensure!(a.len() == 3, "usage: streak-mask PATCH_H5 OUT_H5 [--z 4] [--length-km 2.5] [--grow 2] [--png PREFIX]");
+    ensure!(a.len() == 3, "usage: streak-mask PATCH_H5 OUT_H5 [--geometry SECTOR_STATES_H5] [--z 4] [--length-km 30] [--grow 2] [--png PREFIX]");
     let h = hdf5::File::open(&a[1])?;
     let ds = h.dataset("normalized_look_power")?;
     let (looks, n) = (ds.shape()[0], ds.shape()[1]);
@@ -105,6 +271,10 @@ fn main() -> Result<()> {
     let east = read_vec(&h, "east_km")?;
     let d = east[1] - east[0];
     let half_len = ((0.5 * len_km / d).round() as usize).max(1);
+    let geo = match &geometry {
+        Some(g) => Some(Geo::open(g, &a[1])?),
+        None => None,
+    };
     let ok: Vec<bool> = (0..nn).map(|c| (0..looks).all(|k| y[k * nn + c].is_finite() && y[k * nn + c] > 0.)).collect();
     let mut mask = vec![0u8; looks * nn];
     for k in 0..looks {
@@ -117,34 +287,37 @@ fn main() -> Result<()> {
                 (y[k * nn + c] / o - 1.).clamp(-1., 10.)
             })
             .collect();
-        // Dominant orientation (structure tensor of r; the streaks run across the main gradient).
-        let (mut jxx, mut jyy, mut jxy) = (0., 0., 0.);
-        for j in 1..n - 1 {
-            for i in 1..n - 1 {
-                let gx = r[j * n + i + 1] - r[j * n + i - 1];
-                let gy = r[(j + 1) * n + i] - r[(j - 1) * n + i];
-                jxx += gx * gx;
-                jyy += gy * gy;
-                jxy += gx * gy;
+        let best = match &geo {
+            Some(g) => {
+                let (tx, ty) = g.tangents(k, n, &east);
+                let resp = traced_response(&r, n, &tx, &ty, half_len);
+                normalise(&resp)
             }
-        }
-        let th0 = 0.5 * (2. * jxy).atan2(jxx - jyy) + std::f64::consts::FRAC_PI_2;
-        let mut best = vec![f64::NEG_INFINITY; nn];
-        for da in [-20., -15., -10., -5., 0., 5., 10., 15., 20.] {
-            let resp = response(&r, n, th0 + f64::to_radians(da), half_len);
-            // Robust scale of this detector over the patch.
-            let mut v: Vec<f64> = resp.iter().copied().filter(|x| x.is_finite()).collect();
-            v.sort_by(f64::total_cmp);
-            let med = v[v.len() / 2];
-            let mut dev: Vec<f64> = v.iter().map(|x| (x - med).abs()).collect();
-            dev.sort_by(f64::total_cmp);
-            let sig = 1.4826 * dev[dev.len() / 2];
-            for (b, x) in best.iter_mut().zip(&resp) {
-                if x.is_finite() {
-                    *b = b.max((x - med) / sig);
+            None => {
+                // Dominant orientation (structure tensor of r; streaks run across the main gradient).
+                let (mut jxx, mut jyy, mut jxy) = (0., 0., 0.);
+                for j in 1..n - 1 {
+                    for i in 1..n - 1 {
+                        let gx = r[j * n + i + 1] - r[j * n + i - 1];
+                        let gy = r[(j + 1) * n + i] - r[(j - 1) * n + i];
+                        jxx += gx * gx;
+                        jyy += gy * gy;
+                        jxy += gx * gy;
+                    }
                 }
+                let th0 = 0.5 * (2. * jxy).atan2(jxx - jyy) + std::f64::consts::FRAC_PI_2;
+                let mut best = vec![f64::NEG_INFINITY; nn];
+                for da in [-20., -15., -10., -5., 0., 5., 10., 15., 20.] {
+                    let resp = normalise(&response(&r, n, th0 + f64::to_radians(da), half_len));
+                    for (b, x) in best.iter_mut().zip(&resp) {
+                        if x.is_finite() {
+                            *b = b.max(*x);
+                        }
+                    }
+                }
+                best
             }
-        }
+        };
         let flagged: Vec<usize> = (0..nn).filter(|&c| ok[c] && best[c] > z).collect();
         for &c in &flagged {
             let (i, j) = (c % n, c / n);
@@ -155,7 +328,7 @@ fn main() -> Result<()> {
             }
         }
         let frac = mask[k * nn..(k + 1) * nn].iter().filter(|v| **v > 0).count() as f64 / nn as f64;
-        println!("look {}: streak orientation {:.1} deg from east, {:.2} % of cells flagged", k + 1, th0.to_degrees().rem_euclid(180.), 100. * frac);
+        println!("look {}: {:.2} % of cells flagged", k + 1, 100. * frac);
     }
     let mut used = vec![0u8; nn];
     let mut mean = vec![f64::NAN; nn];
