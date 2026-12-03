@@ -11,7 +11,7 @@
 //! hemi-leak product), the observed looks are taken as the sum of the two.
 //!
 //! A streak is a look-specific excess: for look k the relative deviation from the other looks,
-//! r_k = y_k / mean_{q != k} y_q - 1, removes the terrain (common to all looks). Streaks of one look
+//! r_k = y_k / median_{q != k} y_q - 1, removes the terrain (common to all looks). Streaks of one look
 //! are nearly parallel, so the dominant orientation of each look is found from the structure tensor
 //! of r_k, and r_k is filtered with oriented line detectors within +-20 degrees of it (5 degree
 //! steps; short enough, --length-km, to follow streaks that bend at the terrain). Each detector
@@ -360,7 +360,11 @@ fn main() -> Result<()> {
                 if !ok[c] {
                     return 0.;
                 }
-                let o = (0..looks).filter(|&q| q != k).map(|q| y[q * nn + c]).sum::<f64>() / (looks - 1) as f64;
+                // Reference: median of the other looks, so streaks of other looks do not dig false
+                // dips into this one (detection only; the map remains a plain mean).
+                let mut v: Vec<f64> = (0..looks).filter(|&q| q != k).map(|q| y[q * nn + c]).collect();
+                v.sort_by(f64::total_cmp);
+                let o = if v.len() % 2 == 1 { v[v.len() / 2] } else { 0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2]) };
                 (y[k * nn + c] / o - 1.).clamp(-1., 10.)
             })
             .collect();
