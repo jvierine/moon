@@ -276,3 +276,7 @@ name = "streak-energy"
 
 [[bin]]
 name = "look-maps"
+
+[[bin]]
+name = "global-invert"
+required-features = ["plot"]
