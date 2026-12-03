@@ -238,6 +238,10 @@ name = "hemi-leak"
 required-features = ["plot"]
 
 [[bin]]
+name = "hemi-invert"
+required-features = ["plot"]
+
+[[bin]]
 name = "plot-tec-rate"
 required-features = ["plot"]
 
