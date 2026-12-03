@@ -10,6 +10,8 @@ mod frame;
 use frame::Frame;
 
 pub const R: f64 = 1737.4;
+/// Radar wavelength (m), 440 MHz.
+pub const LAMBDA: f64 = 299_792_458. / 440e6;
 pub const EPOCH: &str = "2026-11-27T16:51:58.952250Z";
 
 pub type V = [f64; 3];

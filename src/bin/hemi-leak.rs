@@ -44,6 +44,13 @@ fn main() -> Result<()> {
     let weight = take("--weight").unwrap_or_else(|| "h2".into());
     ensure!(["h", "h2", "h2v"].contains(&weight.as_str()), "--weight h|h2|h2v");
     let png = take("--png");
+    // Residual Doppler error at the moment of each mirror match: f_err(t) = sign / (2 pi) d/dt of
+    // (phi - phi smoothed over --phase-smooth seconds; 0 keeps all of phi), phi the focusing phase
+    // correction (utc_s, phase_rad). The mirror point is moved along the iso-delay Doppler gradient
+    // by -f_err / |grad f| so its Doppler, f_x - f_err, matches the focused cell.
+    let phase = take("--phase");
+    let phase_sign: f64 = take("--phase-sign").map(|s| s.parse()).transpose()?.unwrap_or(1.);
+    let phase_smooth: f64 = take("--phase-smooth").map(|s| s.parse()).transpose()?.unwrap_or(900.);
     let bounds = a.iter().any(|v| v == "--bounds");
     a.retain(|v| v != "--directions");
     a.retain(|v| v != "--bounds");
@@ -94,11 +101,60 @@ fn main() -> Result<()> {
     };
     println!("terrain: {}", terrain.as_ref().map_or("sphere".to_string(), |t| format!("LOLA, {} pixels per degree", t.pixels_per_degree())));
     let terrain = terrain.as_ref();
+    let ferr: Option<Box<dyn Fn(f64) -> f64 + Sync>> = match &phase {
+        Some(path) => {
+            let h = hdf5::File::open(path)?;
+            let (tu, ph) = (read_vec(&h, "utc_s")?, read_vec(&h, "phase_rad")?);
+            let dt = tu[1] - tu[0];
+            let resid: Vec<f64> = if phase_smooth > 0. {
+                let half = (0.5 * phase_smooth / dt).round() as i64;
+                (0..ph.len() as i64)
+                    .map(|i| {
+                        let (a, b) = ((i - half).max(0) as usize, ((i + half) as usize).min(ph.len() - 1));
+                        ph[i as usize] - ph[a..=b].iter().sum::<f64>() / (b - a + 1) as f64
+                    })
+                    .collect()
+            } else {
+                ph.clone()
+            };
+            let f: Vec<f64> = (0..resid.len()).map(|i| {
+                let (a, b) = (i.saturating_sub(1), (i + 1).min(resid.len() - 1));
+                phase_sign * (resid[b] - resid[a]) / (tu[b] - tu[a]) / std::f64::consts::TAU
+            }).collect();
+            let rms = (f.iter().map(|v| v * v).sum::<f64>() / f.len() as f64).sqrt();
+            println!("residual Doppler error model: rms {:.3} mHz (sign {phase_sign}, smoothing {phase_smooth} s)", 1e3 * rms);
+            Some(Box::new(move |t: f64| {
+                let x = ((t - tu[0]) / dt).clamp(0., (tu.len() - 1) as f64);
+                let i = (x as usize).min(tu.len() - 2);
+                let fr = x - i as f64;
+                f[i] * (1. - fr) + f[i + 1] * fr
+            }))
+        }
+        None => None,
+    };
+    let ferr = &ferr;
     // Leakage model per look, parallel over rows.
     let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8);
     let mut leak = vec![0f64; looks * n * n];
     for (k, &(t0, t1)) in pa.times.iter().enumerate() {
-        let ts: Vec<(V, f64)> = samples(t0, t1, m).into_iter().map(|(t, h)| (view.axis(t), h)).collect();
+        let ts: Vec<(V, f64, V)> = samples(t0, t1, m)
+            .into_iter()
+            .map(|(t, h)| {
+                // Shift (unit-sphere units) of the mirror point for the residual Doppler error.
+                let sh = match &ferr {
+                    Some(fe) => {
+                        let (a, b) = (view.at(t - 1.), view.at(t + 1.));
+                        let ud = [0, 1, 2].map(|q| (b[q] - a[q]) / 2.);
+                        let g = 2. / LAMBDA * dot(ud, ud).sqrt() * R * 1e3; // Hz per unit-sphere length
+                        let f = fe(t + epoch);
+                        let un = unit(ud);
+                        un.map(|v| -f / g * v)
+                    }
+                    None => [0.; 3],
+                };
+                (view.axis(t), h, sh)
+            })
+            .collect();
         let hs: f64 = ts.iter().map(|x| x.1).sum();
         // Floor on the mirror-point motion per sample: one 125 m cell over the whole look.
         let vmin = 0.125 / m as f64;
@@ -117,8 +173,9 @@ fn main() -> Result<()> {
                             };
                             let mut acc = 0.;
                             let mut prev: Option<V> = None;
-                            for &(w, h) in ts {
-                                let mq = mirror_on(q, w, terrain).map(|v| v / R);
+                            for &(w, h, sh) in ts {
+                                let mq0 = mirror_on(q, w, terrain).map(|v| v / R);
+                                let mq = [0, 1, 2].map(|k| mq0[k] + sh[k]);
                                 // Speed of the mirror point (km per sample step).
                                 let step = prev.map_or(f64::NAN, |p| R * dot([0, 1, 2].map(|k| mq[k] - p[k]), [0, 1, 2].map(|k| mq[k] - p[k])).sqrt());
                                 prev = Some(mq);
