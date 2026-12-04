@@ -8,12 +8,53 @@
 //! mean, which rejects features present in only a few looks (Doppler streaks, mirror leakage).
 //! --window E0 E1 N0 N1 (km) renders only that part of the patch, cell for cell, as NAME-window.png;
 //! the grey scale is then stretched over the window's own percentiles.
+//! --title NAME sets the place name in the heading (default: the file name).
+//! --psf PSF_H5 (an fft-patch-looks --simulate product with the same look length and geometry)
+//! adds the resolution to the subtitle: the mean over looks of the simulated point target's -3 dB
+//! widths along the range direction and across it (Doppler), not the cell size.
 use anyhow::{ensure, Result};
 use lunar_sar::*;
 use rustplotlib::*;
 use std::path::Path;
 
-fn render(path: &Path, out: &Path, median: bool, win: Option<&[f64]>) -> Result<()> {
+/// Mean -3 dB widths (km) of the simulated point target along range and Doppler.
+fn psf_widths(path: &str) -> Result<(f64, f64)> {
+    let h = hdf5::File::open(path)?;
+    let ds = h.dataset("simulated_fine_power")?;
+    let s = ds.shape();
+    let (looks, n) = (s[0], s[1]);
+    let p = ds.read_raw::<f64>()?;
+    let d = read_vec(&h, "simulated_fine_spacing_km")?[0];
+    let ax = read_vec(&h, "range_axis_east_north")?;
+    let (mut wr, mut wd) = (0., 0.);
+    for l in 0..looks {
+        let img = &p[l * n * n..(l + 1) * n * n];
+        let k = (0..n * n).max_by(|&a, &b| img[a].total_cmp(&img[b])).unwrap();
+        let (cy, cx, peak) = ((k / n) as f64, (k % n) as f64, img[k]);
+        let at = |y: f64, x: f64| -> f64 {
+            if y < 0. || x < 0. || y >= (n - 1) as f64 || x >= (n - 1) as f64 {
+                return 0.;
+            }
+            let (y0, x0) = (y as usize, x as usize);
+            let (fy, fx) = (y - y0 as f64, x - x0 as f64);
+            (1. - fy) * ((1. - fx) * img[y0 * n + x0] + fx * img[y0 * n + x0 + 1]) + fy * ((1. - fx) * img[(y0 + 1) * n + x0] + fx * img[(y0 + 1) * n + x0 + 1])
+        };
+        let norm = (ax[2 * l] * ax[2 * l] + ax[2 * l + 1] * ax[2 * l + 1]).sqrt();
+        let u = [ax[2 * l] / norm, ax[2 * l + 1] / norm];
+        let half = |e: [f64; 2]| -> f64 {
+            let mut t = 0.;
+            while at(cy + t * e[1], cx + t * e[0]) > 0.5 * peak && t < n as f64 {
+                t += 0.01;
+            }
+            t
+        };
+        wr += d * (half(u) + half([-u[0], -u[1]]));
+        wd += d * (half([-u[1], u[0]]) + half([u[1], -u[0]]));
+    }
+    Ok((wr / looks as f64, wd / looks as f64))
+}
+
+fn render(path: &Path, out: &Path, median: bool, win: Option<&[f64]>, title: Option<&str>, res: Option<(f64, f64)>) -> Result<()> {
     let h = hdf5::File::open(path)?;
     let ds = h.dataset("normalized_look_power")?;
     let s = ds.shape();
@@ -85,7 +126,20 @@ fn render(path: &Path, out: &Path, median: bool, win: Option<&[f64]>) -> Result<
         if lon < 0. { "W" } else { "E" }
     );
     let stem = path.file_stem().unwrap().to_string_lossy().replace('-', " ");
-    fig.heading(format!("{} at {place}", stem.replace("patch", "Patch")), Some(&format!("{} of {looks} looks, {:.0} m cells, 440 MHz", if median { "Median" } else { "Mean" }, 1e3 * d).replace(&format!("of {looks} looks"), &format!("of {shown_looks} looks"))))?;
+    let name = title.map(str::to_string).unwrap_or_else(|| stem.replace("patch", "Patch"));
+    let look_s = read_vec(&h, "look_seconds").ok().and_then(|v| v.first().copied());
+    let look = match look_s {
+        Some(s) if s >= 3600. && (s / 3600.).fract().abs() < 1e-9 => format!(" {:.0} h", s / 3600.),
+        Some(s) => format!(" {:.0} min", s / 60.),
+        None => String::new(),
+    };
+    let cell = format!("{:.1}", 1e3 * d).trim_end_matches(".0").to_string();
+    let stat = if median { "Median" } else { "Mean" };
+    let sub = match res {
+        Some((r, dop)) => format!("{stat} of {shown_looks} ×{look} looks; resolution {:.0} m range × {:.0} m Doppler; {cell} m cells", 1e3 * r, 1e3 * dop),
+        None => format!("{stat} of {shown_looks} ×{look} looks, {cell} m cells, 440 MHz"),
+    };
+    fig.heading(format!("{name} at {place}"), Some(&sub))?;
     fig.save(out)?;
     Ok(())
 }
@@ -95,7 +149,12 @@ fn main() -> Result<()> {
     let median = a.iter().any(|v| v == "--median");
     a.retain(|v| v != "--median");
     let win: Option<Vec<f64>> = a.iter().position(|v| v == "--window").map(|i| a.drain(i..i + 5).skip(1).map(|s| s.parse().unwrap()).collect());
-    ensure!(a.len() >= 3, "usage: plot-patch-mean OUTPUT_DIR PATCH_H5... [--median] [--window E0 E1 N0 N1]");
+    let title: Option<String> = a.iter().position(|v| v == "--title").map(|i| a.drain(i..i + 2).nth(1).unwrap());
+    let res = match a.iter().position(|v| v == "--psf").map(|i| a.drain(i..i + 2).nth(1).unwrap()) {
+        Some(p) => Some(psf_widths(&p)?),
+        None => None,
+    };
+    ensure!(a.len() >= 3, "usage: plot-patch-mean OUTPUT_DIR PATCH_H5... [--median] [--window E0 E1 N0 N1] [--title NAME] [--psf PSF_H5]");
     std::fs::create_dir_all(&a[1])?;
     for f in &a[2..] {
         let p = Path::new(f);
@@ -105,7 +164,7 @@ fn main() -> Result<()> {
         if fresh {
             continue;
         }
-        if let Err(e) = render(p, &out, median, win.as_deref()) {
+        if let Err(e) = render(p, &out, median, win.as_deref(), title.as_deref(), res) {
             eprintln!("{e:#}");
         }
     }
