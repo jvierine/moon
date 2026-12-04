@@ -833,7 +833,7 @@ fn options() -> Result<Options> {
             }
             "--look-seconds" => {
                 o.look_s = value(i)?.parse()?;
-                ensure!((60. ..=7200.).contains(&o.look_s), "--look-seconds must be 60..7200");
+                ensure!((60. ..=SPAN_S).contains(&o.look_s), "--look-seconds must be 60..14400");
                 i += 1;
             }
             "--phase" => {
