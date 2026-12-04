@@ -128,7 +128,7 @@ fn main() -> Result<()> {
     ax.xticks = xt.clone();
     ax.xticklabels = Some(xl.clone());
     ax.yticks = vec![20., 50., 100., 200., 500.];
-    let mut pa = Panel::new(Rect::new(14., 8., 70., 44.), ax);
+    let mut pa = Panel::new(Rect::new(19., 8., 66., 44.), ax);
     let psf: Vec<&Row> = rows.iter().filter(|r| r.cross_m.is_some()).collect();
     if let Some(r2) = psf.iter().min_by(|x, y| (x.look_h - 2.).abs().total_cmp(&(y.look_h - 2.).abs())) {
         let k = r2.cross_m.unwrap() * r2.look_h;
@@ -166,7 +166,7 @@ fn main() -> Result<()> {
     ax.xticklabels = Some(xl);
     ax.yticks = vec![100., 1000., 10000., 100000.];
     ax.yticklabels = Some(vec!["$10^2$".into(), "$10^3$".into(), "$10^4$".into(), "$10^5$".into()]);
-    let mut pb = Panel::new(Rect::new(104., 8., 70., 44.), ax);
+    let mut pb = Panel::new(Rect::new(111., 8., 66., 44.), ax);
     for (k, s) in sites.iter().enumerate() {
         let mut pts: Vec<[f64; 2]> = rows.iter().filter(|r| &r.site == s).map(|r| [r.look_h, r.height_1rad_m]).collect();
         pts.sort_by(|x, y| x[0].total_cmp(&y[0]));
