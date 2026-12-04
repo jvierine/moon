@@ -178,9 +178,9 @@ fn main() -> Result<()> {
         for p in &pts {
             marker(&mut pb, p[0], p[1], c, k == 0);
         }
-        if let Some(p) = pts.first() {
-            pb.label_at(s.as_str(), [p[0] * 1.15, p[1] * 1.9]).color = c.into();
-        }
+        // Site names beside their curves (Pythagoras right of its last point, others above the line).
+        let at = if s == "Pythagoras" { [2.3, 2600.] } else { [0.5, 25000.] };
+        pb.label_at(s.as_str(), at).color = c.into();
     }
     pb.label_at("(b)", [0.235, 60000.]);
     f.panels.push(pb);
