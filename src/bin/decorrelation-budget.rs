@@ -132,11 +132,11 @@ fn main() -> Result<()> {
     let psf: Vec<&Row> = rows.iter().filter(|r| r.cross_m.is_some()).collect();
     if let Some(r2) = psf.iter().min_by(|x, y| (x.look_h - 2.).abs().total_cmp(&(y.look_h - 2.).abs())) {
         let k = r2.cross_m.unwrap() * r2.look_h;
-        let mut l = Line::new(vec![[0.2, k / 0.2], [5., k / 5.]], "#8a8a8a");
+        let mut l = Line::new(vec![[k / 500., 500.], [5., k / 5.]], "#8a8a8a");
         l.dash = Some("2 1.5".into());
         l.width_pt = 0.7;
         pa.push(Layer::Line(l));
-        pa.label_at("$\\propto 1/T$", [0.36, k / 0.36 * 1.25]).color = "#6a6a6a".into();
+        pa.label_at("$\\propto 1/T$", [0.5, 290.]).color = "#6a6a6a".into();
     }
     let mut cr: Vec<[f64; 2]> = psf.iter().map(|r| [r.look_h, r.cross_m.unwrap()]).collect();
     cr.sort_by(|x, y| x[0].total_cmp(&y[0]));
@@ -154,7 +154,7 @@ fn main() -> Result<()> {
     for p in &rr {
         marker(&mut pa, p[0], p[1], colors[1], false);
     }
-    pa.label_at("Doppler direction", [1.25, 330.]).color = colors[0].into();
+    pa.label_at("Doppler direction", [1.5, 270.]).color = colors[0].into();
     pa.label_at("range", [1.6, 52.]).color = colors[1].into();
     pa.label_at("(a)", [0.235, 400.]);
     f.panels.push(pa);
@@ -179,10 +179,10 @@ fn main() -> Result<()> {
             marker(&mut pb, p[0], p[1], c, k == 0);
         }
         // Site names beside their curves (Pythagoras right of its last point, others above the line).
-        let at = if s == "Pythagoras" { [2.3, 2600.] } else { [0.5, 25000.] };
+        let at = if s == "Pythagoras" { [2.3, 2600.] } else { [0.62, 40000.] };
         pb.label_at(s.as_str(), at).color = c.into();
     }
-    pb.label_at("(b)", [0.235, 60000.]);
+    pb.label_at("(b)", [3.7, 60000.]);
     f.panels.push(pb);
     f.save_for_article(&a[1], &format!("figures/memo098/{}", std::path::Path::new(&a[1]).file_name().unwrap().to_string_lossy()))?;
     Ok(())
