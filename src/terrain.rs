@@ -59,12 +59,14 @@ fn open_regional(dir: &Path, min_ppd: f64) -> Result<(Vec<Region>, f64, String)>
         ensure!(label_number(&label, "MAP_RESOLUTION")? == ppd, "terrain resolution does not match {}", img.display());
         let rows = label_number(&label, "LINES")? as i64;
         let cols = label_number(&label, "LINE_SAMPLES")? as i64;
-        // Pixel-registered equirectangular: line offset = lat_max*ppd - 0.5, sample offset = -lon_min*ppd - 0.5.
+        // Pixel-registered simple cylindrical (PDS): line offset = lat_max*ppd - 0.5 and
+        // sample offset = (centre_lon - lon_min)*ppd - 0.5, so the first pixel's edge is at (lat_max, lon_min).
         let line_off = label_number(&label, "LINE_PROJECTION_OFFSET")?;
         let sample_off = label_number(&label, "SAMPLE_PROJECTION_OFFSET")?;
         let lat_max = label_number(&label, "MAXIMUM_LATITUDE")?;
         let lon_min = label_number(&label, "WESTERNMOST_LONGITUDE")?;
-        ensure!((line_off - (lat_max * ppd - 0.5)).abs() < 1e-6 && (sample_off + lon_min * ppd + 0.5).abs() < 1e-6, "terrain projection offsets of {}", img.display());
+        let centre_lon = label_number(&label, "CENTER_LONGITUDE")?;
+        ensure!((line_off - (lat_max * ppd - 0.5)).abs() < 1e-6 && (sample_off - ((centre_lon - lon_min) * ppd - 0.5)).abs() < 1e-6, "terrain projection offsets of {}", img.display());
         let file = File::open(&img)?;
         ensure!(file.metadata()?.len() as i64 == rows * cols * 2, "terrain file length of {}", img.display());
         let data = unsafe { Mmap::map(&file)? };
@@ -227,8 +229,8 @@ mod tests {
         for (lon0, base) in [(10, 0i16), (12, 4)] {
             let name = format!("ldem_1_88n_90n_{lon0:03}_{:03}", lon0 + 2);
             let lbl = format!(
-                "SAMPLE_TYPE = LSB_INTEGER\nSAMPLE_BITS = 16\nUNIT                  = METER\nSCALING_FACTOR        = 0.5\nOFFSET = 1737400.\nLINES = 2\nLINE_SAMPLES = 2\nMAP_RESOLUTION = 1 <pix/deg>\nMAXIMUM_LATITUDE = 90 <deg>\nWESTERNMOST_LONGITUDE = {lon0} <deg>\nLINE_PROJECTION_OFFSET = 89.5 <pix>\nSAMPLE_PROJECTION_OFFSET = {} <pix>\nCOORDINATE_SYSTEM_NAME = \"MEAN EARTH/POLAR AXIS OF DE421\"\n",
-                -(lon0 as f64) - 0.5
+                "SAMPLE_TYPE = LSB_INTEGER\nSAMPLE_BITS = 16\nUNIT                  = METER\nSCALING_FACTOR        = 0.5\nOFFSET = 1737400.\nLINES = 2\nLINE_SAMPLES = 2\nMAP_RESOLUTION = 1 <pix/deg>\nMAXIMUM_LATITUDE = 90 <deg>\nWESTERNMOST_LONGITUDE = {lon0} <deg>\nCENTER_LONGITUDE = 180. <deg>\nLINE_PROJECTION_OFFSET = 89.5 <pix>\nSAMPLE_PROJECTION_OFFSET = {} <pix>\nCOORDINATE_SYSTEM_NAME = \"MEAN EARTH/POLAR AXIS OF DE421\"\n",
+                180. - lon0 as f64 - 0.5
             );
             std::fs::write(dir.join(format!("{name}.lbl")), lbl).unwrap();
             let px: Vec<u8> = [base, base + 2, base, base + 2].iter().flat_map(|v| v.to_le_bytes()).collect();
