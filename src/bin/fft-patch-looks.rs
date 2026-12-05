@@ -756,8 +756,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             save_vec(&out, "simulated_fine_spacing_km", &[fine])?;
             text(&out, "simulation", "Unit point scatterer synthesised with its own exact delay and carrier phase; fine power is centred on the nominal target sample.")?;
         }
-        text(&out, "surface_model", "Bilinearly interpolated LOLA LDEM_64 radial surface in Moon_ME (DE440 ME421-aligned frame)")?;
-        text(&out, "terrain_label", &terrain_label(&dem_dir))?;
+        text(&out, "surface_model", &surface_model(&terrain))?;
+        text(&out, "terrain_label", &terrain.label)?;
         text(&out, "power_pooling", &format!("Each {:.0} m square averages {} image samples spaced {:.1} m in linear power within its own look. Cells require support at all samples.", 1e3 * cell_km, o.sub * o.sub, 1e3 * fine))?;
         text(&out, "processing", "Centre-referenced motion compensation: each pulse is shifted and phase-rotated to remove the exact CSPICE two-way delay and carrier phase of the LOLA patch-centre point. Residual delays are linearised in the 3-D offset from the centre; height is folded into the imaging plane per look by a least-squares fit of the up-gradient to the east/north gradients. Samples at k = 2 pi (fc + fd + f) g(t) are gridded with a Kaiser-Bessel NUFFT (oversampling 2, width 6), imaged, upsampled twofold and bilinearly read out at LOLA surface points. Full 4 MHz inverse-filtered echoes with the positive RF radial weighting, Hann looks with 50 percent overlap (length in look_seconds), no temporal averaging. Scattering normalization uses the centre incidence per pulse and a per-pixel incidence ratio at each look's mid-time. Image sampling is not a resolution claim.")?;
         text(&out, "scattering_law_source", &law_path.to_string_lossy())?;
@@ -772,8 +772,14 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     Ok(())
 }
 
-fn terrain_label(dir: &std::ffi::OsStr) -> String {
-    std::fs::read_to_string(Path::new(dir).join("ldem_64.lbl")).unwrap_or_default()
+fn surface_model(t: &Terrain) -> String {
+    let global = format!("LOLA LDEM_{:.0}", t.pixels_per_degree());
+    let model = if t.regional_pixels_per_degree() > 0. {
+        format!("LOLA LDEM_{:.0} regional tiles where they cover all bilinear neighbours, else {global}", t.regional_pixels_per_degree())
+    } else {
+        global
+    };
+    format!("Bilinearly interpolated {model} radial surface in Moon_ME (DE440 ME421-aligned frame)")
 }
 
 fn options() -> Result<Options> {
