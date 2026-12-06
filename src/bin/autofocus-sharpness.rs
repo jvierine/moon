@@ -715,7 +715,7 @@ fn options() -> Result<Options> {
             "--time-offset" => { o.time_offset = num(i + 1)?; i += 2; }
             "--rate-knots" => { o.rate_knot_s = Some(num(i + 1)?); i += 2; }
             "--window-seconds" => { o.window_s = num(i + 1)?; i += 2; }
-            "--look-seconds" => { o.look_s = num(i + 1)?; ensure!((300. ..=7200.).contains(&o.look_s), "--look-seconds must be 300..7200"); i += 2; }
+            "--look-seconds" => { o.look_s = num(i + 1)?; ensure!((300. ..=SPAN_S).contains(&o.look_s), "--look-seconds must be 300..14400"); i += 2; }
             "--mu" => { o.mu = num(i + 1)?; i += 2; }
             "--delay-bias" => { o.delay_bias = num(i + 1)?; i += 2; }
             "--step-km" => { o.step_km = num(i + 1)?; i += 2; }
