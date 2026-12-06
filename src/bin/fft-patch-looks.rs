@@ -19,7 +19,8 @@
 //!
 //! --simulate replaces the recorded echoes with a unit point scatterer on the LOLA surface at
 //! the given patch offset, synthesised with its own exact nonlinear delay and carrier phase
-//! (not the linearised model) at 2 Hz pulse spacing, and also writes the fine power around it.
+//! (not the linearised model) at 2 Hz pulse spacing, and also writes the fine power and the
+//! complex focused field around it.
 //!
 //! Every pulse is shifted and phase-rotated so that the exact nonlinear two-way delay and
 //! carrier phase of the patch centre (LOLA surface point) are removed. The residual delay of a
@@ -646,6 +647,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         let mut power = vec![f64::NAN; nlooks * o.cells * o.cells];
         let mut chips: Vec<f32> = Vec::new();
         let mut psf: Vec<f64> = Vec::new();
+        let mut psf_z: Vec<f64> = Vec::new();
         let mut layover = vec![0f64; 2 * nlooks];
         for k in 0..nlooks {
             let lk = p.looks[k];
@@ -658,6 +660,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             let g0 = gain(mu0);
             let view = &mid_frames[((tm / 600.) as usize).min(mid_frames.len() - 1)];
             let mut fine_power = vec![f64::NAN; side * side];
+            let mut fine_z = if o.simulate.is_some() { vec![[f64::NAN; 2]; side * side] } else { Vec::new() };
             for (idx, d) in p.offsets.iter().enumerate() {
                 let mu = view.incidence_cos(p.surface[idx]);
                 if mu <= 0. {
@@ -678,6 +681,10 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     + img[(j0 + 1) * mx + i0 + 1] * (fu * fv);
                 let ratio = gain(mu) / g0;
                 fine_power[idx] = z.norm_sqr() / wtotal[k] * ratio * ratio;
+                if !fine_z.is_empty() {
+                    let sc = ratio / wtotal[k].sqrt();
+                    fine_z[idx] = [z.re as f64 * sc, z.im as f64 * sc];
+                }
             }
             for &(cx, cy) in &chip_points {
                 let ci = ((cx - axis[0]) / fine).round() as i64;
@@ -696,6 +703,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     for i in ci - half_box as i64..=ci + half_box as i64 {
                         let inside = (0..side as i64).contains(&i) && (0..side as i64).contains(&j);
                         psf.push(if inside { fine_power[j as usize * side + i as usize] } else { f64::NAN });
+                        psf_z.extend(if inside { fine_z[j as usize * side + i as usize] } else { [f64::NAN; 2] });
                     }
                 }
             }
@@ -752,9 +760,10 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         if let Some((sx, sy)) = o.simulate {
             let w = 2 * half_box + 1;
             out.new_dataset::<f64>().shape((nlooks, w, w)).create("simulated_fine_power")?.write_raw(&psf)?;
+            out.new_dataset::<f64>().shape((nlooks, w, w, 2)).create("simulated_fine_field_re_im")?.write_raw(&psf_z)?;
             save_vec(&out, "simulated_target_east_north_km", &[sx, sy])?;
             save_vec(&out, "simulated_fine_spacing_km", &[fine])?;
-            text(&out, "simulation", "Unit point scatterer synthesised with its own exact delay and carrier phase; fine power is centred on the nominal target sample.")?;
+            text(&out, "simulation", "Unit point scatterer synthesised with its own exact delay and carrier phase; fine power is centred on the nominal target sample. simulated_fine_field_re_im is the complex focused field (real, imaginary) on the same grid, with the power normalisation of simulated_fine_power.")?;
         }
         text(&out, "surface_model", &surface_model(&terrain))?;
         text(&out, "terrain_label", &terrain.label)?;

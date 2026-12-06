@@ -283,3 +283,7 @@ required-features = ["plot"]
 
 [[bin]]
 name = "patch-tiles"
+
+[[bin]]
+name = "mirror-coherence"
+required-features = ["plot"]
