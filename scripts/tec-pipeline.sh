@@ -9,7 +9,8 @@
 # Usage (login node, from the repository): scripts/tec-pipeline.sh ROOT OUT PRIOR_PHASE_H5 ITERATIONS
 #   [extra fft-patch-looks options, e.g. --pulse-mask MASK_H5]
 # Environment: SITES (directory of select-sites chunk-*.h5; default a TILE_KM grid from
-#   make-centres), TILE_KM (400), CELL_KM (0.125), CELLS (240), LOOK_S (1800), MAX_SHIFT (48 cells),
+#   make-centres), TILE_KM (400), CELL_KM (0.125), CELLS (240), LOOK_S (1800), SUB (4 fine samples
+#   per cell; 2 halves memory for coarse stages), MAX_SHIFT (48 cells),
 #   GEO (geometry options; default the 27 November calibration), NODE (node02), KNOT_S (900),
 #   MIN_NCC (0.1), LAMBDA (1e-5).
 # Cluster etiquette: one 64-core job at a time (Slurm singleton named claude-md).
@@ -19,7 +20,7 @@ extra=("$@")
 tile=${TILE_KM:-400}; geo=${GEO:---time-offset -0.230 --delay-bias 6.43e-6}; node=${NODE:-node02}
 law=/gpfs/pub/data_other/juha/moon/20261127/claude-tycho/inputs/scattering-law.h5
 export PATH=/opt/slurm/slurm-22.05.11/bin:$PATH
-cell=${CELL_KM:-0.125}; cells=${CELLS:-240}; look=${LOOK_S:-1800}
+cell=${CELL_KM:-0.125}; cells=${CELLS:-240}; look=${LOOK_S:-1800}; sub=${SUB:-4}
 export CELL_KM=$cell
 mkdir -p "$out/centres" "$out/lroc"
 if [ -n "${SITES:-}" ] && [ ! -f "$out/centres/chunk-0.h5" ]; then cp "$SITES"/chunk-*.h5 "$out/centres/"; fi
@@ -37,7 +38,7 @@ for i in $(seq 1 "$iters"); do
   if [ ! -f "$it/next-phase.h5" ]; then
     for f in "$out"/centres/chunk-*.h5; do
       sbatch --wait -w "$node" --ntasks=64 --mem=200G --time=03:00:00 --dependency=singleton -J claude-md -o "$it/logs/$(basename "$f" .h5).log" \
-        scripts/slurm-fft-batch.sh "$root" "$it/disk" "$f" "$law" $geo --phase "$phase" "${extra[@]}" --cell-km "$cell" --cells "$cells" --sub 4 --look-seconds "$look" > /dev/null
+        scripts/slurm-fft-batch.sh "$root" "$it/disk" "$f" "$law" $geo --phase "$phase" "${extra[@]}" --cell-km "$cell" --cells "$cells" --sub "$sub" --look-seconds "$look" > /dev/null
       tail -1 "$it/logs/$(basename "$f" .h5).log"
     done
     srun -w "$node" -n1 -c16 --mem=60G -t 180 -J claude-lroc scripts/tec-pipeline-analyse.sh "$root" "$out" "$it" "$phase" < /dev/null
