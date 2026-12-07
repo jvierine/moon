@@ -127,6 +127,20 @@ fn main() -> Result<()> {
             cand.push((-180. + (c as f64 + 0.5) * 360. / n as f64, lat));
         }
     }
+    {
+        let (lo, la) = (cand[cand.len() / 2].0.to_radians(), cand[cand.len() / 2].1.to_radians());
+        let x0 = [R * la.cos() * lo.cos(), R * la.cos() * lo.sin(), R * la.sin()];
+        let mu_all: Vec<f64> = cand
+            .iter()
+            .map(|&(lon, lat)| {
+                let (lo, la) = (lon.to_radians(), lat.to_radians());
+                let x = [R * la.cos() * lo.cos(), R * la.cos() * lo.sin(), R * la.sin()];
+                mids.iter().map(|f| f.incidence_cos(x)).fold(f64::MAX, f64::min)
+            })
+            .collect();
+        let pass = mu_all.iter().filter(|&&v| v >= min_mu).count();
+        println!("{} geometry blocks; {pass} candidates with incidence cosine >= {min_mu} all night (example {:?} mu {:.3})", mids.len(), x0, mids[0].incidence_cos(x0));
+    }
     let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8);
     let scored: Vec<Option<[f64; 6]>> = std::thread::scope(|s| {
         let hs: Vec<_> = cand
