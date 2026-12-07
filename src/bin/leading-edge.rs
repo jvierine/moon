@@ -41,7 +41,6 @@ mod scatter;
 use frame::Frame;
 
 const R: f64 = 1737.4;
-const FC: f64 = 440e6;
 const SUB: usize = 8; // fine bins per sample
 
 fn dot(a: V, b: V) -> f64 {
@@ -153,6 +152,7 @@ fn main() -> Result<()> {
     let first = hdf5::File::open(echo_dir.join("rank-000.h5"))?;
     let fs = read_vec(&first, "sample_rate_hz")?[0];
     let ipp = read_vec(&first, "ipp_s")?[0];
+    let carrier = read_vec(&first, "carrier_hz")?[0];
     let read_blocks = |p: &Path| -> Result<(Vec<f64>, Vec<Vec<Frame>>)> {
         let h = hdf5::File::open(p)?;
         let raw = read_vec(&h, "frames")?;
@@ -267,7 +267,7 @@ fn main() -> Result<()> {
         tmid[bin] = epoch + t;
         let dh = 2.;
         tdot[bin] = (tref(t + dh) - tref(t - dh)) / (2. * dh);
-        fcacc[bin] = FC * (tref(t + dh) - 2. * tref(t) + tref(t - dh)) / (dh * dh);
+        fcacc[bin] = carrier * (tref(t + dh) - 2. * tref(t) + tref(t - dh)) / (dh * dh);
         let s: V = geo.view(epoch + t);
         let u = unit(s);
         let e1 = unit(cross(if u[2].abs() < 0.9 { [0., 0., 1.] } else { [1., 0., 0.] }, u));
