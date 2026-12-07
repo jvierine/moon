@@ -105,7 +105,18 @@ fn main() -> Result<()> {
     let mids: Vec<Frame> = lunar_sar::read_vec(&g, "mid_frames")?.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
     let view = geom::View::open(root.join("sector-states.h5").to_str().unwrap())?;
     let span = view.u.len() as f64 * 600.;
-    let axes: Vec<[f64; 3]> = (0..=(span / 300.) as usize).map(|k| view.axis((k as f64 * 300.).min(span))).collect();
+    // Apparent rotation axis every 300 s between the first and last block midpoints, each oriented
+    // like the mid-night axis (the extrapolated ends of the night are not used).
+    let wmid = view.axis(0.5 * span);
+    let axes: Vec<[f64; 3]> = (0..=((span - 600.) / 300.) as usize)
+        .map(|k| {
+            let w = view.axis(300. + k as f64 * 300.);
+            let s = if w.iter().zip(&wmid).map(|(a, b)| a * b).sum::<f64>() < 0. { -1. } else { 1. };
+            w.map(|v| s * v)
+        })
+        .collect();
+    let turn = axes.iter().map(|w| w.iter().zip(&wmid).map(|(a, b)| a * b).sum::<f64>().clamp(-1., 1.).acos().to_degrees()).fold(0., f64::max);
+    println!("apparent rotation axis: mid {wmid:.3?}, largest departure {turn:.2} degrees");
     let dem = std::env::var_os("LOLA_DEM_DIR").ok_or_else(|| anyhow::anyhow!("LOLA_DEM_DIR is required"))?;
     let terrain = Terrain::open(Path::new(&dem))?;
     let file = std::fs::File::open(&a[2])?;
