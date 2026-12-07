@@ -287,3 +287,5 @@ name = "patch-tiles"
 [[bin]]
 name = "mirror-coherence"
 required-features = ["plot"]
+[[bin]]
+name = "select-sites"
