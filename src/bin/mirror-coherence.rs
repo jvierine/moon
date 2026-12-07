@@ -6,7 +6,7 @@
 //! Doppler-equator plane (w the unit apparent rotation axis) have the same delay and Doppler at
 //! one instant. Focusing at x over a look applies the phase history of x; a point scatterer at the
 //! look-centre mirror point m0 then adds to the focused value with the normalised coherence
-//!   c = | sum_t h(t) exp(i (4 pi / lambda) R u(t) . (x - m0)) | / sum_t h(t),
+//!   c = | sum_t h(t) exp(i (4 pi / lambda) R u(t) . (x - m0)) | / sum_t h(t), lambda at the experiment carrier,
 //! u(t) the Moon-fixed unit line of sight, h a Hann window, R the mean lunar radius (sphere). c^2
 //! is the peak power of the leaked point response relative to the point's own focused power.
 //! The phase difference and its rate vanish at the look centre and grow as w turns, so c depends
@@ -24,8 +24,8 @@ use rustplotlib::*;
 mod geom;
 use geom::*;
 
-fn coherence(view: &[V], t0: usize, t1: usize, x: V, m0: V) -> f64 {
-    let k = 2. * std::f64::consts::TAU / LAMBDA * R * 1e3;
+fn coherence(view: &[V], t0: usize, t1: usize, x: V, m0: V, lambda: f64) -> f64 {
+    let k = 2. * std::f64::consts::TAU / lambda * R * 1e3;
     let n = t1 - t0;
     let (mut re, mut im, mut ws) = (0., 0., 0.);
     for (j, u) in view[t0..t1].iter().enumerate() {
@@ -44,6 +44,8 @@ fn main() -> Result<()> {
     let opt = |k: &str| a.iter().position(|s| s == k).map(|i| a[i + 1].clone());
     let npx: usize = opt("--pixels").map(|s| s.parse()).transpose()?.unwrap_or(300);
     let view = View::open(&a[1])?;
+    let exp = Experiment::open(std::path::Path::new(&a[1]).parent().unwrap_or(std::path::Path::new(".")))?;
+    let lambda = LIGHT * 1e3 / exp.carrier_hz;
     let span = view.u.len() as f64 * 600.;
     let dt = 2.;
     let nt = (span / dt) as usize;
@@ -80,9 +82,9 @@ fn main() -> Result<()> {
                             let z = (1. - rr).sqrt();
                             let x: V = [0, 1, 2].map(|k| e * ee[k] + n * en[k] + z * uc[k]);
                             let m0 = reflect(x, wc);
-                            let full = coherence(us, 0, nt, x, m0);
-                            let mid = if n2 <= nt { coherence(us, nt / 2 - n2 / 2, nt / 2 + n2 / 2, x, m0) } else { f64::NAN };
-                            let short = if n05 <= nt { coherence(us, nt / 2 - n05 / 2, nt / 2 + n05 / 2, x, m0) } else { f64::NAN };
+                            let full = coherence(us, 0, nt, x, m0, lambda);
+                            let mid = if n2 <= nt { coherence(us, nt / 2 - n2 / 2, nt / 2 + n2 / 2, x, m0, lambda) } else { f64::NAN };
+                            let short = if n05 <= nt { coherence(us, nt / 2 - n05 / 2, nt / 2 + n05 / 2, x, m0, lambda) } else { f64::NAN };
                             let mut len = 0.;
                             let mut prev = reflect(x, view.axis(0.));
                             for k in 1..=48 {
@@ -107,13 +109,13 @@ fn main() -> Result<()> {
     }
     let o = hdf5::File::create(&a[2])?;
     save_vec(&o, "disk_axis_km", &axis)?;
-    save_vec(&o, "mirror_point_gain_4h_db", &c4)?;
+    save_vec(&o, "mirror_point_gain_full_db", &c4)?;
     save_vec(&o, "mirror_point_gain_2h_db", &c2)?;
     save_vec(&o, "mirror_point_gain_30min_db", &c05)?;
     save_vec(&o, "mirror_path_length_km", &track)?;
     save_vec(&o, "doppler_equator_axis_mid", &wc)?;
     save_vec(&o, "line_of_sight_mid", &uc)?;
-    text(&o, "processing", "Disk pixels (orthographic at mid-night, lunar north up, lunar east right, km, row-major north index). mirror_point_gain_*_db: 20 log10 of the Hann-weighted coherence of the look-centre north-south mirror point with the focusing phase history of the pixel, sphere of radius 1737.4 km, 440 MHz; 4h is the whole night, 2h the middle 2 h, 30min the middle 30 min. mirror_path_length_km: path swept by the instantaneous mirror point during the night.")?;
+    text(&o, "processing", "Disk pixels (orthographic at mid-night, lunar north up, lunar east right, km, row-major north index). mirror_point_gain_*_db: 20 log10 of the Hann-weighted coherence of the look-centre north-south mirror point with the focusing phase history of the pixel, sphere of radius 1737.4 km, at the experiment carrier; full is the whole night, 2h the middle 2 h, 30min the middle 30 min. mirror_path_length_km: path swept by the instantaneous mirror point during the night.")?;
     if let Some(png) = opt("--png") {
         let mut fig = Figure::new(IntendedUse::Custom { width_mm: 250., font_pt: 9. });
         fig.width_mm = 250.;
@@ -123,8 +125,8 @@ fn main() -> Result<()> {
         let fields: [(&Vec<f64>, [f64; 2], &str); 4] = [
             (&c05, [-40., 0.], "Mirror-point gain, 30 min look (dB)"),
             (&c2, [-40., 0.], "Mirror-point gain, 2 h look (dB)"),
-            (&c4, [-40., 0.], "Mirror-point gain, 4 h look (dB)"),
-            (&track, [0., 2000.], "Mirror path in 4 h (km)"),
+            (&c4, [-40., 0.], "Mirror-point gain, whole night (dB)"),
+            (&track, [0., 2000.], "Mirror path, whole night (km)"),
         ];
         for (p, (v, lim, label)) in fields.iter().enumerate() {
             let sc = fig.scale(Scale::new(*lim, Normalization::Linear, power_colormap())?);
