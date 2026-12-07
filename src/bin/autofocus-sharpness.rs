@@ -1,6 +1,6 @@
 //! Common-phase autofocus by maximising image sharpness at several lunar sites.
 //!
-//! autofocus-sharpness ROOT OUT_H5 [--phase PRIOR_H5] [--block-seconds B] [--lambda L]
+//! autofocus-sharpness ROOT OUT_H5 [--phase PRIOR_H5] [--pulse-mask MASK_H5] [--block-seconds B] [--lambda L]
 //!     [--iterations N] --region LON LAT EAST_KM NORTH_KM [--region ...]
 //!     [--half-km H] [--step-km S] [--time-offset S] [--delay-bias D] [--points POINTS_H5 ...]
 //!     [--look-seconds L]
@@ -71,6 +71,7 @@ struct Region {
 struct Options {
     out: PathBuf,
     prior: Option<PathBuf>,
+    pulse_mask: Option<PathBuf>,
     block_s: f64,
     lambda: f64,
     iterations: usize,
@@ -590,6 +591,10 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         }
         None => None,
     };
+    let mask: Vec<f64> = match &o.pulse_mask {
+        Some(p) => read_pulse_mask(p)?,
+        None => Vec::new(),
+    };
     let mut g = vec![Complex32::default(); np * nbl];
     let sinc = Sinc::new();
     let mut planner = FftPlanner::new();
@@ -617,7 +622,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         let mut row = vec![C::default(); nf];
         for (i, &utc) in time.iter().enumerate() {
             let t = utc - epoch;
-            if !(0. ..span()).contains(&t) {
+            if !(0. ..span()).contains(&t) || is_masked(&mask, utc) {
                 continue;
             }
             row.fill(C::default());
@@ -716,12 +721,13 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().collect();
     ensure!(a.len() >= 3, "usage: autofocus-sharpness ROOT OUT_H5 [options] --region LON LAT E N ...");
-    let mut o = Options { out: a[2].clone().into(), prior: None, block_s: 10., lambda: 1e-4, iterations: 60, regions: Vec::new(), half_km: 4., step_km: 0.05, time_offset: 0., delay_bias: 0., rate_knot_s: None, window_s: 300., mu: 1e3, look_s: LOOK_S };
+    let mut o = Options { out: a[2].clone().into(), prior: None, pulse_mask: None, block_s: 10., lambda: 1e-4, iterations: 60, regions: Vec::new(), half_km: 4., step_km: 0.05, time_offset: 0., delay_bias: 0., rate_knot_s: None, window_s: 300., mu: 1e3, look_s: LOOK_S };
     let mut i = 3;
     let num = |i: usize| -> Result<f64> { Ok(a.get(i).ok_or_else(|| anyhow::anyhow!("missing value"))?.parse()?) };
     while i < a.len() {
         match a[i].as_str() {
             "--phase" => { o.prior = Some(a.get(i + 1).ok_or_else(|| anyhow::anyhow!("--phase FILE"))?.into()); i += 2; }
+            "--pulse-mask" => { o.pulse_mask = Some(a.get(i + 1).ok_or_else(|| anyhow::anyhow!("--pulse-mask FILE"))?.into()); i += 2; }
             "--block-seconds" => { o.block_s = num(i + 1)?; i += 2; }
             "--lambda" => { o.lambda = num(i + 1)?; i += 2; }
             "--iterations" => { o.iterations = num(i + 1)? as usize; i += 2; }

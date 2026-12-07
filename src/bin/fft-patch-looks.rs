@@ -1,7 +1,7 @@
 //! Patch imaging by centre-referenced motion compensation and a 2-D non-uniform FFT.
 //!
 //! fft-patch-looks ROOT --centre LON_DEG LAT_DEG [--law SCATTERING_LAW_H5] [--out DIR]
-//!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM] [--phase CORRECTION_H5]
+//!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM] [--phase CORRECTION_H5] [--pulse-mask MASK_H5]
 //!     [--look-seconds L] [--cell-km C] [--cells N] [--time-offset S] [--centres CENTRES_H5]
 //! --centres images every listed centre (lon_deg, lat_deg, index) in one pass over the echoes,
 //! writing patch-NNNNN.h5 for each and skipping those already present.
@@ -16,6 +16,7 @@
 //!
 //! --phase adds a common per-pulse phase psi(utc) (datasets utc_s, phase_rad) after motion
 //! compensation, e.g. an estimated ionospheric or clock phase.
+//! --pulse-mask skips the pulses listed in masked_utc_s of a pulse-mask product (interference).
 //!
 //! --simulate replaces the recorded echoes with a unit point scatterer on the LOLA surface at
 //! the given patch offset, synthesised with its own exact nonlinear delay and carrier phase
@@ -90,6 +91,7 @@ struct Options {
     sub: usize,
     simulate: Option<(f64, f64)>,
     phase: Option<PathBuf>,
+    pulse_mask: Option<PathBuf>,
     look_s: f64,
     cell_km: f64,
     time_offset: f64,
@@ -504,6 +506,11 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         None => None,
     };
 
+    let mask: Vec<f64> = match &o.pulse_mask {
+        Some(p) => read_pulse_mask(p)?,
+        None => Vec::new(),
+    };
+    let mut masked_pulses = 0usize;
     let mut planner = FftPlanner::new();
     let mut plans: std::collections::HashMap<usize, std::sync::Arc<dyn rustfft::Fft<f64>>> = std::collections::HashMap::new();
     for p in &patches {
@@ -543,6 +550,10 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         for (i, &utc) in time.iter().enumerate() {
             let t = utc - epoch;
             if !(0. ..span()).contains(&t) {
+                continue;
+            }
+            if !simulate && is_masked(&mask, utc) {
+                masked_pulses += 1;
                 continue;
             }
             let pk = pointing.partition_point(|v| v.0 <= utc).saturating_sub(1).min(pointing.len() - 2);
@@ -618,8 +629,10 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     }
     let mut total_used = 0usize;
     world.all_reduce_into(&used, &mut total_used, SystemOperation::sum());
+    let mut total_masked = 0usize;
+    world.all_reduce_into(&masked_pulses, &mut total_masked, SystemOperation::sum());
     if rank0 {
-        println!("{total_used} pulses gridded into {} patches in {:.0} s", patches.len(), t_read.elapsed().as_secs_f64());
+        println!("{total_used} pulses gridded ({total_masked} masked) into {} patches in {:.0} s", patches.len(), t_read.elapsed().as_secs_f64());
     }
 
     let chip_points: Vec<(f64, f64)> = match &o.chips {
@@ -764,6 +777,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         save_vec(&out, "time_offset_s", &[o.time_offset])?;
         save_vec(&out, "delay_bias_s", &[o.delay_bias])?;
         save_vec(&out, "phase_correction_applied", &[if o.phase.is_some() { 1. } else { 0. }])?;
+        save_vec(&out, "pulse_mask_applied", &[if o.pulse_mask.is_some() { 1. } else { 0. }])?;
         save_vec(&out, "fold_phase_rms_rad_at_10km", &looks.iter().map(|l| l.fold_phase_rms).collect::<Vec<_>>())?;
         save_vec(&out, "scattering_law_parameters", &law)?;
         if !chip_points.is_empty() {
@@ -809,7 +823,7 @@ fn surface_model(t: &Terrain) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, look_s: 1800., cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -869,6 +883,10 @@ fn options() -> Result<Options> {
             }
             "--phase" => {
                 o.phase = Some(value(i)?.into());
+                i += 1;
+            }
+            "--pulse-mask" => {
+                o.pulse_mask = Some(value(i)?.into());
                 i += 1;
             }
             "--sub" => {

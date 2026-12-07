@@ -205,6 +205,17 @@ pub fn text(f: &hdf5::File, name: &str, s: &str) -> Result<()> {
 pub fn read_vec(f: &hdf5::File, k: &str) -> Result<Vec<f64>> {
     Ok(f.dataset(k)?.read_raw::<f64>()?)
 }
+/// Sorted UTC times (s) of interference-masked pulses from a pulse-mask product.
+pub fn read_pulse_mask(path: &std::path::Path) -> Result<Vec<f64>> {
+    let mut t = read_vec(&hdf5::File::open(path)?, "masked_utc_s")?;
+    t.sort_by(f64::total_cmp);
+    Ok(t)
+}
+/// Whether the pulse at `utc` is in the sorted masked list (matched within 1 microsecond).
+pub fn is_masked(mask: &[f64], utc: f64) -> bool {
+    let k = mask.partition_point(|&m| m < utc - 1e-6);
+    k < mask.len() && mask[k] <= utc + 1e-6
+}
 /// Radar experiment layout of a product root, read from its sector-states.h5. Roots made before
 /// these datasets existed are the 27 November 2026 4 MHz experiment, whose values are the defaults.
 #[derive(Clone, Debug)]
