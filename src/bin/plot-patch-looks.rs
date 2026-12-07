@@ -23,15 +23,17 @@ mod frame;
 use frame::Frame;
 
 const R: f64 = 1737.4;
-const EPOCH: &str = "2026-11-27T16:51:58.952250Z";
 
 /// Unit east/north directions of increasing delay and increasing Doppler frequency at the
 /// patch centre for each look, from the cached 10-minute Chebyshev frame blocks.
 fn directions(path: &Path, centre: &[f64], utc: &[f64]) -> Result<Vec<([f64; 2], [f64; 2])>> {
     let g = hdf5::File::open(path)?;
     let raw = read_vec(&g, "frames")?;
-    ensure!(raw.len() == 24 * 13 * 36, "unexpected frame cache shape");
-    let epoch = chrono::DateTime::parse_from_rfc3339(EPOCH)?.timestamp_micros() as f64 * 1e-6;
+    let exp = Experiment::open(path.parent().unwrap_or(Path::new(".")))?;
+    frame::set_ipp(exp.ipp_s);
+    let nb = exp.blocks();
+    ensure!(raw.len() == nb * 13 * 36, "unexpected frame cache shape");
+    let epoch = exp.epoch;
     let (lon, lat) = (centre[0].to_radians(), centre[1].to_radians());
     let up = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
     let east = [-lon.sin(), lon.cos(), 0.];
@@ -42,7 +44,7 @@ fn directions(path: &Path, centre: &[f64], utc: &[f64]) -> Result<Vec<([f64; 2],
     let mut out = Vec::new();
     for w in utc.chunks_exact(2) {
         let t = 0.5 * (w[0] + w[1]) - epoch;
-        let block = ((t / 600.) as usize).min(23);
+        let block = ((t / 600.) as usize).min(nb - 1);
         let x = ((t - 600. * block as f64 - 300.) / 300.).clamp(-1., 1.);
         let frames: Vec<_> = raw[block * 13 * 36..(block + 1) * 13 * 36]
             .chunks_exact(36)
