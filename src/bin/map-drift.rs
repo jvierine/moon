@@ -281,17 +281,18 @@ fn fit_drift(a: &[String]) -> Result<()> {
             mid = m.clone();
         }
         ensure!(m == mid, "{path}: different looks");
+        // The quality cut is applied per look: a patch drops out only of the looks it fails.
         for p in 0..np {
-            if (0..looks).all(|k| q[p * looks + k] >= min_q) {
-                for k in 0..looks {
+            for k in 0..looks {
+                if q[p * looks + k] >= min_q {
                     per_look[k].push(-d[p * looks + k] * g[p * looks + k] / c);
                 }
             }
         }
     }
     let looks = mid.len();
-    let used = per_look[0].len();
-    ensure!(used >= 3, "too few patches pass the quality cut");
+    let used = per_look.iter().map(|v| v.len()).min().unwrap_or(0);
+    ensure!(used >= 3, "a look has fewer than 3 patches passing the quality cut");
     let fk: Vec<f64> = per_look.iter().map(|v| median(v.clone())).collect();
     let mad: Vec<f64> = per_look.iter().zip(&fk).map(|(v, m)| 1.4826 * median(v.iter().map(|x| (x - m).abs()).collect()) / (v.len() as f64).sqrt()).collect();
     // The measured shift of look k is against the mean of the other looks.
