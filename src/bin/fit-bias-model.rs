@@ -27,7 +27,6 @@ mod frame;
 use frame::Frame;
 
 const R: f64 = 1737.4;
-const FC: f64 = 440e6;
 const C_KM: f64 = 299_792.458;
 
 /// Least squares with k unknowns via normal equations and Gaussian elimination.
@@ -63,7 +62,9 @@ fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     ensure!(a.len() >= 3, "usage: fit-bias-model ROOT PATCH_H5=SHIFTS_H5...");
     let root = Path::new(&a[1]);
-    let epoch = chrono::DateTime::parse_from_rfc3339("2026-11-27T16:51:58.952250Z")?.timestamp_micros() as f64 * 1e-6;
+    let exp = Experiment::open(root)?;
+    frame::set_ipp(exp.ipp_s);
+    let (epoch, fc, nblock) = (exp.epoch, exp.carrier_hz, exp.blocks());
     let raw = read_vec(&hdf5::File::open(root.join("sector-states.h5"))?, "frames")?;
     let blocks: Vec<Vec<Frame>> = raw
         .chunks_exact(13 * 36)
@@ -87,7 +88,7 @@ fn main() -> Result<()> {
         let tau: Vec<Vec<f64>> = blocks.iter().map(|fr| fit(&fr.iter().map(|f| f.delay(x)).collect::<Vec<_>>())).collect();
         let mu: Vec<Vec<f64>> = blocks.iter().map(|fr| fit(&fr.iter().map(|f| f.incidence_cos(x)).collect::<Vec<_>>())).collect();
         let at = |c: &Vec<Vec<f64>>, t: f64| {
-            let b = ((t / 600.) as usize).min(23);
+            let b = ((t / 600.) as usize).min(nblock - 1);
             eval(&c[b], ((t - 600. * b as f64 - 300.) / 300.).clamp(-1., 1.))
         };
         for k in 0..sr.len() {
@@ -120,7 +121,7 @@ fn main() -> Result<()> {
     ] {
         let rows: Vec<(Vec<f64>, f64)> = drows
             .iter()
-            .map(|&(v, acc, y)| (cols.iter().map(|&c| [1., v, -FC * acc][c]).collect(), y))
+            .map(|&(v, acc, y)| (cols.iter().map(|&c| [1., v, -fc * acc][c]).collect(), y))
             .collect();
         let (p, rms) = lsq(&rows);
         let mut s = String::new();
@@ -161,7 +162,7 @@ fn main() -> Result<()> {
     let rows: Vec<(Vec<f64>, f64)> = drows
         .iter()
         .zip(&meta)
-        .map(|(&(_, acc, y), m)| ((0..4).map(|c| if c == 0 { 1. } else if c - 1 == win(m.0) { -FC * acc } else { 0. }).collect(), y))
+        .map(|(&(_, acc, y), m)| ((0..4).map(|c| if c == 0 { 1. } else if c - 1 == win(m.0) { -fc * acc } else { 0. }).collect(), y))
         .collect();
     let (p, rms) = lsq(&rows);
     println!("Doppler, common offset and one time tag per third of the night: rms {:.3} mHz, c_f = {:.3} mHz", rms * 1e3, p[0] * 1e3);
@@ -179,7 +180,7 @@ fn main() -> Result<()> {
         println!(
             "  looks {:2}-{:2} (mid {}-{}): dt = {:+.4} s   c_t = {:.3} us   mean fc*tddot = {:.4} Hz/s",
             ks[0] + 1, ks[ks.len() - 1] + 1, stamp(ks[0]), stamp(ks[ks.len() - 1]), p[w + 1], q[w] * 1e6,
-            FC * tddot.iter().sum::<f64>() / tddot.len() as f64
+            fc * tddot.iter().sum::<f64>() / tddot.len() as f64
         );
     }
     println!("per look: mid UTC, site, tdot (us/s), fc*tddot (Hz/s), df (mHz), dtau (us)");
@@ -188,7 +189,7 @@ fn main() -> Result<()> {
     for i in order {
         println!(
             "  {} {:18} {:+8.4} {:+8.4} {:+8.2} {:+7.2}",
-            &lunar_sar::stamp(meta[i].1)[11..19], meta[i].2, drows[i].0 * 1e6, FC * drows[i].1, drows[i].2 * 1e3, trows[i].2 * 1e6
+            &lunar_sar::stamp(meta[i].1)[11..19], meta[i].2, drows[i].0 * 1e6, fc * drows[i].1, drows[i].2 * 1e3, trows[i].2 * 1e6
         );
     }
     Ok(())
