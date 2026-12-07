@@ -5,8 +5,9 @@
 //! For every decoded pulse of ROOT (the experiment's echo shards), the mean power of the last
 //! fraction F (default 0.1) of the receive window is computed. That part lies beyond the far limb
 //! of the Moon, so it holds only noise and interference. Pulses whose tail power exceeds K
-//! (default 3) times the noise level are masked; the noise level is the median tail power over
-//! all pulses (a detection statistic, not a data product). OUT_H5 holds utc_s, tail_power and
+//! (default 3) times the local noise level are masked; the noise level is the median tail power
+//! of the pulse's 600 s block (a detection statistic, not a data product), which follows the slow
+//! sky-noise drift. OUT_H5 holds utc_s, tail_power and
 //! masked (1 = masked) for every pulse in time order, masked_utc_s for fft-patch-looks and
 //! autofocus-sharpness --pulse-mask, and the threshold settings.
 use anyhow::{ensure, Result};
@@ -54,20 +55,33 @@ fn main() -> Result<()> {
     })?;
     let mut all: Vec<(f64, f64)> = per.into_iter().flatten().collect();
     all.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut p: Vec<f64> = all.iter().map(|x| x.1).collect();
-    p.sort_by(f64::total_cmp);
-    let noise = p[p.len() / 2];
-    let masked: Vec<f64> = all.iter().map(|x| if x.1 > k * noise { 1. } else { 0. }).collect();
+    // Local noise level: median tail power of the 600 s geometry block holding the pulse.
+    let block = |u: f64| (((u - exp.epoch) / 600.).floor().max(0.)) as usize;
+    let nblk = all.iter().map(|x| block(x.0)).max().unwrap_or(0) + 1;
+    let mut per_block: Vec<Vec<f64>> = vec![Vec::new(); nblk];
+    for x in &all {
+        per_block[block(x.0)].push(x.1);
+    }
+    let noise_block: Vec<f64> = per_block
+        .iter_mut()
+        .map(|v| {
+            v.sort_by(f64::total_cmp);
+            if v.is_empty() { f64::NAN } else { v[v.len() / 2] }
+        })
+        .collect();
+    let noise_of: Vec<f64> = all.iter().map(|x| noise_block[block(x.0)]).collect();
+    let masked: Vec<f64> = all.iter().zip(&noise_of).map(|(x, n)| if x.1 > k * n { 1. } else { 0. }).collect();
     let bad: Vec<f64> = all.iter().zip(&masked).filter(|(_, m)| **m > 0.).map(|(x, _)| x.0).collect();
-    println!("{} pulses, {} masked ({:.2} %), threshold {k} x noise {noise:.4e}", all.len(), bad.len(), 100. * bad.len() as f64 / all.len() as f64);
+    println!("{} pulses, {} masked ({:.2} %), threshold {k} x the 600 s block median", all.len(), bad.len(), 100. * bad.len() as f64 / all.len() as f64);
     let o = hdf5::File::create(&a[2])?;
     save_vec(&o, "utc_s", &all.iter().map(|x| x.0).collect::<Vec<_>>())?;
     save_vec(&o, "tail_power", &all.iter().map(|x| x.1).collect::<Vec<_>>())?;
     save_vec(&o, "masked", &masked)?;
     save_vec(&o, "masked_utc_s", &bad)?;
-    save_vec(&o, "noise_tail_power", &[noise])?;
+    save_vec(&o, "noise_tail_power", &noise_of)?;
+    save_vec(&o, "block_noise_tail_power", &noise_block)?;
     save_vec(&o, "threshold_factor", &[k])?;
     save_vec(&o, "tail_fraction", &[tail])?;
-    text(&o, "processing", &format!("Per pulse, mean power of the last {tail} of the decoded receive window (beyond the far limb). Masked where it exceeds {k} times the median over all pulses."))?;
+    text(&o, "processing", &format!("Per pulse, mean power of the last {tail} of the decoded receive window (beyond the far limb). Masked where it exceeds {k} times the median of its 600 s block (noise_tail_power per pulse, block_noise_tail_power per block from the experiment epoch)."))?;
     Ok(())
 }
