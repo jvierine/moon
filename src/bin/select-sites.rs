@@ -32,6 +32,7 @@ use frame::Frame;
 mod geom;
 
 const R: f64 = 1737.4;
+static PASS_EQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const WIDTH: usize = 109164;
 const HEIGHT: usize = 54582;
 const PIXEL_M: f64 = 100.;
@@ -169,6 +170,7 @@ fn main() -> Result<()> {
                             if eq < min_eq {
                                 return None;
                             }
+                            PASS_EQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             // Relief about a plane from LOLA, every 500 m.
                             let nd = (2. * half / 0.5) as usize + 1;
                             let mut rows = Vec::with_capacity(nd * nd);
@@ -181,6 +183,9 @@ fn main() -> Result<()> {
                                 }
                             }
                             let relief = plane_rms(&rows);
+                            if PASS_EQ.load(std::sync::atomic::Ordering::Relaxed) == 1 {
+                                println!("example relief {relief:.1} m, first height {:.1} m", rows[0].2);
+                            }
                             if !(relief <= max_relief) {
                                 return None;
                             }
@@ -202,6 +207,7 @@ fn main() -> Result<()> {
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     let mut ok: Vec<[f64; 6]> = scored.into_iter().flatten().collect();
+    println!("{} pass incidence and Doppler-equator cuts", PASS_EQ.load(std::sync::atomic::Ordering::Relaxed));
     println!("{} candidates, {} pass incidence, Doppler-equator and relief cuts", cand.len(), ok.len());
     ok.sort_by(|x, y| y[5].total_cmp(&x[5]));
     let unit = |v: &[f64; 6]| {
