@@ -137,7 +137,7 @@ fn render(path: &Path, out: &Path, median: bool, win: Option<&[f64]>, title: Opt
     let stat = if median { "Median" } else { "Mean" };
     let sub = match res {
         Some((r, dop)) => format!("{stat} of {shown_looks} ×{look} looks; resolution {:.0} m range × {:.0} m Doppler; {cell} m cells", 1e3 * r, 1e3 * dop),
-        None => format!("{stat} of {shown_looks} ×{look} looks, {cell} m cells, 440 MHz"),
+        None => format!("{stat} of {shown_looks} ×{look} looks, {cell} m cells, {:.0} MHz", 1e-6 * read_vec(&h, "carrier_hz").ok().and_then(|v| v.first().copied()).unwrap_or(440e6)),
     };
     fig.heading(format!("{name} at {place}"), Some(&sub))?;
     fig.save(out)?;
