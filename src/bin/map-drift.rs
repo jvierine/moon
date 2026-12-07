@@ -12,12 +12,13 @@
 //!   of Doppler-direction shift on the added Doppler (in km, via each patch's gradient) and
 //!   prints the factor c in shift = c * f_added / gradient (expected about +1 or -1).
 //! map-drift fit OUT_PHASE_H5 PRIOR_PHASE_H5 C MEASURE_H5... [--knot-s K] [--lambda L]
-//!   [--min-quality Q]
+//!   [--min-quality Q] [--carrier-hz F]
 //!   The added Doppler that cancels each look's shift is f = -shift * gradient / c; its
 //!   median over patches per look is fitted by a piecewise-linear f(t) with knots every K s
 //!   (default 1200), averaged over each look's Hann window, with a second-difference penalty L
 //!   (default 1e-2). The correction phase 2 pi * integral f dt (mean removed) is added to the
-//!   prior. Relative shifts do not see a constant Doppler error, so f has zero mean.
+//!   prior. Relative shifts do not see a constant Doppler error, so f has zero mean. tec_tecu is
+//!   the phase as one-way slant TEC at carrier F (default 440 MHz).
 use anyhow::{ensure, Result};
 use lunar_sar::{
     cheby::{eval, fit},
@@ -33,14 +34,16 @@ mod frame;
 use frame::Frame;
 
 const R: f64 = 1737.4;
-const EPOCH: &str = "2026-11-27T16:51:58.952250Z";
 
 /// Unit east/north directions of increasing delay and Doppler at the patch centre per look.
 fn directions(path: &Path, centre: &[f64], utc: &[f64]) -> Result<Vec<([f64; 2], [f64; 2])>> {
     let g = hdf5::File::open(path)?;
     let raw = read_vec(&g, "frames")?;
-    ensure!(raw.len() == 24 * 13 * 36, "unexpected frame cache shape");
-    let epoch = chrono::DateTime::parse_from_rfc3339(EPOCH)?.timestamp_micros() as f64 * 1e-6;
+    let exp = Experiment::open(path.parent().unwrap_or(Path::new(".")))?;
+    frame::set_ipp(exp.ipp_s);
+    let nb = exp.blocks();
+    ensure!(raw.len() == nb * 13 * 36, "unexpected frame cache shape");
+    let epoch = exp.epoch;
     let (lon, lat) = (centre[0].to_radians(), centre[1].to_radians());
     let up = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
     let east = [-lon.sin(), lon.cos(), 0.];
@@ -50,7 +53,7 @@ fn directions(path: &Path, centre: &[f64], utc: &[f64]) -> Result<Vec<([f64; 2],
     let mut out = Vec::new();
     for w in utc.chunks_exact(2) {
         let t = 0.5 * (w[0] + w[1]) - epoch;
-        let block = ((t / 600.) as usize).min(23);
+        let block = ((t / 600.) as usize).min(nb - 1);
         let x = ((t - 600. * block as f64 - 300.) / 300.).clamp(-1., 1.);
         let frames: Vec<_> = raw[block * 13 * 36..(block + 1) * 13 * 36].chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
         let delays: Vec<[f64; 3]> = frames.iter().map(|f| points.map(|p| f.delay(p))).collect();
@@ -263,7 +266,10 @@ fn fit_drift(a: &[String]) -> Result<()> {
     let knot_s: f64 = take("--knot-s").map(|s| s.parse()).transpose()?.unwrap_or(1200.);
     let lambda: f64 = take("--lambda").map(|s| s.parse()).transpose()?.unwrap_or(1e-2);
     let min_q: f64 = take("--min-quality").map(|s| s.parse()).transpose()?.unwrap_or(0.);
-    ensure!(a.len() >= 6, "usage: map-drift fit OUT_PHASE_H5 PRIOR_PHASE_H5 C MEASURE_H5... [--knot-s K] [--lambda L] [--min-quality Q]");
+    let carrier: f64 = take("--carrier-hz").map(|s| s.parse()).transpose()?.unwrap_or(440e6);
+    // Two-way carrier phase advance per TECU: 2 * 40.3e16 / (c f) cycles (6.11 at 440 MHz).
+    let cycles_per_tecu = 2. * 40.3e16 / (LIGHT * 1e3 * carrier);
+    ensure!(a.len() >= 6, "usage: map-drift fit OUT_PHASE_H5 PRIOR_PHASE_H5 C MEASURE_H5... [--knot-s K] [--lambda L] [--min-quality Q] [--carrier-hz F]");
     let c: f64 = a[4].parse()?;
     // Per look: added Doppler that cancels each patch's shift; median over patches.
     let mut per_look: Vec<Vec<f64>> = Vec::new();
@@ -356,7 +362,7 @@ fn fit_drift(a: &[String]) -> Result<()> {
     let o = hdf5::File::create(&a[2])?;
     save_vec(&o, "utc_s", &t)?;
     save_vec(&o, "phase_rad", &total)?;
-    save_vec(&o, "tec_tecu", &total.iter().map(|p| -p / (std::f64::consts::TAU * 6.11)).collect::<Vec<_>>())?;
+    save_vec(&o, "tec_tecu", &total.iter().map(|p| -p / (std::f64::consts::TAU * cycles_per_tecu)).collect::<Vec<_>>())?;
     save_vec(&o, "map_drift_phase_rad", &add)?;
     save_vec(&o, "look_mid_utc_s", &mid)?;
     save_vec(&o, "look_added_doppler_hz", &fk)?;
