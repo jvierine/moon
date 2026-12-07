@@ -30,6 +30,12 @@ pub fn decode(
     let mut times = vec![];
     let mut gates = vec![];
     let mut fdv = vec![];
+    // Echoes are appended to a chunked, resizable dataset every FLUSH pulses, so memory stays
+    // bounded at any bandwidth.
+    const FLUSH: usize = 256;
+    let out = hdf5::File::create(root.join(&cfg.echo_dir).join(format!("rank-{:03}.h5", w.rank())))?;
+    let mut echo: Option<hdf5::Dataset> = None;
+    let mut written = 0usize;
     let mut iq = Vec::<f32>::new();
     let mut els = vec![];
     let mut source = Vec::<u32>::new();
@@ -53,7 +59,7 @@ pub fn decode(
             }
             ensure!(
                 h.fs == cfg.fs
-                    && h.bandwidth()? == if cfg.fs == 400e3 { 300e3 } else { 4e6 }
+                    && h.bandwidth()? == if cfg.fs == 400e3 { 300e3 } else { cfg.fs }
                     && h.freq == cfg.fc
                     && h.pulse_us == 2000.
                     && h.ipp_us == cfg.ipp * 1e6,
@@ -90,6 +96,9 @@ pub fn decode(
                 iq.extend([z.re as f32, z.im as f32]);
             }
             times.push(h.utc);
+            if times.len() - written == FLUSH {
+                append(&out, &mut echo, &mut iq, &mut written, times.len(), ns)?;
+            }
             gates.push(gate);
             fdv.push(fd);
             els.push(h.el);
@@ -98,14 +107,8 @@ pub fn decode(
         }
     }
     ensure!(!times.is_empty(), "no pulses on rank");
-    let h = hdf5::File::create(
-        root.join(&cfg.echo_dir)
-            .join(format!("rank-{:03}.h5", w.rank())),
-    )?;
-    h.new_dataset::<f32>()
-        .shape((times.len(), ns, 2))
-        .create("complex_echo")?
-        .write_raw(&iq)?;
+    append(&out, &mut echo, &mut iq, &mut written, times.len(), ns)?;
+    let h = out;
     for (name, v) in [
         ("utc_s", times.clone()),
         ("gate_start_s", gates),
@@ -162,6 +165,23 @@ pub fn decode(
         save_vec(&h, "pulse_count", &[nt as f64])?;
         println!("Decoded {nt} native-bandwidth pulses");
     }
+    Ok(())
+}
+/// Appends the buffered rows (pulses written..upto) of complex_echo (pulse, sample, re/im).
+fn append(f: &hdf5::File, ds: &mut Option<hdf5::Dataset>, iq: &mut Vec<f32>, written: &mut usize, upto: usize, ns: usize) -> Result<()> {
+    if upto == *written {
+        return Ok(());
+    }
+    if ds.is_none() {
+        *ds = Some(f.new_dataset::<f32>().chunk((16, ns, 2)).shape((0.., ns, 2)).create("complex_echo")?);
+    }
+    let d = ds.as_ref().unwrap();
+    ensure!(iq.len() == (upto - *written) * ns * 2, "echo buffer size");
+    d.resize((upto, ns, 2))?;
+    let a = ndarray::ArrayView3::from_shape((upto - *written, ns, 2), &iq[..])?;
+    d.write_slice(&a, (*written..upto, .., ..))?;
+    iq.clear();
+    *written = upto;
     Ok(())
 }
 pub fn geometry(root: &Path, cfg: &crate::patch_focus::Config) -> Result<()> {
@@ -224,6 +244,12 @@ pub fn geometry(root: &Path, cfg: &crate::patch_focus::Config) -> Result<()> {
         save_vec(&h, "mid_frames", &mids)?;
         save_vec(&h, "view_velocity", &velocity)?;
         save_vec(&h, "holdout_max_phase_rad", &[max_phase])?;
+        save_vec(&h, "epoch_utc_s", &[cfg.epoch])?;
+        save_vec(&h, "span_s", &[cfg.blocks as f64 * 600.])?;
+        save_vec(&h, "carrier_hz", &[cfg.fc])?;
+        save_vec(&h, "sample_rate_hz", &[cfg.fs])?;
+        save_vec(&h, "ipp_s", &[cfg.ipp])?;
+        save_vec(&h, "echo_shards", &[cfg.shards as f64])?;
         let mut ts = vec![];
         let mut near = vec![];
         let mut fd = vec![];

@@ -1,4 +1,5 @@
-//! Configured native waveform decoding; both radar bandwidths use the same implementation.
+//! Configured native waveform decoding; all radar bandwidths use the same implementation.
+//! decode-patch-echoes ROOT [--300khz | --16mhz] [--geometry-only]
 use anyhow::Result;
 use mpi::traits::*;
 use std::path::Path;
@@ -8,6 +9,8 @@ fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     let cfg = if a.iter().any(|v| v == "--300khz") {
         lunar_sar::patch_focus::Config::lfm300(w.size() as usize)
+    } else if a.iter().any(|v| v == "--16mhz") {
+        lunar_sar::patch_focus::Config::sixteen_mhz()
     } else {
         lunar_sar::patch_focus::Config::four_mhz()
     };

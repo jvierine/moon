@@ -1,6 +1,11 @@
 //! Locally linear barycentric states for sub-0.1-second light-time iterations.
 use crate::spice::{add, mul, norm, sub, Spice, V};
 use anyhow::Result;
+static IPP: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+/// Sets the inter-pulse period used by Frame::delay for the rest of the process (first call wins).
+pub fn set_ipp(ipp: f64) {
+    let _ = IPP.set(ipp);
+}
 #[derive(Clone)]
 pub struct Frame {
     pub data: [f64; 36],
@@ -49,8 +54,9 @@ impl Frame {
         }
         y
     }
+    /// Two-way delay with the experiment's inter-pulse period (set_ipp; 0.062 s by default).
     pub fn delay(&self, x: V) -> f64 {
-        self.delay_with_ipp(x, 0.062)
+        self.delay_with_ipp(x, *IPP.get().unwrap_or(&0.062))
     }
     pub fn delay_with_ipp(&self, x: V, ipp: f64) -> f64 {
         let mut q = 0.02;

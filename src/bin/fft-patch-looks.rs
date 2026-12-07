@@ -54,10 +54,23 @@ mod scatter;
 use frame::Frame;
 
 const R: f64 = 1737.4;
-const FC: f64 = 440e6;
-const FS: f64 = 4e6;
-const IPP: f64 = 0.062;
-const SPAN_S: f64 = 14400.; // observation length after the epoch
+/// Experiment layout of the product root (carrier, sample rate, IPP, epoch, span, echoes).
+static EXP: std::sync::OnceLock<Experiment> = std::sync::OnceLock::new();
+fn exp() -> &'static Experiment {
+    EXP.get().expect("experiment layout is read before use")
+}
+fn fc() -> f64 {
+    exp().carrier_hz
+}
+fn fs() -> f64 {
+    exp().sample_rate_hz
+}
+fn ipp() -> f64 {
+    exp().ipp_s
+}
+fn span() -> f64 {
+    exp().span_s
+}
 const CELLS: usize = 240; // default cells per side
 const STEP_KM: f64 = 1.0; // finite-difference step for the delay gradient
 
@@ -255,7 +268,7 @@ fn setup_patch(
 
     // Per-look imaging plane from the gradient history inside each Hann window.
     let len = o.look_s;
-    let nlooks = ((SPAN_S - len) / (0.5 * len)).floor() as usize + 1;
+    let nlooks = ((span() - len) / (0.5 * len)).floor() as usize + 1;
     let mut looks = vec![Look::default(); nlooks];
     for (k, lk) in looks.iter_mut().enumerate() {
         let ts: Vec<f64> = (0..=360).map(|i| 0.5 * len * k as f64 + len * i as f64 / 360.).collect();
@@ -279,15 +292,15 @@ fn setup_patch(
         let m = me.hypot(mn);
         lk.xh = [me / m, mn / m];
         lk.yh = [-lk.xh[1], lk.xh[0]];
-        lk.k0 = std::f64::consts::TAU * FC * m;
+        lk.k0 = std::f64::consts::TAU * fc() * m;
         let (mut kx, mut ky, mut res) = (0f64, 0f64, 0f64);
         for &(w, g) in &gs {
-            for f in [FC - 0.5 * FS, FC + 0.5 * FS] {
+            for f in [fc() - 0.5 * fs(), fc() + 0.5 * fs()] {
                 let s = std::f64::consts::TAU * f;
                 kx = kx.max((s * (g[0] * lk.xh[0] + g[1] * lk.xh[1]) - lk.k0).abs());
                 ky = ky.max((s * (g[0] * lk.yh[0] + g[1] * lk.yh[1])).abs());
             }
-            let r = std::f64::consts::TAU * FC * (g[2] - lk.a * g[0] - lk.b * g[1]) * 10.;
+            let r = std::f64::consts::TAU * fc() * (g[2] - lk.a * g[0] - lk.b * g[1]) * 10.;
             res += w * r * r;
         }
         lk.fold_phase_rms = (res / sw).sqrt();
@@ -301,7 +314,7 @@ fn setup_patch(
             sty += w * (t - tm) * y;
         }
         let slope = (sty - st * sy / sw) / (stt - st * st / sw);
-        lk.doppler_rate = std::f64::consts::TAU * FC * slope;
+        lk.doppler_rate = std::f64::consts::TAU * fc() * slope;
         lk.delay_per_km = m;
         lk.dx = std::f64::consts::PI / (1.02 * kx);
         lk.dy = (std::f64::consts::PI / (1.02 * ky)).min(2.0);
@@ -385,10 +398,11 @@ fn centres(o: &Options) -> Result<Vec<((f64, f64), String)>> {
 fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> Result<()> {
     let t_start = std::time::Instant::now();
     let rank0 = world.rank() == 0;
-    let epoch = chrono::DateTime::parse_from_rfc3339("2026-11-27T16:51:58.952250Z")?.timestamp_micros() as f64 * 1e-6;
+    let epoch = exp().epoch;
+    ensure!(o.look_s <= span(), "--look-seconds exceeds the {:.0} s observation", span());
     let g5 = hdf5::File::open(root.join("sector-states.h5"))?;
     let raw = read_vec(&g5, "frames")?;
-    ensure!(raw.len() == 24 * 13 * 36);
+    ensure!(raw.len() == exp().blocks() * 13 * 36, "sector-states.h5 frames do not match the experiment span");
     let mids = read_vec(&g5, "mid_frames")?;
     let mid_frames: Vec<Frame> = mids.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
     let dem_dir = std::env::var_os("LOLA_DEM_DIR").ok_or_else(|| anyhow::anyhow!("LOLA_DEM_DIR is required"))?;
@@ -404,7 +418,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let fine = cell_km / o.sub as f64;
     let axis: Vec<f64> = (0..side).map(|i| -0.5 * o.cells as f64 * cell_km + (i as f64 + 0.5) * fine).collect();
     let len = o.look_s;
-    let nlooks = ((SPAN_S - len) / (0.5 * len)).floor() as usize + 1;
+    let nlooks = ((span() - len) / (0.5 * len)).floor() as usize + 1;
     let mut patches = Vec::new();
     let mut slot = 0i32;
     for (c, name) in list {
@@ -445,7 +459,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             lk.nx = (((b[1] - b[0]) / lk.dx).ceil() as usize + 16).next_multiple_of(2);
             lk.ny = (((b[3] - b[2]) / lk.dy).ceil() as usize + 16).next_multiple_of(2);
         }
-        p.nw = ((2. * (1.2 * p.span * FS + 96.)).ceil() as usize).next_power_of_two();
+        p.nw = ((2. * (1.2 * p.span * fs() + 96.)).ceil() as usize).next_power_of_two();
         let grid_bytes: usize = p.looks.iter().map(|l| 4 * l.nx * l.ny * 8).sum();
         if world.rank() == p.owner {
             println!(
@@ -502,18 +516,18 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let simulate = o.simulate.is_some();
     // Real data: every rank reads a contiguous slice of pulse rows from all 128 shards, so its
     // pulses span a short time interval and touch only a few looks (grids allocated lazily).
-    let shards: Vec<usize> = if simulate { vec![world.rank() as usize] } else { (0..128).collect() };
+    let shards: Vec<usize> = if simulate { vec![world.rank() as usize] } else { (0..exp().echo_shards).collect() };
     for shard in shards {
         let (time, gate, fd, ns, voltage) = if simulate {
             // Synthetic 2 Hz pulses interleaved across ranks; the gate centres the patch.
-            let ns = 72000usize;
-            let time: Vec<f64> = (0..28800).skip(world.rank() as usize).step_by(world.size() as usize).map(|i| epoch + 0.5 * i as f64 + 0.25).collect();
-            let gate: Vec<f64> = time.iter().map(|&u| patches[0].geo.at(u - epoch).0.rem_euclid(IPP) - 0.5 * ns as f64 / FS).collect();
+            let ns = (0.018 * fs()).round() as usize;
+            let time: Vec<f64> = (0..(2. * span()) as usize).skip(world.rank() as usize).step_by(world.size() as usize).map(|i| epoch + 0.5 * i as f64 + 0.25).collect();
+            let gate: Vec<f64> = time.iter().map(|&u| patches[0].geo.at(u - epoch).0.rem_euclid(ipp()) - 0.5 * ns as f64 / fs()).collect();
             (time.clone(), gate, vec![0.; time.len()], ns, Vec::new())
         } else {
-            let h = hdf5::File::open(root.join(format!("experiment-1652-2100/echoes/rank-{shard:03}.h5")))?;
-            ensure!((read_vec(&h, "sample_rate_hz")?[0] - FS).abs() < 1.);
-            ensure!((read_vec(&h, "carrier_hz")?[0] - FC).abs() < 1.);
+            let h = hdf5::File::open(root.join(&exp().echo_dir).join(format!("rank-{shard:03}.h5")))?;
+            ensure!((read_vec(&h, "sample_rate_hz")?[0] - fs()).abs() < 1.);
+            ensure!((read_vec(&h, "carrier_hz")?[0] - fc()).abs() < 1.);
             let ds = h.dataset("complex_echo")?;
             let (rows, ns) = (ds.shape()[0], ds.shape()[1]);
             let size = world.size() as usize;
@@ -528,7 +542,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         };
         for (i, &utc) in time.iter().enumerate() {
             let t = utc - epoch;
-            if !(0. ..SPAN_S).contains(&t) {
+            if !(0. ..span()).contains(&t) {
                 continue;
             }
             let pk = pointing.partition_point(|v| v.0 <= utc).saturating_sub(1).min(pointing.len() - 2);
@@ -546,18 +560,18 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                 }
                 let amp0 = scan_gain * gain(mu0);
                 let nw = p.nw;
-                let delay0 = tau0.rem_euclid(IPP);
+                let delay0 = tau0.rem_euclid(ipp());
                 // Instrumental group-delay bias moves the echo in fast time but not the carrier phase.
-                let n0 = (delay0 + o.delay_bias - gate[i]) * FS;
+                let n0 = (delay0 + o.delay_bias - gate[i]) * fs();
                 let start = n0.round() as i64 - (nw / 2) as i64;
                 let w = &mut win[..nw];
                 if simulate {
                     // Band-limited unit echo at the scatterer's exact delay and carrier phase.
                     let block = ((t / 600.) as usize).min(p.target_delay.len() - 1);
                     let tau = eval(&p.target_delay[block], ((t - 600. * block as f64 - 300.) / 300.).clamp(-1., 1.));
-                    let delay = tau.rem_euclid(IPP);
-                    let np = (delay - gate[i]) * FS;
-                    let phase = -std::f64::consts::TAU * (FC * (tau - 2.4) + fd[i] * delay).rem_euclid(1.);
+                    let delay = tau.rem_euclid(ipp());
+                    let np = (delay - gate[i]) * fs();
+                    let phase = -std::f64::consts::TAU * (fc() * (tau - 2.4) + fd[i] * delay).rem_euclid(1.);
                     for (m, z) in w.iter_mut().enumerate() {
                         let u = (start + m as i64) as f64 - np;
                         let sinc = if u.abs() < 1e-9 { 1. } else { (std::f64::consts::PI * u).sin() / (std::f64::consts::PI * u) };
@@ -576,8 +590,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     }
                 }
                 plans[&nw].process(w);
-                let phi0 = std::f64::consts::TAU * (FC * (tau0 - 2.4) + fd[i] * delay0).rem_euclid(1.) + extra;
-                let shift = (start as f64 - n0) / FS;
+                let phi0 = std::f64::consts::TAU * (fc() * (tau0 - 2.4) + fd[i] * delay0).rem_euclid(1.) + extra;
+                let shift = (start as f64 - n0) / fs();
                 for look in latest.saturating_sub(1)..=latest.min(nlooks - 1) {
                     let hw = hann(t, look, len);
                     if hw <= 0. {
@@ -589,13 +603,13 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     let grid = p.grids[look].get_or_insert_with(|| nufft::Grid::new(lk.nx, lk.ny, lk.dx, lk.dy));
                     let scale = hw * amp0 / nw as f64;
                     for (k, z) in w.iter().enumerate() {
-                        let f = if k < nw / 2 { k as f64 } else { k as f64 - nw as f64 } * FS / nw as f64;
-                        let s = std::f64::consts::TAU * (FC + fd[i] + f);
+                        let f = if k < nw / 2 { k as f64 } else { k as f64 - nw as f64 } * fs() / nw as f64;
+                        let s = std::f64::consts::TAU * (fc() + fd[i] + f);
                         let (kx, ky) = (s * gx - lk.k0, s * gy);
                         // Centre the window on the reference delay, apply the RF Jacobian, remove the
                         // reference carrier phase and move the image origin to the grid centre.
                         let phase = phi0 - std::f64::consts::TAU * f * shift + kx * lk.xc + ky * lk.yc;
-                        grid.add(kx, ky, *z * C::from_polar(scale * (1. + (f + fd[i]) / FC), phase));
+                        grid.add(kx, ky, *z * C::from_polar(scale * (1. + (f + fd[i]) / fc()), phase));
                     }
                 }
             }
@@ -768,7 +782,9 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         text(&out, "surface_model", &surface_model(&terrain))?;
         text(&out, "terrain_label", &terrain.label)?;
         text(&out, "power_pooling", &format!("Each {:.0} m square averages {} image samples spaced {:.1} m in linear power within its own look. Cells require support at all samples.", 1e3 * cell_km, o.sub * o.sub, 1e3 * fine))?;
-        text(&out, "processing", "Centre-referenced motion compensation: each pulse is shifted and phase-rotated to remove the exact CSPICE two-way delay and carrier phase of the LOLA patch-centre point. Residual delays are linearised in the 3-D offset from the centre; height is folded into the imaging plane per look by a least-squares fit of the up-gradient to the east/north gradients. Samples at k = 2 pi (fc + fd + f) g(t) are gridded with a Kaiser-Bessel NUFFT (oversampling 2, width 6), imaged, upsampled twofold and bilinearly read out at LOLA surface points. Full 4 MHz inverse-filtered echoes with the positive RF radial weighting, Hann looks with 50 percent overlap (length in look_seconds), no temporal averaging. Scattering normalization uses the centre incidence per pulse and a per-pixel incidence ratio at each look's mid-time. Image sampling is not a resolution claim.")?;
+        text(&out, "processing", &format!("Centre-referenced motion compensation: each pulse is shifted and phase-rotated to remove the exact CSPICE two-way delay and carrier phase of the LOLA patch-centre point. Residual delays are linearised in the 3-D offset from the centre; height is folded into the imaging plane per look by a least-squares fit of the up-gradient to the east/north gradients. Samples at k = 2 pi (fc + fd + f) g(t) are gridded with a Kaiser-Bessel NUFFT (oversampling 2, width 6), imaged, upsampled twofold and bilinearly read out at LOLA surface points. Full {:.0} MHz inverse-filtered echoes at {:.0} MHz carrier with the positive RF radial weighting, Hann looks with 50 percent overlap (length in look_seconds), no temporal averaging. Scattering normalization uses the centre incidence per pulse and a per-pixel incidence ratio at each look's mid-time. Image sampling is not a resolution claim.", fs() / 1e6, fc() / 1e6))?;
+        save_vec(&out, "carrier_hz", &[fc()])?;
+        save_vec(&out, "sample_rate_hz", &[fs()])?;
         text(&out, "scattering_law_source", &law_path.to_string_lossy())?;
         drop(out);
         std::fs::rename(&temp, dir.join(format!("{}.h5", p.name)))?;
@@ -848,7 +864,7 @@ fn options() -> Result<Options> {
             }
             "--look-seconds" => {
                 o.look_s = value(i)?.parse()?;
-                ensure!((60. ..=SPAN_S).contains(&o.look_s), "--look-seconds must be 60..14400");
+                ensure!(o.look_s >= 60., "--look-seconds must be at least 60");
                 i += 1;
             }
             "--phase" => {
@@ -878,6 +894,16 @@ fn main() -> Result<()> {
     let mpi = mpi::initialize().unwrap();
     let world = mpi.world();
     let root = std::env::args_os().nth(1).ok_or_else(|| anyhow::anyhow!("missing product root"))?;
+    match Experiment::open(Path::new(&root)) {
+        Ok(e) => {
+            frame::set_ipp(e.ipp_s);
+            EXP.set(e).expect("set once");
+        }
+        Err(e) => {
+            eprintln!("{e:#}");
+            world.abort(2);
+        }
+    }
     let o = match options() {
         Ok(o) => o,
         Err(e) => {

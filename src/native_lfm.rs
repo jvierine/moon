@@ -16,7 +16,7 @@ pub struct Deconvolver {
 impl Deconvolver {
     pub fn new(h: &Header) -> Result<Self> {
         ensure!(
-            (h.fs == 400e3 && h.bandwidth()? == 300e3) || (h.fs == 4e6 && h.bandwidth()? == 4e6),
+            (h.fs == 400e3 && h.bandwidth()? == 300e3) || (h.fs == 4e6 && h.bandwidth()? == 4e6) || (h.fs == 16e6 && h.bandwidth()? == 16e6),
             "unsupported native LFM layout"
         );
         let refcode = reference(h)?;

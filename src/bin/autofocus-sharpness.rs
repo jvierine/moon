@@ -43,10 +43,23 @@ mod frame;
 use frame::Frame;
 
 const R: f64 = 1737.4;
-const FC: f64 = 440e6;
-const FS: f64 = 4e6;
-const IPP: f64 = 0.062;
-const SPAN_S: f64 = 14400.;
+/// Experiment layout of the product root (carrier, sample rate, IPP, epoch, span, echoes).
+static EXP: std::sync::OnceLock<Experiment> = std::sync::OnceLock::new();
+fn exp() -> &'static Experiment {
+    EXP.get().expect("experiment layout is read before use")
+}
+fn fc() -> f64 {
+    exp().carrier_hz
+}
+fn fs() -> f64 {
+    exp().sample_rate_hz
+}
+fn ipp() -> f64 {
+    exp().ipp_s
+}
+fn span() -> f64 {
+    exp().span_s
+}
 const LOOK_S: f64 = 1800.;
 
 struct Region {
@@ -353,7 +366,7 @@ impl RateBasis {
 
 /// Hann looks of `len` seconds every len/2 over the block grid.
 fn looks_of(nb: usize, block_s: f64, len: f64) -> Vec<Vec<(usize, f64)>> {
-    let n = ((SPAN_S - len) / (0.5 * len)).floor() as usize + 1;
+    let n = ((span() - len) / (0.5 * len)).floor() as usize + 1;
     (0..n)
         .map(|k| {
             (0..nb)
@@ -508,10 +521,11 @@ fn lbfgs<F: Fn(&[f64], bool) -> (f64, Vec<f64>)>(f: &F, x0: Vec<f64>, iterations
 
 fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> Result<()> {
     let rank0 = world.rank() == 0;
-    let epoch = chrono::DateTime::parse_from_rfc3339("2026-11-27T16:51:58.952250Z")?.timestamp_micros() as f64 * 1e-6;
+    let epoch = exp().epoch;
+    ensure!(o.look_s <= span(), "--look-seconds exceeds the {:.0} s observation", span());
     let g5 = hdf5::File::open(root.join("sector-states.h5"))?;
     let raw = read_vec(&g5, "frames")?;
-    ensure!(raw.len() == 24 * 13 * 36);
+    ensure!(raw.len() == exp().blocks() * 13 * 36, "sector-states.h5 frames do not match the experiment span");
     let dem_dir = std::env::var_os("LOLA_DEM_DIR").ok_or_else(|| anyhow::anyhow!("LOLA_DEM_DIR is required"))?;
     let terrain = Terrain::open(Path::new(&dem_dir))?;
     // Region pixels on the LOLA surface.
@@ -536,14 +550,14 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         counts.push(n_side * n_side);
     }
     let np = points.len();
-    let nb = (SPAN_S / o.block_s).ceil() as usize;
+    let nb = (span() / o.block_s).ceil() as usize;
     // This rank owns the contiguous blocks b0..b1 (a time range); nothing is replicated.
     let (size, me) = (world.size() as usize, world.rank() as usize);
     let (b0, b1) = (me * nb / size, (me + 1) * nb / size);
     let nbl = b1 - b0;
-    let (t_lo, t_hi) = (b0 as f64 * o.block_s, if b1 == nb { SPAN_S } else { b1 as f64 * o.block_s });
+    let (t_lo, t_hi) = (b0 as f64 * o.block_s, if b1 == nb { span() } else { b1 as f64 * o.block_s });
     // Geometry blocks (10 minutes) needed for this time range at the corrected pulse times.
-    let geo_of = |t: f64| (((t + o.time_offset).clamp(0., SPAN_S - 1e-6)) / 600.) as usize;
+    let geo_of = |t: f64| (((t + o.time_offset).clamp(0., span() - 1e-6)) / 600.) as usize;
     let (gb0, gb1) = (geo_of(t_lo), geo_of(t_hi - 1e-6));
     if rank0 {
         println!(
@@ -582,8 +596,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let t0 = std::time::Instant::now();
     // Every shard interleaves pulses over the whole night in time order; read only the rows in
     // this rank's time range.
-    for shard in 0..128 {
-        let h = hdf5::File::open(root.join(format!("experiment-1652-2100/echoes/rank-{shard:03}.h5")))?;
+    for shard in 0..exp().echo_shards {
+        let h = hdf5::File::open(root.join(&exp().echo_dir).join(format!("rank-{shard:03}.h5")))?;
         let all_time = read_vec(&h, "utc_s")?;
         ensure!(all_time.windows(2).all(|w| w[1] >= w[0]), "shard {shard} is not in time order");
         let ra = all_time.partition_point(|&u| u - epoch < t_lo);
@@ -603,7 +617,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         let mut row = vec![C::default(); nf];
         for (i, &utc) in time.iter().enumerate() {
             let t = utc - epoch;
-            if !(0. ..SPAN_S).contains(&t) {
+            if !(0. ..span()).contains(&t) {
                 continue;
             }
             row.fill(C::default());
@@ -612,13 +626,13 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             }
             fwd.process(&mut row);
             for (k, z) in row.iter_mut().enumerate() {
-                let f = if k < nf / 2 { k as f64 } else { k as f64 - nf as f64 } * FS / nf as f64;
-                *z *= (1. + (f + fd[i]) / FC) / nf as f64;
+                let f = if k < nf / 2 { k as f64 } else { k as f64 - nf as f64 } * fs() / nf as f64;
+                *z *= (1. + (f + fd[i]) / fc()) / nf as f64;
             }
             inv.process(&mut row);
             let extra = prior.as_ref().map_or(0., |(pt, pv)| interp(pt, pv, utc));
             // Geometry at the time-tag corrected pulse time; block index from the pulse time.
-            let tg = (t + o.time_offset).clamp(0., SPAN_S - 1e-6);
+            let tg = (t + o.time_offset).clamp(0., span() - 1e-6);
             let block = (tg / 600.) as usize;
             let x = (tg.rem_euclid(600.) - 300.) / 300.;
             let b = ((t / o.block_s) as usize).min(nb - 1);
@@ -626,12 +640,12 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             let (bl, gl) = (b - b0, block - gb0);
             for p in 0..np {
                 let tau = eval(&coef[(gl * np + p) * 13..(gl * np + p) * 13 + 13], x);
-                let delay = tau.rem_euclid(IPP);
-                let sample = (delay + o.delay_bias - gate[i]) * FS;
+                let delay = tau.rem_euclid(ipp());
+                let sample = (delay + o.delay_bias - gate[i]) * fs();
                 if sample < 32. || sample > ns as f64 - 33. {
                     continue;
                 }
-                let phase = std::f64::consts::TAU * (FC * (tau - 2.4) + fd[i] * delay).rem_euclid(1.) + extra;
+                let phase = std::f64::consts::TAU * (fc() * (tau - 2.4) + fd[i] * delay).rem_euclid(1.) + extra;
                 let v = sinc.at(&row[..ns], sample) * C::from_polar(1., phase);
                 g[p * nbl + bl] += Complex32::new(v.re as f32, v.im as f32);
             }
@@ -715,7 +729,7 @@ fn options() -> Result<Options> {
             "--time-offset" => { o.time_offset = num(i + 1)?; i += 2; }
             "--rate-knots" => { o.rate_knot_s = Some(num(i + 1)?); i += 2; }
             "--window-seconds" => { o.window_s = num(i + 1)?; i += 2; }
-            "--look-seconds" => { o.look_s = num(i + 1)?; ensure!((300. ..=SPAN_S).contains(&o.look_s), "--look-seconds must be 300..14400"); i += 2; }
+            "--look-seconds" => { o.look_s = num(i + 1)?; ensure!(o.look_s >= 300., "--look-seconds must be at least 300"); i += 2; }
             "--mu" => { o.mu = num(i + 1)?; i += 2; }
             "--delay-bias" => { o.delay_bias = num(i + 1)?; i += 2; }
             "--step-km" => { o.step_km = num(i + 1)?; i += 2; }
@@ -742,6 +756,16 @@ fn main() -> Result<()> {
     let mpi = mpi::initialize().unwrap();
     let world = mpi.world();
     let root = std::env::args_os().nth(1).ok_or_else(|| anyhow::anyhow!("missing product root"))?;
+    match Experiment::open(Path::new(&root)) {
+        Ok(e) => {
+            frame::set_ipp(e.ipp_s);
+            EXP.set(e).expect("set once");
+        }
+        Err(e) => {
+            eprintln!("{e:#}");
+            world.abort(2);
+        }
+    }
     let o = match options() {
         Ok(o) => o,
         Err(e) => {

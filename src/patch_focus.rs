@@ -58,6 +58,25 @@ impl Config {
             name: None,
         }
     }
+    /// 30 November 2026: 16 MHz LFM at 430 MHz, 62.5 ms IPP, 20:23:52-00:53:52 UT (27 blocks).
+    pub fn sixteen_mhz() -> Self {
+        Self {
+            epoch: 1796070232.306375,
+            fs: 16e6,
+            fc: 430e6,
+            ipp: 0.0625,
+            looks: 1,
+            blocks: 27,
+            shards: 64,
+            echo_dir: "echoes".into(),
+            side: 241,
+            step: 0.5,
+            pool: 1,
+            centre: None,
+            output: None,
+            name: None,
+        }
+    }
     pub fn lfm300(shards: usize) -> Self {
         Self {
             epoch: 1795716000.,

@@ -205,6 +205,51 @@ pub fn text(f: &hdf5::File, name: &str, s: &str) -> Result<()> {
 pub fn read_vec(f: &hdf5::File, k: &str) -> Result<Vec<f64>> {
     Ok(f.dataset(k)?.read_raw::<f64>()?)
 }
+/// Radar experiment layout of a product root, read from its sector-states.h5. Roots made before
+/// these datasets existed are the 27 November 2026 4 MHz experiment, whose values are the defaults.
+#[derive(Clone, Debug)]
+pub struct Experiment {
+    /// UTC (s) of the first pulse; geometry blocks of 600 s start here.
+    pub epoch: f64,
+    /// Length (s) covered by the geometry blocks.
+    pub span_s: f64,
+    pub carrier_hz: f64,
+    pub sample_rate_hz: f64,
+    pub ipp_s: f64,
+    /// Decoded echo directory relative to the root, holding rank-NNN.h5 shards.
+    pub echo_dir: String,
+    pub echo_shards: usize,
+}
+impl Experiment {
+    pub fn open(root: &std::path::Path) -> Result<Self> {
+        let h = hdf5::File::open(root.join("sector-states.h5"))?;
+        let one = |k: &str| -> Result<Option<f64>> { if h.link_exists(k) { Ok(Some(read_vec(&h, k)?[0])) } else { Ok(None) } };
+        Ok(match one("epoch_utc_s")? {
+            Some(epoch) => Experiment {
+                epoch,
+                span_s: one("span_s")?.ok_or_else(|| anyhow::anyhow!("sector-states.h5: span_s"))?,
+                carrier_hz: one("carrier_hz")?.ok_or_else(|| anyhow::anyhow!("sector-states.h5: carrier_hz"))?,
+                sample_rate_hz: one("sample_rate_hz")?.ok_or_else(|| anyhow::anyhow!("sector-states.h5: sample_rate_hz"))?,
+                ipp_s: one("ipp_s")?.ok_or_else(|| anyhow::anyhow!("sector-states.h5: ipp_s"))?,
+                echo_dir: "echoes".into(),
+                echo_shards: one("echo_shards")?.ok_or_else(|| anyhow::anyhow!("sector-states.h5: echo_shards"))? as usize,
+            },
+            None => Experiment {
+                epoch: chrono::DateTime::parse_from_rfc3339("2026-11-27T16:51:58.952250Z")?.timestamp_micros() as f64 * 1e-6,
+                span_s: 14400.,
+                carrier_hz: 440e6,
+                sample_rate_hz: 4e6,
+                ipp_s: 0.062,
+                echo_dir: "experiment-1652-2100/echoes".into(),
+                echo_shards: 128,
+            },
+        })
+    }
+    /// Geometry blocks of 600 s.
+    pub fn blocks(&self) -> usize {
+        (self.span_s / 600.).round() as usize
+    }
+}
 pub fn interp(t: &[f64], x: &[f64], v: f64) -> f64 {
     let i = t
         .partition_point(|a| *a <= v)

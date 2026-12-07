@@ -13,7 +13,7 @@
 //! on the turning of the Doppler-equator plane during the look and on the distance |x - m0|.
 //! For each pixel of the disk seen from the radar at mid-night (orthographic, lunar north up,
 //! lunar east to the right, km) the tool writes c^2 in dB for the whole-night Hann look, the
-//! middle 2 h and 30 min looks, and the length of the path that the mirror point m(t) sweeps during the night.
+//! middle 2 h and 30 min looks (NaN where the night is shorter), and the length of the path that the mirror point m(t) sweeps during the night.
 //! Note that coherence does not remove the mirror energy of a distributed surface: it spreads it
 //! along the mirror path instead of placing it at x.
 use anyhow::{ensure, Result};
@@ -81,8 +81,8 @@ fn main() -> Result<()> {
                             let x: V = [0, 1, 2].map(|k| e * ee[k] + n * en[k] + z * uc[k]);
                             let m0 = reflect(x, wc);
                             let full = coherence(us, 0, nt, x, m0);
-                            let mid = coherence(us, nt / 2 - n2 / 2, nt / 2 + n2 / 2, x, m0);
-                            let short = coherence(us, nt / 2 - n05 / 2, nt / 2 + n05 / 2, x, m0);
+                            let mid = if n2 <= nt { coherence(us, nt / 2 - n2 / 2, nt / 2 + n2 / 2, x, m0) } else { f64::NAN };
+                            let short = if n05 <= nt { coherence(us, nt / 2 - n05 / 2, nt / 2 + n05 / 2, x, m0) } else { f64::NAN };
                             let mut len = 0.;
                             let mut prev = reflect(x, view.axis(0.));
                             for k in 1..=48 {
