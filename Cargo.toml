@@ -100,6 +100,11 @@ name = "phase-from-drift"
 path = "src/bin/phase-from-drift.rs"
 
 [[bin]]
+name = "plot-lroc-doppler"
+path = "src/bin/plot-lroc-doppler.rs"
+required-features = ["plot"]
+
+[[bin]]
 name = "plot-doppler-errors"
 path = "src/bin/plot-doppler-errors.rs"
 required-features = ["plot"]
