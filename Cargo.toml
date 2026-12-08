@@ -79,6 +79,16 @@ name = "stitch-full500-partial"
 path = "src/bin/stitch-full500-partial.rs"
 
 [[bin]]
+name = "disc-looks"
+path = "src/bin/disc-looks.rs"
+required-features = ["mpi"]
+
+[[bin]]
+name = "plot-disc-frames"
+path = "src/bin/plot-disc-frames.rs"
+required-features = ["plot"]
+
+[[bin]]
 name = "fft-patch-looks"
 path = "src/bin/fft-patch-looks.rs"
 required-features = ["mpi"]
