@@ -14,6 +14,14 @@ use rustplotlib::*;
 const R: f64 = 1737.4;
 const C_KM: f64 = 299_792.458;
 
+fn iono_note(h: &hdf5::File) -> &'static str {
+    if read_vec(h, "phase_correction_applied").ok().and_then(|v| v.first().copied()).unwrap_or(0.) > 0.5 {
+        "ionospheric phase estimate applied"
+    } else {
+        "no ionospheric correction"
+    }
+}
+
 fn stamp(t: f64) -> String {
     chrono::DateTime::from_timestamp(t.floor() as i64, 0).map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default()
 }
@@ -73,7 +81,7 @@ fn main() -> Result<()> {
         bar.horizontal = true;
         fig.colorbars.push(bar);
         let minutes = ((utc[1] - utc[0]) / 60.).round();
-        fig.heading(format!("{} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]), Some(&format!("Unfocused {minutes:.0}-minute lunar range-Doppler map; Moon-centre motion removed, no ionospheric correction")))?;
+        fig.heading(format!("{} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]), Some(&format!("Unfocused {minutes:.0}-minute lunar range-Doppler map; Moon-centre motion removed; {}", iono_note(&h))))?;
         let k = path.file_stem().unwrap().to_string_lossy().trim_start_matches("look-").to_string();
         fig.save(format!("{}/rd-{k}.png", a[2]))?;
     }

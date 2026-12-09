@@ -2,7 +2,9 @@
 //! seen from the radar.
 //!
 //! disc-looks ROOT OUT_DIR [--look-seconds L] [--bin-us B] [--pixel-km P] [--time-offset S]
-//!     [--delay-bias D] [--pulse-mask MASK_H5]
+//!     [--delay-bias D] [--pulse-mask MASK_H5] [--phase PHASE_H5]
+//! --phase adds a common per-pulse phase psi(utc) (utc_s, phase_rad; e.g. the ionospheric TEC
+//! estimate of tec-pipeline) after Moon-centre compensation, as fft-patch-looks --phase does.
 //!
 //! Every pulse is referenced to the Moon's centre: the sample of the centre's exact two-way
 //! delay (sector-states frames, geometry at pulse time + S, echo position + D) is aligned, and
@@ -31,7 +33,7 @@
 use anyhow::{ensure, Result};
 use lunar_sar::{
     cheby::{eval, fit},
-    is_masked, read_pulse_mask, read_vec, save_vec, text,
+    interp, is_masked, read_pulse_mask, read_vec, save_vec, text,
     spice::{add, mul, norm, V},
     Experiment, LIGHT,
 };
@@ -76,13 +78,14 @@ struct Opts {
     time_offset: f64,
     delay_bias: f64,
     mask: Option<PathBuf>,
+    phase: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
     let universe = mpi::initialize().expect("initialize MPI");
     let world = universe.world();
     let a: Vec<String> = std::env::args().collect();
-    let mut o = Opts { look_s: 240., bin_us: 8., pixel_km: 4., time_offset: 0., delay_bias: 0., mask: None };
+    let mut o = Opts { look_s: 240., bin_us: 8., pixel_km: 4., time_offset: 0., delay_bias: 0., mask: None, phase: None };
     let mut pos = Vec::new();
     let mut i = 1;
     while i < a.len() {
@@ -94,6 +97,7 @@ fn main() -> Result<()> {
             "--time-offset" => o.time_offset = v(i)?.parse()?,
             "--delay-bias" => o.delay_bias = v(i)?.parse()?,
             "--pulse-mask" => o.mask = Some(v(i)?.into()),
+            "--phase" => o.phase = Some(v(i)?.into()),
             _ => {
                 pos.push(a[i].clone());
                 i += 1;
@@ -173,6 +177,17 @@ fn run(root: &Path, out: &Path, o: &Opts, world: &mpi::topology::SimpleCommunica
         Some(p) => read_pulse_mask(p)?,
         None => Vec::new(),
     };
+    // Optional common per-pulse phase (utc_s, phase_rad), e.g. the ionospheric TEC estimate, added
+    // to every compensated pulse exactly as fft-patch-looks --phase does.
+    let correction: Option<(Vec<f64>, Vec<f64>)> = match &o.phase {
+        Some(p) => {
+            let h = hdf5::File::open(p)?;
+            let (t, v) = (read_vec(&h, "utc_s")?, read_vec(&h, "phase_rad")?);
+            ensure!(t.len() == v.len() && t.len() >= 2 && t.windows(2).all(|w| w[1] > w[0]), "bad phase correction");
+            Some((t, v))
+        }
+        None => None,
+    };
     let mut buf = vec![C::default(); nslot * nb];
     let mut have = vec![false; nslot];
     let (mut used, mut masked) = (0usize, 0usize);
@@ -203,7 +218,8 @@ fn run(root: &Path, out: &Path, o: &Opts, world: &mpi::topology::SimpleCommunica
                 continue;
             }
             let v: Vec<f32> = ds.read_slice::<f32, _, ndarray::Ix2>((row, a0 as usize..b0 as usize, ..))?.into_iter().collect();
-            let phi0 = std::f64::consts::TAU * (fc * (tau0 - 2.4) + fd[row] * delay0).rem_euclid(1.);
+            let extra = correction.as_ref().map_or(0., |(ct, cv)| interp(ct, cv, u));
+            let phi0 = std::f64::consts::TAU * (fc * (tau0 - 2.4) + fd[row] * delay0).rem_euclid(1.) + extra;
             let rot = C::from_polar(1., phi0);
             let dst = &mut buf[slot * nb..(slot + 1) * nb];
             for (m, z) in v.chunks_exact(2).enumerate() {
@@ -321,7 +337,7 @@ fn run(root: &Path, out: &Path, o: &Opts, world: &mpi::topology::SimpleCommunica
             .collect();
         let f = hdf5::File::create(out.join(format!("look-{k:03}.h5")))?;
         f.new_dataset::<f32>().shape([nside, nside]).create("power_ratio_db")?.write_raw(&db)?;
-        for (name, v) in [("east_km", axis.clone()), ("north_km", axis.clone()), ("utc_look_start_end_s", vec![epoch + start, epoch + start + len]), ("view_mid", um.to_vec()), ("east_axis", east.to_vec()), ("north_axis", north.to_vec()), ("delay_bin_us", vec![dn as f64 / fs * 1e6]), ("doppler_resolution_hz", vec![df]), ("time_offset_s", vec![o.time_offset]), ("delay_bias_s", vec![o.delay_bias])] {
+        for (name, v) in [("east_km", axis.clone()), ("north_km", axis.clone()), ("utc_look_start_end_s", vec![epoch + start, epoch + start + len]), ("view_mid", um.to_vec()), ("east_axis", east.to_vec()), ("north_axis", north.to_vec()), ("delay_bin_us", vec![dn as f64 / fs * 1e6]), ("doppler_resolution_hz", vec![df]), ("time_offset_s", vec![o.time_offset]), ("delay_bias_s", vec![o.delay_bias]), ("phase_correction_applied", vec![if o.phase.is_some() { 1. } else { 0. }])] {
             save_vec(&f, name, &v)?;
         }
         // The delay-Doppler image itself: power over the per-bin noise, Doppler centred on zero and
@@ -344,7 +360,7 @@ fn run(root: &Path, out: &Path, o: &Opts, world: &mpi::topology::SimpleCommunica
         let rd_delay: Vec<f64> = (0..nb).map(|b| ((b as f64 + 0.5) * dn as f64 - pre as f64) / fs).collect();
         save_vec(&f, "range_doppler_doppler_hz", &rd_dop)?;
         save_vec(&f, "range_doppler_delay_from_centre_s", &rd_delay)?;
-        let note = "Unfocused delay-Doppler look of the whole disc, Moon-centre motion compensation only, no ionospheric correction; sphere R = 1737.4 km; noise-subtracted power over the disc mean of the same delay bin, dB; mirror points about the Doppler equator share a value (N-S ambiguity). range_doppler_snr [delay bin x Doppler] is the unmapped delay-Doppler power over the noise of its delay bin (Hann-windowed look, Doppler cells summed in groups), against two-way delay from the Moon centre and Doppler relative to the centre.";
+        let note = "Unfocused delay-Doppler look of the whole disc, Moon-centre motion compensation only, ionospheric phase from --phase if phase_correction_applied is 1, otherwise none; sphere R = 1737.4 km; noise-subtracted power over the disc mean of the same delay bin, dB; mirror points about the Doppler equator share a value (N-S ambiguity). range_doppler_snr [delay bin x Doppler] is the unmapped delay-Doppler power over the noise of its delay bin (Hann-windowed look, Doppler cells summed in groups), against two-way delay from the Moon centre and Doppler relative to the centre.";
         text(&f, "method", note)?;
     }
     Ok(())

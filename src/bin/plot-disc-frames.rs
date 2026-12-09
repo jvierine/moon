@@ -22,6 +22,14 @@ const CRATERS: [(&str, f64, f64, f64); 7] = [
     ("Clavius", -14.10, -58.40, 112.),
 ];
 
+fn iono_note(h: &hdf5::File) -> &'static str {
+    if read_vec(h, "phase_correction_applied").ok().and_then(|v| v.first().copied()).unwrap_or(0.) > 0.5 {
+        "ionospheric phase estimate applied"
+    } else {
+        "no ionospheric correction"
+    }
+}
+
 fn stamp(t: f64) -> String {
     chrono::DateTime::from_timestamp(t.floor() as i64, 0).map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default()
 }
@@ -96,7 +104,7 @@ fn main() -> Result<()> {
         fig.colorbars.push(bar);
         fig.heading(
             format!("{} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]),
-            Some("Unfocused delay-Doppler look mapped onto a sphere; no ionospheric correction; north and south mirror points share a value. Orange: catalogue crater rims"),
+            Some(&format!("Unfocused delay-Doppler look mapped onto a sphere; {}; north and south mirror points share a value. Orange: catalogue crater rims", iono_note(&h))),
         )?;
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         fig.save(format!("{}/{name}.png", a[2]))?;
