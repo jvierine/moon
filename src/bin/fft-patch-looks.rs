@@ -2,7 +2,7 @@
 //!
 //! fft-patch-looks ROOT --centre LON_DEG LAT_DEG [--law SCATTERING_LAW_H5] [--out DIR]
 //!     [--name NAME] [--sub N] [--simulate EAST_KM NORTH_KM] [--phase CORRECTION_H5] [--pulse-mask MASK_H5]
-//!     [--look-seconds L] [--cell-km C] [--cells N] [--time-offset S] [--centres CENTRES_H5]
+//!     [--look-seconds L] [--window START END] [--cell-km C] [--cells N] [--time-offset S] [--centres CENTRES_H5]
 //! --centres images every listed centre (lon_deg, lat_deg, index) in one pass over the echoes,
 //! writing patch-NNNNN.h5 for each and skipping those already present.
 //! --time-offset evaluates the reference geometry at pulse time + S seconds (time-tag bias).
@@ -13,6 +13,8 @@
 //! so the patch is cells x C wide.
 //!
 //! Looks are Hann windows of L seconds (default 1800) starting every L/2 seconds.
+//! --window START END (seconds after the experiment epoch) restricts processing to that interval:
+//! pulses outside it are skipped and the first look starts at START.
 //!
 //! --phase adds a common per-pulse phase psi(utc) (datasets utc_s, phase_rad) after motion
 //! compensation, e.g. an estimated ionospheric or clock phase.
@@ -93,6 +95,7 @@ struct Options {
     phase: Option<PathBuf>,
     pulse_mask: Option<PathBuf>,
     look_s: f64,
+    window: Option<(f64, f64)>,
     cell_km: f64,
     time_offset: f64,
     delay_bias: f64,
@@ -140,9 +143,26 @@ impl Look {
     }
 }
 
+/// Processed interval (seconds after the epoch): --window, default the whole observation.
+static WINDOW: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+fn window() -> (f64, f64) {
+    *WINDOW.get_or_init(|| (0., span()))
+}
+
+/// Start of look `k` (seconds after the epoch): looks of `len` seconds every len/2 from the window start.
+fn look_start(k: usize, len: f64) -> f64 {
+    window().0 + 0.5 * len * k as f64
+}
+
+/// Number of whole looks of `len` seconds inside the window.
+fn look_count(len: f64) -> usize {
+    let (a, b) = window();
+    ((b - a - len) / (0.5 * len)).floor() as usize + 1
+}
+
 /// Hann weight of look `look` for looks of length `len` seconds starting every len/2.
 fn hann(t: f64, look: usize, len: f64) -> f64 {
-    let age = t - look as f64 * 0.5 * len;
+    let age = t - look_start(look, len);
     if (0. ..=len).contains(&age) {
         0.5 - 0.5 * (std::f64::consts::TAU * age / len).cos()
     } else {
@@ -270,10 +290,10 @@ fn setup_patch(
 
     // Per-look imaging plane from the gradient history inside each Hann window.
     let len = o.look_s;
-    let nlooks = ((span() - len) / (0.5 * len)).floor() as usize + 1;
+    let nlooks = look_count(len);
     let mut looks = vec![Look::default(); nlooks];
     for (k, lk) in looks.iter_mut().enumerate() {
-        let ts: Vec<f64> = (0..=360).map(|i| 0.5 * len * k as f64 + len * i as f64 / 360.).collect();
+        let ts: Vec<f64> = (0..=360).map(|i| look_start(k, len) + len * i as f64 / 360.).collect();
         let gs: Vec<(f64, V)> = ts.iter().map(|&t| (hann(t, k, len), geo.at(t).1)).collect();
         let (mut s11, mut s12, mut s22, mut r1, mut r2, mut me, mut mn, mut sw) = (0., 0., 0., 0., 0., 0., 0., 0.);
         for &(w, g) in &gs {
@@ -307,7 +327,7 @@ fn setup_patch(
         }
         lk.fold_phase_rms = (res / sw).sqrt();
         let (mut st, mut stt, mut sy, mut sty) = (0., 0., 0., 0.);
-        let tm = 0.5 * len * k as f64 + 0.5 * len;
+        let tm = look_start(k, len) + 0.5 * len;
         for (&t, &(w, g)) in ts.iter().zip(&gs) {
             let y = g[0] * lk.yh[0] + g[1] * lk.yh[1];
             st += w * (t - tm);
@@ -401,7 +421,11 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let t_start = std::time::Instant::now();
     let rank0 = world.rank() == 0;
     let epoch = exp().epoch;
-    ensure!(o.look_s <= span(), "--look-seconds exceeds the {:.0} s observation", span());
+    if let Some(w) = o.window {
+        ensure!(w.0 >= 0. && w.1 <= span() && w.0 < w.1, "--window must lie inside the {:.0} s observation", span());
+        WINDOW.set(w).ok();
+    }
+    ensure!(o.look_s <= window().1 - window().0, "--look-seconds exceeds the {:.0} s processed interval", window().1 - window().0);
     let g5 = hdf5::File::open(root.join("sector-states.h5"))?;
     let raw = read_vec(&g5, "frames")?;
     ensure!(raw.len() == exp().blocks() * 13 * 36, "sector-states.h5 frames do not match the experiment span");
@@ -420,7 +444,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let fine = cell_km / o.sub as f64;
     let axis: Vec<f64> = (0..side).map(|i| -0.5 * o.cells as f64 * cell_km + (i as f64 + 0.5) * fine).collect();
     let len = o.look_s;
-    let nlooks = ((span() - len) / (0.5 * len)).floor() as usize + 1;
+    let nlooks = look_count(len);
     let mut patches = Vec::new();
     let mut slot = 0i32;
     for (c, name) in list {
@@ -549,7 +573,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         };
         for (i, &utc) in time.iter().enumerate() {
             let t = utc - epoch;
-            if !(0. ..span()).contains(&t) {
+            if !(window().0..window().1).contains(&t) {
                 continue;
             }
             if !simulate && is_masked(&mask, utc) {
@@ -562,7 +586,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             ensure!(el.sin() > 0., "nonvisible station elevation");
             let scan_gain = el.sin().powf(-1.37);
             let extra = correction.as_ref().map_or(0., |(ct, cv)| interp(ct, cv, utc));
-            let latest = (t / (0.5 * len)) as usize;
+            let latest = ((t - window().0) / (0.5 * len)) as usize;
             for p in patches.iter_mut() {
                 // Geometry at the pulse time corrected by the time-tag offset.
                 let (tau0, g, mu0) = p.geo.at(t + o.time_offset);
@@ -682,7 +706,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             let img = upsample(&grid.image(), lk.nx, lk.ny);
             drop(grid);
             let (mx, my) = (2 * lk.nx, 2 * lk.ny);
-            let tm = 0.5 * len * k as f64 + 0.5 * len;
+            let tm = look_start(k, len) + 0.5 * len;
             let (_, _, mu0) = p.geo.at(tm);
             let g0 = gain(mu0);
             let view = &mid_frames[((tm / 600.) as usize).min(mid_frames.len() - 1)];
@@ -766,7 +790,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         save_vec(&out, "east_km", &cells)?;
         save_vec(&out, "north_km", &cells)?;
         save_vec(&out, "centre_lon_lat_deg", &[p.lon.to_degrees(), p.lat.to_degrees()])?;
-        let utc: Vec<f64> = (0..nlooks).flat_map(|k| [epoch + 0.5 * len * k as f64, epoch + 0.5 * len * k as f64 + len]).collect();
+        let utc: Vec<f64> = (0..nlooks).flat_map(|k| [epoch + look_start(k, len), epoch + look_start(k, len) + len]).collect();
         save_vec(&out, "utc_look_start_end_s", &utc)?;
         save_vec(&out, "height_fold_a_b", &layover)?;
         save_vec(&out, "grid_spacing_km", &looks.iter().flat_map(|l| [l.dx, l.dy]).collect::<Vec<_>>())?;
@@ -823,7 +847,7 @@ fn surface_model(t: &Terrain) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., window: None, cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -880,6 +904,12 @@ fn options() -> Result<Options> {
                 o.look_s = value(i)?.parse()?;
                 ensure!(o.look_s >= 60., "--look-seconds must be at least 60");
                 i += 1;
+            }
+            "--window" => {
+                let a0: f64 = value(i)?.parse()?;
+                let a1: f64 = a.get(i + 2).ok_or_else(|| anyhow::anyhow!("--window START END"))?.parse()?;
+                o.window = Some((a0, a1));
+                i += 2;
             }
             "--phase" => {
                 o.phase = Some(value(i)?.into());
