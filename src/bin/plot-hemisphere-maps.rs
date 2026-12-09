@@ -58,7 +58,7 @@ fn main() -> Result<()> {
         let lim = ax_km[ax_km.len() - 1];
         let mut fig = Figure::new(IntendedUse::ArticleWide);
         fig.width_mm = 250.;
-        fig.height_mm = 155.;
+        fig.height_mm = 138.;
         fig.raster_dpi = 150.;
         let sc = fig.scale(Scale::new([lo, hi], Normalization::Linear, power_colormap())?);
         for (i, (name, title)) in [("map_north_excess_db", "North of the Doppler equator"), ("map_south_excess_db", "South of the Doppler equator")].iter().enumerate() {
@@ -66,7 +66,7 @@ fn main() -> Result<()> {
             let mut ax = Axes::new([-lim, lim], [-lim, lim], "Equal-area east of 0\u{b0} E (km)", if i == 0 { "Equal-area north of 0\u{b0} N (km)" } else { "" });
             ax.xticks = vec![-2000., -1000., 0., 1000., 2000.];
             ax.yticks = if i == 0 { ax.xticks.clone() } else { Vec::new() };
-            let mut panel = Panel::new(Rect::new(20. + i as f64 * 113., 32., 106., 106.), ax);
+            let mut panel = Panel::new(Rect::new(20. + i as f64 * 113., 10., 106., 106.), ax);
             panel.push(Layer::Pcolormesh(Field::new(edges.clone(), edges.clone(), v, sc)?));
             for g in &grat {
                 let mut l = Line::new(g.clone(), "#7f7f7f");
@@ -74,14 +74,13 @@ fn main() -> Result<()> {
                 panel.push(Layer::Line(l));
             }
             fig.panels.push(panel);
-            fig.labels.push(Label::new(title.to_string(), 20. + i as f64 * 113. + 53., 28.));
+            fig.labels.push(Label::new(title.to_string(), 20. + i as f64 * 113. + 53., 7.));
         }
         let ticks: Vec<f64> = ((lo / 5.).ceil() as i32..=(hi / 5.).floor() as i32).map(|v| 5. * v as f64).collect();
-        let mut bar = Colorbar::new(Rect::new(20., 147., 219., 2.), sc, "Echo power over the noise (dB)".to_string(), ticks);
+        let minutes = ((utc[1] - utc[0]) / 60.).round();
+        let mut bar = Colorbar::new(Rect::new(20., 128., 219., 2.), sc, format!("Echo power over the noise (dB), unfocused {minutes:.0}-minute look \u{b7} {} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]), ticks);
         bar.horizontal = true;
         fig.colorbars.push(bar);
-        let minutes = ((utc[1] - utc[0]) / 60.).round();
-        fig.heading(format!("{} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]), Some(&format!("Unfocused {minutes:.0}-minute look on the Moon-fixed equal-area projection; each point also carries its mirror point's echo. Grey: 30\u{b0} graticule")))?;
         let k = path.file_stem().unwrap().to_string_lossy().trim_start_matches("look-").to_string();
         fig.save(format!("{}/hemi-{k}.png", a[2]))?;
     }
