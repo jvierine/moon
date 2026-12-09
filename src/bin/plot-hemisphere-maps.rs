@@ -102,7 +102,7 @@ fn main() -> Result<()> {
         }
         let ticks: Vec<f64> = ((lo / 5.).ceil() as i32..=(hi / 5.).floor() as i32).map(|v| 5. * v as f64).collect();
         let minutes = ((utc[1] - utc[0]) / 60.).round();
-        let mut bar = Colorbar::new(Rect::new(20., 128., 219., 2.), sc, if sector { format!("Excess power over the noise per km\u{b2} (dB), sector-focused {minutes:.0}-minute look \u{b7} {} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]) } else { format!("Echo power over the noise (dB), unfocused {minutes:.0}-minute look \u{b7} {} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]) }, ticks);
+        let mut bar = Colorbar::new(Rect::new(20., 128., 219., 2.), sc, if sector { format!("Excess power over the reference noise per km\u{b2} (dB), sector-focused {minutes:.0}-minute look \u{b7} {} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]) } else { format!("Echo power over the noise (dB), unfocused {minutes:.0}-minute look \u{b7} {} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]) }, ticks);
         bar.horizontal = true;
         fig.colorbars.push(bar);
         let k = path.file_stem().unwrap().to_string_lossy().trim_start_matches("look-").to_string();
