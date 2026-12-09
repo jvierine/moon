@@ -23,7 +23,7 @@
 //! power is interpolated bilinearly in delay bin and Doppler. North and south points with the
 //! same delay and Doppler (mirror points about the Doppler equator) receive the same value:
 //! this is the unresolved N-S ambiguity, not an error.
-//! Noise power per delay bin is the mean over Doppler |f| in 5.5-7.5 Hz (outside the disc) and
+//! Noise power per delay bin is the median over Doppler |f| >= 6.5 Hz divided by ln 2, and
 //! is subtracted. The stored value is the noise-free power divided by the mean over the disc
 //! pixels of the same delay bin (radial brightness removed), in dB.
 //! Writes OUT_DIR/look-NNN.h5: range_doppler_snr (delay bin x Doppler, the unmapped image over the
@@ -272,18 +272,25 @@ fn run(root: &Path, out: &Path, o: &Opts, world: &mpi::topology::SimpleCommunica
                 pw[b * nfft + j] = c.norm_sqr() / wsum.max(1e-30);
             }
         }
-        // Noise per bin from Doppler outside the disc.
+        // Noise per bin: median power over |f| >= 6.5 Hz divided by ln 2 (the mean of an
+        // exponentially distributed periodogram). The median ignores the few cells reached by the
+        // bright limb, which spreads past +-5.5 Hz far beyond the leading edge.
         let mut noise = vec![0f64; nb];
+        let mut cells: Vec<f64> = Vec::with_capacity(nfft);
         for b in 0..nb {
-            let (mut s, mut n) = (0., 0.);
+            cells.clear();
             for j in 0..nfft {
                 let f = if j < nfft / 2 { j as f64 } else { j as f64 - nfft as f64 } * df;
-                if (5.5..=7.5).contains(&f.abs()) {
-                    s += pw[b * nfft + j];
-                    n += 1.;
+                if f.abs() >= 6.5 {
+                    cells.push(pw[b * nfft + j]);
                 }
             }
-            noise[b] = if n > 0. { s / n } else { 0. };
+            noise[b] = if cells.is_empty() {
+                0.
+            } else {
+                let m = cells.len() / 2;
+                *cells.select_nth_unstable_by(m, f64::total_cmp).1 / std::f64::consts::LN_2
+            };
         }
         let kb = block_of(mid + o.time_offset);
         let coefs = cache.entry(kb).or_insert_with(|| {

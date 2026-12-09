@@ -76,13 +76,13 @@ fn main() -> Result<()> {
         }
         let db: Vec<f64> = excess.iter().map(|&v| 10. * v.max(1e-6).log10()).collect();
         let (lo, hi) = *scale.get_or_insert_with(|| {
-            // Floor: three standard deviations of the integrated noise (Doppler 5.5-7.5 Hz, outside
+            // Floor: three standard deviations of the integrated noise (Doppler |f| >= 6.5 Hz, outside
             // the disc); top: 99.8th percentile inside the echo region.
             let (mut nz, mut v) = (Vec::new(), Vec::new());
             for (b, &r) in km.iter().enumerate() {
                 for (c, &f) in dop.iter().enumerate() {
                     let e = excess[b * nd + c];
-                    if (5.5..=7.5).contains(&f.abs()) {
+                    if f.abs() >= 6.5 {
                         nz.push(e);
                     } else if r > 20. && r < R && f.abs() < 5. {
                         v.push(db[b * nd + c]);
