@@ -23,7 +23,8 @@
 //!   [--min-ncc R] [--max-shift-km S] [--carrier-hz F]
 //!   Absolute version: SHIFTS are register-lroc products of the patches. The Doppler error of a
 //!   look is df = -doppler_rate * shift_cross / (2 pi); the added Doppler -df, median over the
-//!   patches that pass the registration cut, is fitted as above (default knots 900 s, L 1e-5).
+//!   patches that pass the registration cut, is fitted as above (default knots 900 s, L 1e-5),
+//!   except that the LROC map is a fixed reference: the constant Doppler is observed and kept.
 //!   The carrier defaults to the patch products' carrier_hz.
 use anyhow::{ensure, Result};
 use lunar_sar::{
@@ -298,13 +299,16 @@ fn fit_drift(a: &[String]) -> Result<()> {
     }
     let len = 2. * (mid[1] - mid[0]);
     let source = format!("the added Doppler that cancels the Doppler-direction shift against the stack of the other looks (calibration factor {c}, quality at least {min_q})");
-    fit_core(per_look, &mid, len, knot_s, lambda, cycles_per_tecu, &a[3], &a[2], &source)
+    fit_core(per_look, &mid, len, knot_s, lambda, cycles_per_tecu, &a[3], &a[2], &source, false)
 }
 
 /// Fit a smooth added Doppler to per-look samples (one Vec per look; looks with fewer than 3
-/// samples are ignored), integrate it to a phase and add it to the prior phase.
+/// samples are ignored), integrate it to a phase and add it to the prior phase. With `absolute`
+/// (LROC registration against a fixed external map) a constant Doppler error is observable: no
+/// free common offset is fitted and the mean Doppler is kept. Otherwise (relative shifts) the
+/// constant is unobservable and removed.
 #[allow(clippy::too_many_arguments)]
-fn fit_core(per_look: Vec<Vec<f64>>, mid: &[f64], len: f64, knot_s: f64, lambda: f64, cycles_per_tecu: f64, prior_path: &str, out_path: &str, source: &str) -> Result<()> {
+fn fit_core(per_look: Vec<Vec<f64>>, mid: &[f64], len: f64, knot_s: f64, lambda: f64, cycles_per_tecu: f64, prior_path: &str, out_path: &str, source: &str, absolute: bool) -> Result<()> {
     let looks = mid.len();
     // Looks with fewer than 3 patches passing the quality cut carry no weight.
     let usable: Vec<bool> = per_look.iter().map(|v| v.len() >= 3).collect();
@@ -319,13 +323,15 @@ fn fit_core(per_look: Vec<Vec<f64>>, mid: &[f64], len: f64, knot_s: f64, lambda:
     let (t_lo, t_hi) = (mid[0] - 0.5 * len, mid[looks - 1] + 0.5 * len);
     let nk = ((t_hi - t_lo) / knot_s).ceil() as usize + 1;
     let hat = |j: usize, t: f64| (1. - ((t - t_lo) / knot_s - j as f64).abs()).max(0.);
-    let nu = nk + 1;
+    let nu = if absolute { nk } else { nk + 1 };
     let mut rel = vec![0.; looks * nu];
     for k in 0..looks {
         for j in 0..nk {
             rel[k * nu + j] = look_mean(|t| hat(j, t), mid[k], len);
         }
-        rel[k * nu + nk] = 1.;
+        if !absolute {
+            rel[k * nu + nk] = 1.;
+        }
     }
     // Normal equations with a second-difference penalty on the knots and a small ridge.
     // Formal per-look errors understate the real ones (overlapping looks, blurred reference
@@ -367,7 +373,7 @@ fn fit_core(per_look: Vec<Vec<f64>>, mid: &[f64], len: f64, knot_s: f64, lambda:
     // Remove the mean of f over the span (unobservable), then integrate to a phase.
     let f_of = |t: f64| (0..nk).map(|j| hat(j, t.clamp(t_lo, t_hi)) * x[j]).sum::<f64>();
     let nmean = 2000;
-    let fmean = (0..nmean).map(|i| f_of(t_lo + (i as f64 + 0.5) / nmean as f64 * (t_hi - t_lo))).sum::<f64>() / nmean as f64;
+    let fmean = if absolute { 0. } else { (0..nmean).map(|i| f_of(t_lo + (i as f64 + 0.5) / nmean as f64 * (t_hi - t_lo))).sum::<f64>() / nmean as f64 };
     let h = hdf5::File::open(prior_path)?;
     let (t, prior) = (read_vec(&h, "utc_s")?, read_vec(&h, "phase_rad")?);
     let mut add = vec![0.; t.len()];
@@ -388,7 +394,7 @@ fn fit_core(per_look: Vec<Vec<f64>>, mid: &[f64], len: f64, knot_s: f64, lambda:
     save_vec(&o, "look_added_doppler_hz", &fk)?;
     save_vec(&o, "look_added_doppler_error_hz", &mad)?;
     save_vec(&o, "knot_doppler_hz", &x.iter().map(|v| v - fmean).collect::<Vec<_>>())?;
-    text(&o, "processing", &format!("{prior_path} plus a correction: piecewise-linear Doppler with {knot_s:.0} s knots plus one common offset, fitted (second-difference penalty {lambda}) to the per-look median over at least {used} patches of {source}, integrated to phase (mean removed)."))?;
+    text(&o, "processing", &format!("{prior_path} plus a correction: piecewise-linear Doppler with {knot_s:.0} s knots{}, fitted (second-difference penalty {lambda}) to the per-look median over at least {used} patches of {source}, integrated to phase{}.", if absolute { "" } else { " plus one common offset" }, if absolute { " (constant Doppler kept: the reference is absolute)" } else { " (mean Doppler removed: unobservable)" }))?;
     let span = add.iter().cloned().fold(f64::MIN, f64::max) - add.iter().cloned().fold(f64::MAX, f64::min);
     println!("added phase span {span:.2} rad");
     Ok(())
@@ -441,7 +447,7 @@ fn fit_lroc(a: &[String]) -> Result<()> {
     let n: Vec<usize> = per_look.iter().map(|v| v.len()).collect();
     println!("patches per look passing the registration cut: {n:?}");
     let source = format!("the added Doppler that cancels the LROC-registered Doppler error (peak NCC at least {min_ncc}, shift within {max_km} km)");
-    fit_core(per_look, &mid, len, knot_s, lambda, cycles_per_tecu, &a[3], &a[2], &source)
+    fit_core(per_look, &mid, len, knot_s, lambda, cycles_per_tecu, &a[3], &a[2], &source, true)
 }
 
 fn solve(mut m: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
