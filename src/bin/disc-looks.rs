@@ -24,7 +24,9 @@
 //! Noise power per delay bin is the mean over Doppler |f| in 5.5-7.5 Hz (outside the disc) and
 //! is subtracted. The stored value is the noise-free power divided by the mean over the disc
 //! pixels of the same delay bin (radial brightness removed), in dB.
-//! Writes OUT_DIR/look-NNN.h5: power_ratio_db (ny x nx, NaN off the visible disc),
+//! Writes OUT_DIR/look-NNN.h5: range_doppler_snr (delay bin x Doppler, the unmapped image over the
+//! per-bin noise, axes range_doppler_delay_from_centre_s and range_doppler_doppler_hz),
+//! power_ratio_db (ny x nx, NaN off the visible disc),
 //! east_km, north_km, utc_look_start_end_s, view_mid, east_axis, north_axis.
 use anyhow::{ensure, Result};
 use lunar_sar::{
@@ -322,7 +324,27 @@ fn run(root: &Path, out: &Path, o: &Opts, world: &mpi::topology::SimpleCommunica
         for (name, v) in [("east_km", axis.clone()), ("north_km", axis.clone()), ("utc_look_start_end_s", vec![epoch + start, epoch + start + len]), ("view_mid", um.to_vec()), ("east_axis", east.to_vec()), ("north_axis", north.to_vec()), ("delay_bin_us", vec![dn as f64 / fs * 1e6]), ("doppler_resolution_hz", vec![df]), ("time_offset_s", vec![o.time_offset]), ("delay_bias_s", vec![o.delay_bias])] {
             save_vec(&f, name, &v)?;
         }
-        let note = "Unfocused delay-Doppler look of the whole disc, Moon-centre motion compensation only, no ionospheric correction; sphere R = 1737.4 km; noise-subtracted power over the disc mean of the same delay bin, dB; mirror points about the Doppler equator share a value (N-S ambiguity).";
+        // The delay-Doppler image itself: power over the per-bin noise, Doppler centred on zero and
+        // summed over groups of `dg` frequency cells (at most 2400 columns).
+        let dg = nfft.div_ceil(2400);
+        let nd = nfft / dg;
+        let mut rd = vec![0f32; nb * nd];
+        for b in 0..nb {
+            for c in 0..nd {
+                let mut acc = 0.;
+                for q in 0..dg {
+                    let j = (c * dg + q + nfft - nd * dg / 2) % nfft;
+                    acc += pw[b * nfft + j];
+                }
+                rd[b * nd + c] = (acc / dg as f64 / noise[b].max(1e-30)) as f32;
+            }
+        }
+        f.new_dataset::<f32>().shape([nb, nd]).create("range_doppler_snr")?.write_raw(&rd)?;
+        let rd_dop: Vec<f64> = (0..nd).map(|c| ((c * dg) as f64 + 0.5 * (dg as f64 - 1.) - (nd * dg / 2) as f64) * df).collect();
+        let rd_delay: Vec<f64> = (0..nb).map(|b| ((b as f64 + 0.5) * dn as f64 - pre as f64) / fs).collect();
+        save_vec(&f, "range_doppler_doppler_hz", &rd_dop)?;
+        save_vec(&f, "range_doppler_delay_from_centre_s", &rd_delay)?;
+        let note = "Unfocused delay-Doppler look of the whole disc, Moon-centre motion compensation only, no ionospheric correction; sphere R = 1737.4 km; noise-subtracted power over the disc mean of the same delay bin, dB; mirror points about the Doppler equator share a value (N-S ambiguity). range_doppler_snr [delay bin x Doppler] is the unmapped delay-Doppler power over the noise of its delay bin (Hann-windowed look, Doppler cells summed in groups), against two-way delay from the Moon centre and Doppler relative to the centre.";
         text(&f, "method", note)?;
     }
     Ok(())

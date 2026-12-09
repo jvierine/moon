@@ -89,6 +89,11 @@ path = "src/bin/plot-disc-frames.rs"
 required-features = ["plot"]
 
 [[bin]]
+name = "plot-range-doppler"
+path = "src/bin/plot-range-doppler.rs"
+required-features = ["plot"]
+
+[[bin]]
 name = "fft-patch-looks"
 path = "src/bin/fft-patch-looks.rs"
 required-features = ["mpi"]
