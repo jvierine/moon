@@ -54,7 +54,7 @@ fn main() -> Result<()> {
             for p in &files {
                 let h = hdf5::File::open(p)?;
                 for n in names {
-                    all.extend(h.dataset(n)?.read_raw::<f32>()?.into_iter().filter(|v| v.is_finite()));
+                    all.extend(h.dataset(n)?.read_raw::<f32>()?.into_iter().filter(|v| v.is_finite() && *v > -100.));
                 }
             }
             ensure!(!all.is_empty(), "no finite map values");
