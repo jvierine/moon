@@ -363,7 +363,7 @@ fn process_look(
         n = mul(n, -1.);
     }
     // Distance to the Moon centre (km) and leading-edge delay (relative to the centre).
-    let dist = tau_c(tw(mid)) * LIGHT / 4.;
+    let dist = tau_c(tw(mid)) * LIGHT / 2.;
     let lead_rel = eval(&rel_fit(kb, mul(u, R)), xm);
     let limb_depth = (dist * dist - R * R).sqrt() - (dist - R);
     let dx = dn as f64 / fs * LIGHT / 2.;
