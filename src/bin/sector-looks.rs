@@ -36,7 +36,8 @@
 //! nearest its own normalized Doppler (|q| <= 0.94), the power at its own depth and Doppler at
 //! the look's middle, and is divided by its spherical cell area in range and Doppler (single
 //! hemisphere, analytic Jacobian of slant range and the fitted Doppler gradient). Stored value:
-//! (power/noise - 1) per square kilometre, in dB. Sphere of 1737.4 km; no terrain model.
+//! (power/noise - 1) times the bin's mean law power gain (excess over the reference noise, so
+//! the law flattening is kept, as the 27 November maps) per square kilometre, in dB. Sphere of 1737.4 km; no terrain model.
 //!
 //! Writes OUT_DIR/look-NNN.h5 (maps and metadata) and OUT_DIR/look-NNN-sectors.h5 (sector
 //! powers, noise, focus tracks).
@@ -407,6 +408,20 @@ fn process_look(
     let mut powers = vec![0f32; nsec * nrd * nf];
     let mut noises = vec![0f64; nsec * nrd];
     let mut tracks = vec![0f64; nsec * nrd];
+    // Mean law power gain per 1 km display bin: dividing by the noise before this gain (the
+    // reference noise, as the 27 November maps) keeps the law flattening.
+    let mut g2 = vec![0f64; nrd];
+    let mut g2n = vec![0f64; nrd];
+    for k in 0..nr {
+        let bd = ((k as f64 + 0.5) * dx).floor() as usize;
+        if bd < nrd {
+            g2[bd] += law_gain[k] * law_gain[k];
+            g2n[bd] += 1.;
+        }
+    }
+    for (g, c) in g2.iter_mut().zip(&g2n) {
+        *g = if *c > 0. { *g / c } else { f64::NAN };
+    }
     let mut cube = vec![Complex32::default(); nr * nt];
     let mut row = vec![Complex32::default(); nt];
     let kappa_per_bin = (1. / dx) * group as f64; // averaged periodogram cells per display cell
@@ -522,8 +537,9 @@ fn process_look(
         let (b0, c0) = (fbd.floor() as usize, fcl.floor() as usize);
         let (wb, wc) = (fbd - b0 as f64, fcl - c0 as f64);
         let pw = &powers[si * nrd * nf..(si + 1) * nrd * nf];
-        let snr = |b: usize, c: usize| pw[b * nf + c] as f64 / noises[si * nrd + b];
-        let v = (1. - wb) * ((1. - wc) * snr(b0, c0) + wc * snr(b0, c0 + 1)) + wb * ((1. - wc) * snr(b0 + 1, c0) + wc * snr(b0 + 1, c0 + 1)) - 1.;
+        // Excess over the reference noise (noise of the bin divided by its law power gain).
+        let snr = |b: usize, c: usize| (pw[b * nf + c] as f64 / noises[si * nrd + b] - 1.) * g2[b];
+        let v = (1. - wb) * ((1. - wc) * snr(b0, c0) + wc * snr(b0, c0 + 1)) + wb * ((1. - wc) * snr(b0 + 1, c0) + wc * snr(b0 + 1, c0 + 1));
         // Cell area (km^2) of 1 km x dfg Hz: |grad r x grad f| on the tangent plane.
         let xh = unit(*xv);
         let tang = |g: V| add(g, mul(xh, -dot(g, xh)));
@@ -555,7 +571,7 @@ fn process_look(
     save_vec(&f, "decimation_bin_s", &[dn as f64 / fs])?;
     save_vec(&f, "half_doppler_span_coefficient_hz_per_km", &[a_hz_km])?;
     text(&f, "law_file", &o.law.to_string_lossy())?;
-    text(&f, "map_projection", "Lambert azimuthal equal-area on the 1737.4 km sphere, centred on 0 E 0 N of MOON_ME; x east, y north (km). map_north/south_db: sector-focused excess power over noise per square kilometre (dB), each cell from the sector nearest its normalized Doppler, at its own depth and Doppler at the look's middle; single-hemisphere spherical cell area of 1 km x 5 mHz. No terrain model.")?;
+    text(&f, "map_projection", "Lambert azimuthal equal-area on the 1737.4 km sphere, centred on 0 E 0 N of MOON_ME; x east, y north (km). map_north/south_db: sector-focused excess power over the reference noise (the bin noise divided by its empirical-law power gain) per square kilometre (dB), each cell from the sector nearest its normalized Doppler, at its own depth and Doppler at the look's middle; single-hemisphere spherical cell area of 1 km x 5 mHz. No terrain model.")?;
     text(&f, "processing", "Per pulse: Moon-centre delay alignment and carrier phase removal, removed fast-time Doppler applied per bin delay, optional common phase (TEC), boxcar decimation; sin(elevation)^-1.37 amplitude; empirical-law amplitude sqrt(law(45)/law(theta)) per range bin. Per sector (normalized Doppler q, north/south of the Doppler equator): focal point per range bin, exact CSPICE delay track, linear range resampling along the track, phase 2 pi fc (dtau - dtau_mid - s (t - mid)); Hann window over the look; FFT per bin; power averaged into 1 km x 5 mHz; noise: corrected median over |f| >= 6.5 Hz.")?;
     let g = hdf5::File::create(out.join(format!("look-{look:03}-sectors.h5")))?;
     g.new_dataset::<f32>().shape([nsec, nrd, nf]).deflate(4).chunk([1, nrd.min(256), nf]).create("power")?.write_raw(&powers)?;
@@ -564,6 +580,7 @@ fn process_look(
     save_vec(&g, "depth_behind_leading_edge_km", &(0..nrd).map(|b| depth0 + b as f64 + 0.5).collect::<Vec<_>>())?;
     save_vec(&g, "doppler_hz", &(0..nf).map(|c| fd0 + c as f64 * dfg).collect::<Vec<_>>())?;
     save_vec(&g, "sector_centres_normalized_doppler", centres)?;
+    save_vec(&g, "law_power_gain_by_depth", &g2)?;
     save_vec(&g, "utc_look_start_end_s", &[epoch + start, epoch + start + len])?;
     text(&g, "sector_order", "index = 2 * sector + side; side 0 north, 1 south of the Doppler equator")?;
     Ok(())
