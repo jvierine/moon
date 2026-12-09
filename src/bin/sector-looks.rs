@@ -36,8 +36,10 @@
 //! nearest its own normalized Doppler (|q| <= 0.94), the power at its own depth and Doppler at
 //! the look's middle, and is divided by its spherical cell area in range and Doppler (single
 //! hemisphere, analytic Jacobian of slant range and the fitted Doppler gradient). Stored value:
-//! (power/noise - 1) times the bin's mean law power gain (excess over the reference noise, so
-//! the law flattening is kept, as the 27 November maps) per square kilometre, in dB. Sphere of 1737.4 km; no terrain model.
+//! (power - local floor) / receiver noise per square kilometre, in dB. The local floor (median
+//! over |f| >= 6.5 Hz) holds the receiver noise and the leakage of the bright central echo across
+//! Doppler; the receiver noise is that floor divided by the law power gain beyond the limb, so
+//! the law flattening is kept (the reference noise of the 27 November maps). Sphere of 1737.4 km; no terrain model.
 //!
 //! Writes OUT_DIR/look-NNN.h5 (maps and metadata) and OUT_DIR/look-NNN-sectors.h5 (sector
 //! powers, noise, focus tracks).
@@ -513,6 +515,25 @@ fn process_look(
         }
     }
 
+    // Receiver noise before the law gain: median of bin noise / law power gain beyond the limb,
+    // where no echo leaks into |f| >= 6.5 Hz (near the leading edge the bright central echo
+    // leaks across all Doppler and inflates the local noise by more than an order of magnitude).
+    let receiver_noise = {
+        let mut v: Vec<f64> = Vec::new();
+        for si in 0..nsec {
+            for bd in 0..nrd {
+                if depth0 + bd as f64 + 0.5 > limb_depth + 2. {
+                    let r = noises[si * nrd + bd] / g2[bd];
+                    if r.is_finite() && r > 0. {
+                        v.push(r);
+                    }
+                }
+            }
+        }
+        ensure!(v.len() > 10, "look {look}: no beyond-limb noise bins");
+        let m = v.len() / 2;
+        *v.select_nth_unstable_by(m, f64::total_cmp).1
+    };
     // 3. Hemisphere maps: nearest sector, own depth and Doppler at the middle, per km^2.
     let mside = maxis.len();
     let mut hemi = [vec![f32::NAN; mside * mside], vec![f32::NAN; mside * mside]];
@@ -537,8 +558,8 @@ fn process_look(
         let (b0, c0) = (fbd.floor() as usize, fcl.floor() as usize);
         let (wb, wc) = (fbd - b0 as f64, fcl - c0 as f64);
         let pw = &powers[si * nrd * nf..(si + 1) * nrd * nf];
-        // Excess over the reference noise (noise of the bin divided by its law power gain).
-        let snr = |b: usize, c: usize| (pw[b * nf + c] as f64 / noises[si * nrd + b] - 1.) * g2[b];
+        // Power above the local floor (receiver noise and leakage), over the receiver noise.
+        let snr = |b: usize, c: usize| (pw[b * nf + c] as f64 - noises[si * nrd + b]) / receiver_noise;
         let v = (1. - wb) * ((1. - wc) * snr(b0, c0) + wc * snr(b0, c0 + 1)) + wb * ((1. - wc) * snr(b0 + 1, c0) + wc * snr(b0 + 1, c0 + 1));
         // Cell area (km^2) of 1 km x dfg Hz: |grad r x grad f| on the tangent plane.
         let xh = unit(*xv);
@@ -570,8 +591,9 @@ fn process_look(
     save_vec(&f, "phase_correction_applied", &[if o.phase.is_some() { 1. } else { 0. }])?;
     save_vec(&f, "decimation_bin_s", &[dn as f64 / fs])?;
     save_vec(&f, "half_doppler_span_coefficient_hz_per_km", &[a_hz_km])?;
+    save_vec(&f, "receiver_noise_power", &[receiver_noise])?;
     text(&f, "law_file", &o.law.to_string_lossy())?;
-    text(&f, "map_projection", "Lambert azimuthal equal-area on the 1737.4 km sphere, centred on 0 E 0 N of MOON_ME; x east, y north (km). map_north/south_db: sector-focused excess power over the reference noise (the bin noise divided by its empirical-law power gain) per square kilometre (dB), each cell from the sector nearest its normalized Doppler, at its own depth and Doppler at the look's middle; single-hemisphere spherical cell area of 1 km x 5 mHz. No terrain model.")?;
+    text(&f, "map_projection", "Lambert azimuthal equal-area on the 1737.4 km sphere, centred on 0 E 0 N of MOON_ME; x east, y north (km). map_north/south_db: sector-focused power above the local floor (median over |f| >= 6.5 Hz: receiver noise and central-echo leakage), over the receiver noise before the law gain (beyond-limb bins), per square kilometre (dB), each cell from the sector nearest its normalized Doppler, at its own depth and Doppler at the look's middle; single-hemisphere spherical cell area of 1 km x 5 mHz. No terrain model.")?;
     text(&f, "processing", "Per pulse: Moon-centre delay alignment and carrier phase removal, removed fast-time Doppler applied per bin delay, optional common phase (TEC), boxcar decimation; sin(elevation)^-1.37 amplitude; empirical-law amplitude sqrt(law(45)/law(theta)) per range bin. Per sector (normalized Doppler q, north/south of the Doppler equator): focal point per range bin, exact CSPICE delay track, linear range resampling along the track, phase 2 pi fc (dtau - dtau_mid - s (t - mid)); Hann window over the look; FFT per bin; power averaged into 1 km x 5 mHz; noise: corrected median over |f| >= 6.5 Hz.")?;
     let g = hdf5::File::create(out.join(format!("look-{look:03}-sectors.h5")))?;
     g.new_dataset::<f32>().shape([nsec, nrd, nf]).deflate(4).chunk([1, nrd.min(256), nf]).create("power")?.write_raw(&powers)?;
