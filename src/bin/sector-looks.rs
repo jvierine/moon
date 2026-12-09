@@ -25,7 +25,8 @@
 //! at the look's middle. For every range bin (depth behind the leading edge at the look's middle,
 //! from -20 km to the limb), the focal point is the sphere point at that depth with normalized
 //! Doppler q on the sector's side. Its exact delay track tau_k(t) (CSPICE frames, Chebyshev per
-//! 600 s block) gives the range migration (bins resampled linearly at tau_k(t) - tau0(t)) and the
+//! 600 s block) gives the range migration (bins resampled linearly at tau_k(t) - tau0(t), divided
+//! by sqrt((1-w)^2 + w^2) so uncorrelated bins keep their expected power at any weight w) and the
 //! phase 2 pi fc (tau_k(t) - tau0(t) - s_k (t - mid)), s_k being the track's rate at the middle,
 //! so the focal point stays at its own Doppler -fc s_k. Hann window over the look, FFT per range
 //! bin; power is averaged incoherently into 1 km x 5 mHz cells.
@@ -467,7 +468,10 @@ fn process_look(
                     }
                     let b0 = fb.floor() as usize;
                     let w = (fb - b0 as f64) as f32;
-                    let z = src[b0] * (1. - w) + src[b0 + 1] * w;
+                    // Adjacent 300 m bins of diffuse echo (and noise) are uncorrelated: linear
+                    // interpolation keeps (1-w)^2 + w^2 of their power, so renormalise to keep the
+                    // expected power independent of the track's fractional bin position.
+                    let z = (src[b0] * (1. - w) + src[b0 + 1] * w) / ((1. - w) * (1. - w) + w * w).sqrt();
                     let ph = std::f64::consts::TAU * (fc * (dt - dmid[k] - slope[k] * (t - mid))).rem_euclid(1.);
                     let g = (amp * law_gain[k]) as f32;
                     let (sn, cs) = ph.sin_cos();
@@ -594,7 +598,7 @@ fn process_look(
     save_vec(&f, "receiver_noise_power", &[receiver_noise])?;
     text(&f, "law_file", &o.law.to_string_lossy())?;
     text(&f, "map_projection", "Lambert azimuthal equal-area on the 1737.4 km sphere, centred on 0 E 0 N of MOON_ME; x east, y north (km). map_north/south_db: sector-focused power above the local floor (median over |f| >= 6.5 Hz: receiver noise and central-echo leakage), over the receiver noise before the law gain (beyond-limb bins), per square kilometre (dB), each cell from the sector nearest its normalized Doppler, at its own depth and Doppler at the look's middle; single-hemisphere spherical cell area of 1 km x 5 mHz. No terrain model.")?;
-    text(&f, "processing", "Per pulse: Moon-centre delay alignment and carrier phase removal, removed fast-time Doppler applied per bin delay, optional common phase (TEC), boxcar decimation; sin(elevation)^-1.37 amplitude; empirical-law amplitude sqrt(law(45)/law(theta)) per range bin. Per sector (normalized Doppler q, north/south of the Doppler equator): focal point per range bin, exact CSPICE delay track, linear range resampling along the track, phase 2 pi fc (dtau - dtau_mid - s (t - mid)); Hann window over the look; FFT per bin; power averaged into 1 km x 5 mHz; noise: corrected median over |f| >= 6.5 Hz.")?;
+    text(&f, "processing", "Per pulse: Moon-centre delay alignment and carrier phase removal, removed fast-time Doppler applied per bin delay, optional common phase (TEC), boxcar decimation; sin(elevation)^-1.37 amplitude; empirical-law amplitude sqrt(law(45)/law(theta)) per range bin. Per sector (normalized Doppler q, north/south of the Doppler equator): focal point per range bin, exact CSPICE delay track, linear range resampling along the track (power-renormalised for uncorrelated bins), phase 2 pi fc (dtau - dtau_mid - s (t - mid)); Hann window over the look; FFT per bin; power averaged into 1 km x 5 mHz; noise: corrected median over |f| >= 6.5 Hz.")?;
     let g = hdf5::File::create(out.join(format!("look-{look:03}-sectors.h5")))?;
     g.new_dataset::<f32>().shape([nsec, nrd, nf]).deflate(4).chunk([1, nrd.min(256), nf]).create("power")?.write_raw(&powers)?;
     g.new_dataset::<f64>().shape([nsec, nrd]).create("noise_power")?.write_raw(&noises)?;
