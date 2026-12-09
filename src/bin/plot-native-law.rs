@@ -5,6 +5,9 @@
 use anyhow::Result;
 use lunar_sar::{scattering::EmpiricalProfile, *};
 use rustplotlib::*;
+#[path = "patch_support/scatter.rs"]
+#[allow(dead_code)]
+mod scatter;
 fn stamp(t: f64) -> String {
     chrono::DateTime::from_timestamp(t.floor() as i64, 0).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
 }
@@ -18,7 +21,21 @@ fn main() -> Result<()> {
     let profile = EmpiricalProfile::from_product(&h)?;
     let reference = profile.value(45f64.to_radians()).unwrap();
     let compare = match a.iter().position(|v| v == "--compare") {
-        Some(i) => Some((read_vec(&hdf5::File::open(&a[i + 1])?, "parameters")?, a[i + 2].clone())),
+        Some(i) => {
+            // Empirical products are evaluated through their profile; older products hold
+            // analytic-law nodes (scatter::law).
+            let c = hdf5::File::open(&a[i + 1])?;
+            let db: Vec<[f64; 2]> = if c.link_exists("incidence_angle_rad") {
+                let p = EmpiricalProfile::from_product(&c)?;
+                let r = p.value(45f64.to_radians()).unwrap();
+                (0..900).filter_map(|k| { let t = (k as f64 + 0.5) / 10.; p.value(t.to_radians()).map(|v| [t, 10. * (v / r).log10()]) }).collect()
+            } else {
+                let nodes = read_vec(&c, "parameters")?;
+                let r = scatter::law(45., &nodes);
+                (0..900).map(|k| { let t = (k as f64 + 0.5) / 10.; [t, 10. * (scatter::law(t.max(0.5), &nodes) / r).log10()] }).collect()
+            };
+            Some((db, a[i + 2].clone()))
+        }
         None => None,
     };
     let mut f = Figure::new(IntendedUse::ArticleWide);
@@ -51,7 +68,7 @@ fn main() -> Result<()> {
                 LegendEntry { label: "Noise equivalent".into(), symbol: LegendSymbol::Line { color: "#bbbbbb".into(), width_pt: 1.1, dash: Some("2,4".into()) } },
             ];
             if let Some((p, label)) = &compare {
-                let mut l = Line::new(p.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, v)| [i as f64 + 0.5, *v]).collect(), "#666666");
+                let mut l = Line::new(p.iter().filter(|v| v[1].is_finite()).copied().collect(), "#666666");
                 l.dash = Some("6,3".into());
                 l.width_pt = 1.1;
                 panel.push(Layer::Line(l));
@@ -63,7 +80,7 @@ fn main() -> Result<()> {
         }
         f.panels.push(panel);
     }
-    f.labels.push(Label::new(format!("Native echoes {} to {} UTC; smooth empirical fit; no analytic limb tail", stamp(ext[0]), &stamp(ext[1])[11..]), 110., 112.));
+    f.labels.push(Label::new(format!("Native echoes {} to {} UTC; smooth empirical fit", stamp(ext[0]), &stamp(ext[1])[11..]), 110., 112.));
     f.save(&a[2])?;
     Ok(())
 }
