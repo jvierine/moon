@@ -56,6 +56,12 @@ required-features = ["plot"]
 name = "fit-scattering"
 required-features = ["mpi"]
 [[bin]]
+name = "fit-native-law"
+required-features = ["mpi"]
+[[bin]]
+name = "plot-native-law"
+required-features = ["plot"]
+[[bin]]
 name = "plot-scattering"
 required-features = ["plot"]
 [[bin]]
