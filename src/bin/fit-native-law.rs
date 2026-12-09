@@ -1,7 +1,8 @@
 //! Per-experiment empirical scattering law from the decoded echo shards of a product root.
 //!
 //! mpirun -np N fit-native-law ROOT [--window START END] [--time-offset S] [--delay-bias S]
-//!     [--pulse-mask MASK_H5] [--out NAME]
+//!     [--pulse-mask MASK_H5] [--out NAME] [--fine-centre STEP_DEG UPTO_DEG] [--min-depth-km D]
+//!     [--light-smoothing]
 //!
 //! START and END are seconds after the experiment epoch (sector-states.h5). Each rank reads
 //! a round-robin share of the shards in 64-pulse chunks. Output: ROOT/NAME (default
@@ -27,6 +28,16 @@ fn run(w: &mpi::topology::SimpleCommunicator) -> Result<()> {
             "--delay-bias" => opt.delay_bias = v(1)?.parse()?,
             "--pulse-mask" => opt.mask = read_pulse_mask(Path::new(v(1)?))?,
             "--out" => opt.output = Some(v(1)?.clone()),
+            "--fine-centre" => {
+                opt.fine_deg = v(1)?.parse()?;
+                opt.fine_upto_deg = v(2)?.parse()?;
+                i += 1;
+            }
+            "--min-depth-km" => opt.min_depth_km = Some(v(1)?.parse()?),
+            "--light-smoothing" => {
+                opt.light_smoothing = true;
+                i -= 1;
+            }
             x => bail!("unknown option {x}"),
         }
         i += 2;

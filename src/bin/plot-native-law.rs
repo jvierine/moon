@@ -50,8 +50,9 @@ fn main() -> Result<()> {
     };
     let (t0, t1) = (theta[0], *theta.last().unwrap());
     for axis in 0..2 {
-        let mut ax = Axes::new([0., 90.], if axis == 0 { [-35., 30.] } else { [-1., 1.] }, "Spherical incidence angle (degrees)", if axis == 0 { "Relative scattering (dB)" } else { "Measured / smooth fit (dB)" });
-        ax.xticks = vec![0., 15., 30., 45., 60., 75., 90.];
+        // Left: whole law; right: the central 20 degrees.
+        let mut ax = Axes::new(if axis == 0 { [0., 90.] } else { [0., 20.] }, if axis == 0 { [-35., 40.] } else { [-5., 40.] }, "Spherical incidence angle (degrees)", if axis == 0 { "Relative scattering (dB)" } else { "" });
+        ax.xticks = if axis == 0 { vec![0., 15., 30., 45., 60., 75., 90.] } else { vec![0., 5., 10., 15., 20.] };
         let mut panel = Panel::new(Rect::new(24. + axis as f64 * 100., 14., 83., 80.), ax);
         if axis == 0 {
             let points: Vec<[f64; 2]> = theta.iter().zip(&empirical).map(|(t, v)| [t.to_degrees(), 10. * (v / reference).log10()]).collect();
@@ -76,7 +77,17 @@ fn main() -> Result<()> {
             }
             panel.legend = Some(Legend::new(entries));
         } else {
-            panel.push(Layer::Line(Line::new(theta.iter().zip(&empirical).map(|(t, m)| [t.to_degrees(), 10. * (m / profile.value(*t).unwrap()).log10()]).collect(), "#000000")));
+            let points: Vec<[f64; 2]> = theta.iter().zip(&empirical).filter(|(t, _)| t.to_degrees() <= 20.).map(|(t, v)| [t.to_degrees(), 10. * (v / reference).log10()]).collect();
+            let _ = panel.marker_groups(&[MarkerGroup { label: "Measured power", points: &points, style: MarkerStyle { shape: MarkerShape::Circle, size_pt: 2.7, color: [0.5, 0.5, 0.5] } }])?;
+            let mut fit = Line::new(fit_line(t0, t1.min(20f64.to_radians())), "#000000");
+            fit.width_pt = 1.5;
+            panel.push(Layer::Line(fit));
+            if let Some((p, _)) = &compare {
+                let mut l = Line::new(p.iter().filter(|v| v[1].is_finite() && v[0] <= 20.).copied().collect(), "#666666");
+                l.dash = Some("6,3".into());
+                l.width_pt = 1.1;
+                panel.push(Layer::Line(l));
+            }
         }
         f.panels.push(panel);
     }

@@ -17,6 +17,14 @@ pub struct NativeLawOptions {
     pub mask: Vec<f64>,
     /// Output file name in the root; None is scattering-law-native.h5.
     pub output: Option<String>,
+    /// Angle bins of this width (degrees) up to fine_upto_deg, then 1 degree; 0 keeps 1 degree.
+    pub fine_deg: f64,
+    pub fine_upto_deg: f64,
+    /// Smallest depth behind the predicted leading edge (km) used; None is 1 km.
+    pub min_depth_km: Option<f64>,
+    /// Light smoothing (<= 0.35 dB node changes) instead of the smooth fit, keeping a sharp
+    /// quasi-specular peak.
+    pub light_smoothing: bool,
 }
 pub fn fit_native(
     root: &Path,
@@ -51,7 +59,17 @@ pub fn fit_native_with(
         None => (cfg.epoch, cfg.blocks as f64 * 600.),
     };
     ensure!(duration > 0., "empty law window");
-    let mut bins = vec![0f64; 90 * 5];
+    // Angle bin edges (degrees).
+    let mut edges: Vec<f64> = Vec::new();
+    if opt.fine_deg > 0. {
+        let nfine = (opt.fine_upto_deg / opt.fine_deg).round() as usize;
+        edges.extend((0..nfine).map(|i| i as f64 * opt.fine_deg));
+    }
+    let first_whole = edges.last().map_or(0, |e| (e + opt.fine_deg).round() as usize);
+    edges.extend((first_whole..=90).map(|d| d as f64));
+    let nbins = edges.len() - 1;
+    let min_depth = opt.min_depth_km.unwrap_or(1.);
+    let mut bins = vec![0f64; nbins * 5];
     let mut radial = vec![0f64; 2501 * 4];
     let (mut fs, mut ipp, mut response_area) = (f64::NAN, f64::NAN, f64::NAN);
     let mut used = 0f64;
@@ -144,13 +162,13 @@ pub fn fit_native_with(
                         q[3] += wt * (p - noise) * beam;
                     }
                     let mu = (d * d - 1737.4f64.powi(2) - r * r) / (2. * 1737.4 * r);
-                    if !(0. ..1.).contains(&mu) || offset < 1. {
+                    if !(0. ..1.).contains(&mu) || offset < min_depth {
                         continue;
                     }
                     let theta = mu.acos();
                     let area = std::f64::consts::TAU * 1737.4 * r / d;
                     let factor = area * (d / r).powi(4) * response_area;
-                    let b = theta.to_degrees().floor() as usize;
+                    let b = edges.partition_point(|e| *e <= theta.to_degrees()).saturating_sub(1).min(nbins - 1);
                     let q = &mut bins[b * 5..b * 5 + 5];
                     q[0] += wt * (p - noise) * beam;
                     q[1] += wt * factor;
@@ -172,15 +190,18 @@ pub fn fit_native_with(
         let mut x = vec![];
         let mut y = vec![];
         let mut floor = vec![];
-        let mut signed = vec![f64::NAN; 90];
+        let mut signed = vec![f64::NAN; nbins];
         // The observed leading-edge transition is not an angular scattering tail.
         // Preserve all signed bins, but start the positive model at the strongest
         // supported central bin; no central extrapolation or timing adjustment.
-        let first_bin = (2..15)
+        // Smallest supported angle: depth = R (1 - cos theta), theta ~ sqrt(2 depth / R).
+        let theta_min = (2. * min_depth / 1737.4).sqrt().to_degrees();
+        let first_bin = (0..nbins)
+            .filter(|&b| edges[b] >= theta_min && edges[b] < 15.)
             .filter(|b| all[b * 5 + 1] > 0. && all[b * 5] > 0.)
             .max_by(|a, b| (all[a * 5] / all[a * 5 + 1]).total_cmp(&(all[b * 5] / all[b * 5 + 1])))
             .unwrap_or(2);
-        for b in 0..90 {
+        for b in 0..nbins {
             let q = &all[b * 5..b * 5 + 5];
             if q[1] > 0. {
                 signed[b] = q[0] / q[1];
@@ -192,7 +213,11 @@ pub fn fit_native_with(
             }
         }
         ensure!(x.len() > 75, "insufficient angular support");
-        let model = EmpiricalProfile::smooth_fit(x.clone(), y.clone())?;
+        let model = if opt.light_smoothing {
+            EmpiricalProfile::slightly_smoothed(x.clone(), y.clone())?
+        } else {
+            EmpiricalProfile::smooth_fit(x.clone(), y.clone())?
+        };
         let reference = model.value(45f64.to_radians()).unwrap();
         let name = opt.output.clone().unwrap_or_else(|| "scattering-law-native.h5".into());
         let tmp = root.join(format!("{name}.tmp"));
@@ -220,6 +245,9 @@ pub fn fit_native_with(
         )?;
         save_vec(&out, "noise_per_unit_jacobian", &floor)?;
         save_vec(&out, "signed_angular_scattering", &signed)?;
+        save_vec(&out, "angle_bin_edges_deg", &edges)?;
+        save_vec(&out, "minimum_depth_km", &[min_depth])?;
+        save_vec(&out, "light_smoothing", &[if opt.light_smoothing { 1. } else { 0. }])?;
         save_vec(
             &out,
             "parameters",
