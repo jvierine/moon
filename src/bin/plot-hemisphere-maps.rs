@@ -58,7 +58,7 @@ fn main() -> Result<()> {
         let lim = ax_km[ax_km.len() - 1];
         let mut fig = Figure::new(IntendedUse::ArticleWide);
         fig.width_mm = 250.;
-        fig.height_mm = 138.;
+        fig.height_mm = 146.;
         fig.raster_dpi = 150.;
         let sc = fig.scale(Scale::new([lo, hi], Normalization::Linear, power_colormap())?);
         for (i, (name, title)) in [("map_north_excess_db", "North of the Doppler equator"), ("map_south_excess_db", "South of the Doppler equator")].iter().enumerate() {
