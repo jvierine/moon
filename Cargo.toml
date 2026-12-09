@@ -94,6 +94,11 @@ path = "src/bin/plot-range-doppler.rs"
 required-features = ["plot"]
 
 [[bin]]
+name = "plot-hemisphere-maps"
+path = "src/bin/plot-hemisphere-maps.rs"
+required-features = ["plot"]
+
+[[bin]]
 name = "fft-patch-looks"
 path = "src/bin/fft-patch-looks.rs"
 required-features = ["mpi"]

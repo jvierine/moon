@@ -26,7 +26,9 @@
 //! Noise power per delay bin is the median over Doppler |f| >= 6.5 Hz divided by ln 2, and
 //! is subtracted. The stored value is the noise-free power divided by the mean over the disc
 //! pixels of the same delay bin (radial brightness removed), in dB.
-//! Writes OUT_DIR/look-NNN.h5: range_doppler_snr (delay bin x Doppler, the unmapped image over the
+//! --map-km M sets the cell of the Moon-fixed equal-area hemisphere maps (default 6 km).
+//! Writes OUT_DIR/look-NNN.h5: map_north_excess_db and map_south_excess_db (Lambert azimuthal
+//! equal-area, centred on 0 E 0 N, axis map_axis_km), range_doppler_snr (delay bin x Doppler, the unmapped image over the
 //! per-bin noise, axes range_doppler_delay_from_centre_s and range_doppler_doppler_hz),
 //! power_ratio_db (ny x nx, NaN off the visible disc),
 //! east_km, north_km, utc_look_start_end_s, view_mid, east_axis, north_axis.
@@ -79,13 +81,14 @@ struct Opts {
     delay_bias: f64,
     mask: Option<PathBuf>,
     phase: Option<PathBuf>,
+    map_km: f64,
 }
 
 fn main() -> Result<()> {
     let universe = mpi::initialize().expect("initialize MPI");
     let world = universe.world();
     let a: Vec<String> = std::env::args().collect();
-    let mut o = Opts { look_s: 240., bin_us: 8., pixel_km: 4., time_offset: 0., delay_bias: 0., mask: None, phase: None };
+    let mut o = Opts { look_s: 240., bin_us: 8., pixel_km: 4., time_offset: 0., delay_bias: 0., mask: None, phase: None, map_km: 6. };
     let mut pos = Vec::new();
     let mut i = 1;
     while i < a.len() {
@@ -98,6 +101,7 @@ fn main() -> Result<()> {
             "--delay-bias" => o.delay_bias = v(i)?.parse()?,
             "--pulse-mask" => o.mask = Some(v(i)?.into()),
             "--phase" => o.phase = Some(v(i)?.into()),
+            "--map-km" => o.map_km = v(i)?.parse()?,
             _ => {
                 pos.push(a[i].clone());
                 i += 1;
@@ -154,6 +158,25 @@ fn run(root: &Path, out: &Path, o: &Opts, world: &mpi::topology::SimpleCommunica
             if s > 0. {
                 pix.push((iy * nside + ix, add(add(mul(east, p), mul(north, q)), mul(um, s.sqrt()))));
             }
+        }
+    }
+
+    // Moon-fixed Lambert azimuthal equal-area grid centred on 0 E, 0 N (MOON_ME +x), reaching
+    // 98 degrees from the centre so the librating limb stays inside.
+    let rho_max = 2. * R * 49f64.to_radians().sin();
+    let mhalf = (rho_max / o.map_km).ceil() as i64;
+    let maxis: Vec<f64> = (-mhalf..=mhalf).map(|k| k as f64 * o.map_km).collect();
+    let mside = maxis.len();
+    let mut mpix: Vec<(usize, V)> = Vec::new();
+    for (iy, &y) in maxis.iter().enumerate() {
+        for (ix, &x) in maxis.iter().enumerate() {
+            let rho = (x * x + y * y).sqrt();
+            if rho >= rho_max {
+                continue;
+            }
+            let c = 2. * (rho / (2. * R)).asin();
+            let (sx, sy) = if rho > 0. { (x / rho, y / rho) } else { (0., 0.) };
+            mpix.push((iy * mside + ix, [R * c.cos(), R * c.sin() * sx, R * c.sin() * sy]));
         }
     }
 
@@ -239,6 +262,7 @@ fn run(root: &Path, out: &Path, o: &Opts, world: &mpi::topology::SimpleCommunica
 
     // Pixel delay/Doppler per block (Chebyshev coefficients of delta tau).
     let mut cache: std::collections::HashMap<usize, Vec<Vec<f64>>> = std::collections::HashMap::new();
+    let mut mcache: std::collections::HashMap<usize, Vec<Vec<f64>>> = std::collections::HashMap::new();
     let nfft = (len / ipp).round() as usize;
     let mut planner = FftPlanner::<f64>::new();
     let plan = planner.plan_fft_forward(nfft);
@@ -342,7 +366,82 @@ fn run(root: &Path, out: &Path, o: &Opts, world: &mpi::topology::SimpleCommunica
                 }
             })
             .collect();
+        // Hemisphere maps on the Moon-fixed equal-area grid from the power integrated
+        // incoherently over blocks of fr delay bins x fq Doppler cells (about 3.6 km x 20 mHz).
+        let fr = 3usize;
+        let fq = ((0.02 / df).round() as usize).max(1);
+        let (nba, nda) = (nb / fr, nfft / fq);
+        let mut avg = vec![0f64; nba * nda];
+        for ba in 0..nba {
+            for ca in 0..nda {
+                let mut acc = 0.;
+                for b in ba * fr..(ba + 1) * fr {
+                    for q in 0..fq {
+                        let j = (ca * fq + q + nfft / 2) % nfft;
+                        acc += pw[b * nfft + j] / noise[b].max(1e-30);
+                    }
+                }
+                avg[ba * nda + ca] = acc / (fr * fq) as f64 - 1.;
+            }
+        }
+        let mcoefs = mcache.entry(kb).or_insert_with(|| {
+            let c0: Vec<f64> = blocks[kb].iter().map(|f| f.delay_with_ipp([0.; 3], ipp)).collect();
+            mpix.iter().map(|(_, x)| fit(&blocks[kb].iter().zip(&c0).map(|(f, c)| f.delay_with_ipp(*x, ipp) - c).collect::<Vec<_>>())).collect()
+        });
+        // Delay and Doppler of every visible map point; the Doppler gradient across the disc
+        // (least squares fdop = a.x) gives the Doppler equator, the plane through the view
+        // direction and the Doppler gradient.
+        let mut vis: Vec<(usize, f64, f64, V)> = Vec::new();
+        let (mut ata, mut atb) = ([[0f64; 3]; 3], [0f64; 3]);
+        for ((idx, xv), c) in mpix.iter().zip(mcoefs.iter()) {
+            if dot(*xv, u_now) <= 0. {
+                continue;
+            }
+            let dtau = eval(c, x);
+            let fdop = -fc * (eval(c, (x + h / 300.).min(1.)) - eval(c, (x - h / 300.).max(-1.))) / (300. * ((x + h / 300.).min(1.) - (x - h / 300.).max(-1.)));
+            for r in 0..3 {
+                atb[r] += fdop * xv[r];
+                for q in 0..3 {
+                    ata[r][q] += xv[r] * xv[q];
+                }
+            }
+            vis.push((*idx, dtau, fdop, *xv));
+        }
+        let det3 = |m: [[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        let d0 = det3(ata);
+        let grad: V = std::array::from_fn(|r| {
+            let mut m = ata;
+            for q in 0..3 {
+                m[q][r] = atb[q];
+            }
+            det3(m) / d0
+        });
+        let e_dop = unit(add(grad, mul(u_now, -dot(grad, u_now))));
+        let mut n_eq = unit(cross(u_now, e_dop));
+        if n_eq[2] < 0. {
+            n_eq = mul(n_eq, -1.);
+        }
+        let mut hemi = [vec![f32::NAN; mside * mside], vec![f32::NAN; mside * mside]];
+        for (idx, dtau, fdop, xv) in vis {
+            let fb = ((dtau * fs + pre as f64) / dn as f64 - 0.5 - 0.5 * (fr as f64 - 1.)) / fr as f64;
+            let fcl = (fdop / df + (nfft / 2) as f64 - 0.5 * (fq as f64 - 1.)) / fq as f64;
+            if fb < 0. || fb >= (nba - 1) as f64 || fcl < 0. || fcl >= (nda - 1) as f64 {
+                continue;
+            }
+            let (b0, c0) = (fb.floor() as usize, fcl.floor() as usize);
+            let (wb, wc) = (fb - b0 as f64, fcl - c0 as f64);
+            let a = |b: usize, c: usize| avg[b * nda + c];
+            let v = (1. - wb) * ((1. - wc) * a(b0, c0) + wc * a(b0, c0 + 1)) + wb * ((1. - wc) * a(b0 + 1, c0) + wc * a(b0 + 1, c0 + 1));
+            let side = if dot(xv, n_eq) >= 0. { 0 } else { 1 };
+            hemi[side][idx] = (10. * v.max(1e-6).log10()) as f32;
+        }
         let f = hdf5::File::create(out.join(format!("look-{k:03}.h5")))?;
+        f.new_dataset::<f32>().shape([mside, mside]).create("map_north_excess_db")?.write_raw(&hemi[0])?;
+        f.new_dataset::<f32>().shape([mside, mside]).create("map_south_excess_db")?.write_raw(&hemi[1])?;
+        save_vec(&f, "map_axis_km", &maxis)?;
+        save_vec(&f, "doppler_equator_normal", &n_eq)?;
+        save_vec(&f, "view_now", &u_now)?;
+        text(&f, "map_projection", "Lambert azimuthal equal-area on the 1737.4 km sphere, centred on 0 E 0 N of MOON_ME; x east, y north (km). map_north/south_excess_db: echo power over noise minus one (dB), integrated incoherently over about 3.6 km x 20 mHz, for points on the north/south side of the Doppler equator (plane through the view direction and the Doppler gradient). Unfocused: each point also carries the echo of its mirror point.")?;
         f.new_dataset::<f32>().shape([nside, nside]).create("power_ratio_db")?.write_raw(&db)?;
         for (name, v) in [("east_km", axis.clone()), ("north_km", axis.clone()), ("utc_look_start_end_s", vec![epoch + start, epoch + start + len]), ("view_mid", um.to_vec()), ("east_axis", east.to_vec()), ("north_axis", north.to_vec()), ("delay_bin_us", vec![dn as f64 / fs * 1e6]), ("doppler_resolution_hz", vec![df]), ("time_offset_s", vec![o.time_offset]), ("delay_bias_s", vec![o.delay_bias]), ("phase_correction_applied", vec![if o.phase.is_some() { 1. } else { 0. }])] {
             save_vec(&f, name, &v)?;
