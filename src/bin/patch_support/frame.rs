@@ -16,8 +16,9 @@ fn dot(a: V, b: V) -> f64 {
 impl Frame {
     pub fn prepare(s: &Spice, t: f64) -> Result<Self> {
         let mut data = [0.; 36];
-        let rx = s.site(t)?;
-        let vr = mul(sub(s.site(t + 0.5)?, s.site(t - 0.5)?), 1.);
+        // Receiver (a separate site for bistatic links) and transmitter at t - 2.4 s below.
+        let rx = s.rx_site(t)?;
+        let vr = mul(sub(s.rx_site(t + 0.5)?, s.rx_site(t - 0.5)?), 1.);
         let m = s.position("MOON", t - 1.2)?;
         let vm = sub(s.position("MOON", t - 0.7)?, s.position("MOON", t - 1.7)?);
         for (i, v) in [rx, vr, m, vm].iter().enumerate() {

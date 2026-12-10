@@ -5,6 +5,8 @@
 //!     [--look-seconds L] [--window START END] [--cell-km C] [--cells N] [--time-offset S] [--centres CENTRES_H5]
 //! --centres images every listed centre (lon_deg, lat_deg, index) in one pass over the echoes,
 //! writing patch-NNNNN.h5 for each and skipping those already present.
+//! --echo-dataset NAME reads that dataset of each shard (default complex_echo; e.g. oc_echo).
+//! Shards with gate_delay_s hold absolute two-way gate delays (remote receivers, no IPP wrap).
 //! --time-offset evaluates the reference geometry at pulse time + S seconds (time-tag bias).
 //! --delay-bias D adds D seconds of instrumental group delay to the echo position only.
 //! --chips FILE (east_km, north_km) saves native-resolution power chips of half-width
@@ -103,6 +105,7 @@ struct Options {
     chip_half_km: f64,
     centres: Option<PathBuf>,
     cells: usize,
+    echo_dataset: String,
 }
 
 /// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
@@ -515,8 +518,15 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         let gi = (angle.floor() as usize).min(8999);
         gains[gi] + (angle - gi as f64) * (gains[gi + 1] - gains[gi])
     };
-    let inventory: Vec<Entry> = serde_json::from_slice(&std::fs::read(root.join("inventory-rust.json"))?)?;
+    // Without an inventory (e.g. a remote receiver), no elevation gain is applied (90 degrees).
+    let inventory: Vec<Entry> = match std::fs::read(root.join("inventory-rust.json")) {
+        Ok(b) => serde_json::from_slice(&b)?,
+        Err(_) => Vec::new(),
+    };
     let mut pointing: Vec<_> = inventory.iter().flat_map(|e| [(e.first.utc, e.first.el), (e.last.utc, e.last.el)]).collect();
+    if pointing.is_empty() {
+        pointing = vec![(-1e12, 90.), (1e12, 90.)];
+    }
     pointing.sort_by(|a, b| a.0.total_cmp(&b.0));
     pointing.dedup_by(|a, b| a.0 == b.0);
     // Optional common per-pulse phase correction (radians added to every motion-compensated pulse).
@@ -549,6 +559,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     // pulses span a short time interval and touch only a few looks (grids allocated lazily).
     let shards: Vec<usize> = if simulate { vec![world.rank() as usize] } else { (0..exp().echo_shards).collect() };
     for shard in shards {
+        let mut absolute = false;
         let (time, gate, fd, ns, voltage) = if simulate {
             // Synthetic 2 Hz pulses interleaved across ranks; the gate centres the patch.
             let ns = (0.018 * fs()).round() as usize;
@@ -557,9 +568,14 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             (time.clone(), gate, vec![0.; time.len()], ns, Vec::new())
         } else {
             let h = hdf5::File::open(root.join(&exp().echo_dir).join(format!("rank-{shard:03}.h5")))?;
-            ensure!((read_vec(&h, "sample_rate_hz")?[0] - fs()).abs() < 1.);
-            ensure!((read_vec(&h, "carrier_hz")?[0] - fc()).abs() < 1.);
-            let ds = h.dataset("complex_echo")?;
+            let scalar = |k: &str| -> Result<f64> { if h.link_exists(k) { Ok(read_vec(&h, k)?[0]) } else { Ok(h.attr(k)?.read_scalar::<f64>()?) } };
+            ensure!((scalar("sample_rate_hz")? - fs()).abs() < 1.);
+            // Shards with absolute gate delays (remote receivers) carry the carrier in the layout only.
+            absolute = h.link_exists("gate_delay_s");
+            if !absolute {
+                ensure!((scalar("carrier_hz")? - fc()).abs() < 1.);
+            }
+            let ds = h.dataset(&o.echo_dataset)?;
             let (rows, ns) = (ds.shape()[0], ds.shape()[1]);
             let size = world.size() as usize;
             let r = world.rank() as usize;
@@ -569,9 +585,22 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             }
             let slice = |v: Vec<f64>| v[a..b].to_vec();
             let volts: Vec<f32> = ds.read_slice::<f32, _, ndarray::Ix3>((a..b, .., ..))?.into_iter().collect();
-            (slice(read_vec(&h, "utc_s")?), slice(read_vec(&h, "gate_start_s")?), slice(read_vec(&h, "removed_doppler_hz")?), ns, volts)
+            let utc = slice(read_vec(&h, "utc_s")?);
+            let gate = slice(read_vec(&h, if absolute { "gate_delay_s" } else { "gate_start_s" })?);
+            let fd = if h.link_exists("removed_doppler_hz") { slice(read_vec(&h, "removed_doppler_hz")?) } else { vec![0.; utc.len()] };
+            // Pulses flagged invalid (window outside the recorded stream) are skipped via NaN time.
+            let utc = if h.link_exists("valid") {
+                let v: Vec<i8> = h.dataset("valid")?.read_raw()?;
+                utc.iter().zip(&v[a..b]).map(|(u, ok)| if *ok != 0 { *u } else { f64::NAN }).collect()
+            } else {
+                utc
+            };
+            (utc, gate, fd, ns, volts)
         };
         for (i, &utc) in time.iter().enumerate() {
+            if utc.is_nan() {
+                continue;
+            }
             let t = utc - epoch;
             if !(window().0..window().1).contains(&t) {
                 continue;
@@ -595,7 +624,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                 }
                 let amp0 = scan_gain * gain(mu0);
                 let nw = p.nw;
-                let delay0 = tau0.rem_euclid(ipp());
+                // Absolute gates: the full two-way delay maps to fast time (no wrap by the IPP).
+                let delay0 = if absolute { tau0 } else { tau0.rem_euclid(ipp()) };
                 // Instrumental group-delay bias moves the echo in fast time but not the carrier phase.
                 let n0 = (delay0 + o.delay_bias - gate[i]) * fs();
                 let start = n0.round() as i64 - (nw / 2) as i64;
@@ -847,7 +877,7 @@ fn surface_model(t: &Terrain) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., window: None, cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., window: None, cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS, echo_dataset: "complex_echo".into() };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -888,6 +918,10 @@ fn options() -> Result<Options> {
             }
             "--time-offset" => {
                 o.time_offset = value(i)?.parse()?;
+                i += 1;
+            }
+            "--echo-dataset" => {
+                o.echo_dataset = value(i)?.to_string();
                 i += 1;
             }
             "--cells" => {

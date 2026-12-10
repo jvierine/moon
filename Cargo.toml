@@ -335,3 +335,7 @@ required-features = ["plot"]
 [[bin]]
 name = "fast-beam-disc"
 required-features = ["plot"]
+
+[[bin]]
+name = "fast-geometry"
+path = "src/bin/fast-geometry.rs"
