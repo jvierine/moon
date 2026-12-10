@@ -743,10 +743,9 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             let mut fine_power = vec![f64::NAN; side * side];
             let mut fine_z = if o.simulate.is_some() { vec![[f64::NAN; 2]; side * side] } else { Vec::new() };
             for (idx, d) in p.offsets.iter().enumerate() {
+                // Facets tilted away from the radar (mu <= 0) keep their measured power without a
+                // local-incidence correction instead of being dropped from the image.
                 let mu = view.incidence_cos(p.surface[idx]);
-                if mu <= 0. {
-                    continue;
-                }
                 let (x, y) = lk.plane(*d);
                 let u = (x - lk.xc) / (0.5 * lk.dx) + lk.nx as f64;
                 let v = (y - lk.yc) / (0.5 * lk.dy) + lk.ny as f64;
@@ -760,7 +759,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     + img[j0 * mx + i0 + 1] * (fu * (1. - fv))
                     + img[(j0 + 1) * mx + i0] * ((1. - fu) * fv)
                     + img[(j0 + 1) * mx + i0 + 1] * (fu * fv);
-                let ratio = gain(mu) / g0;
+                let ratio = if mu > 0. { gain(mu) / g0 } else { 1. };
                 fine_power[idx] = z.norm_sqr() / wtotal[k] * ratio * ratio;
                 if !fine_z.is_empty() {
                     let sc = ratio / wtotal[k].sqrt();
@@ -850,7 +849,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         text(&out, "surface_model", &surface_model(&terrain))?;
         text(&out, "terrain_label", &terrain.label)?;
         text(&out, "power_pooling", &format!("Each {:.0} m square averages {} image samples spaced {:.1} m in linear power within its own look. Cells require support at all samples.", 1e3 * cell_km, o.sub * o.sub, 1e3 * fine))?;
-        text(&out, "processing", &format!("Centre-referenced motion compensation: each pulse is shifted and phase-rotated to remove the exact CSPICE two-way delay and carrier phase of the LOLA patch-centre point. Residual delays are linearised in the 3-D offset from the centre; height is folded into the imaging plane per look by a least-squares fit of the up-gradient to the east/north gradients. Samples at k = 2 pi (fc + fd + f) g(t) are gridded with a Kaiser-Bessel NUFFT (oversampling 2, width 6), imaged, upsampled twofold and bilinearly read out at LOLA surface points. Full {:.0} MHz inverse-filtered echoes at {:.0} MHz carrier with the positive RF radial weighting, Hann looks with 50 percent overlap (length in look_seconds), no temporal averaging. Scattering normalization uses the centre incidence per pulse and a per-pixel incidence ratio at each look's mid-time. Image sampling is not a resolution claim.", fs() / 1e6, fc() / 1e6))?;
+        text(&out, "processing", &format!("Centre-referenced motion compensation: each pulse is shifted and phase-rotated to remove the exact CSPICE two-way delay and carrier phase of the LOLA patch-centre point. Residual delays are linearised in the 3-D offset from the centre; height is folded into the imaging plane per look by a least-squares fit of the up-gradient to the east/north gradients. Samples at k = 2 pi (fc + fd + f) g(t) are gridded with a Kaiser-Bessel NUFFT (oversampling 2, width 6), imaged, upsampled twofold and bilinearly read out at LOLA surface points. Echo dataset {} sampled at {:.3} MHz, {:.0} MHz carrier with the positive RF radial weighting, Hann looks with 50 percent overlap (length in look_seconds), no temporal averaging. Scattering normalization uses the centre incidence per pulse and a per-pixel incidence ratio at each look's mid-time; facets tilted away from the radar keep the centre normalization. Image sampling is not a resolution claim.", o.echo_dataset, fs() / 1e6, fc() / 1e6))?;
         save_vec(&out, "carrier_hz", &[fc()])?;
         save_vec(&out, "sample_rate_hz", &[fs()])?;
         text(&out, "scattering_law_source", &law_path.to_string_lossy())?;
