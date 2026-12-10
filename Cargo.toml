@@ -339,3 +339,8 @@ required-features = ["plot"]
 [[bin]]
 name = "fast-geometry"
 path = "src/bin/fast-geometry.rs"
+
+[[bin]]
+name = "fast-mosaic"
+path = "src/bin/fast-mosaic.rs"
+required-features = ["plot"]
