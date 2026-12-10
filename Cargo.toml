@@ -323,3 +323,7 @@ name = "mirror-coherence"
 required-features = ["plot"]
 [[bin]]
 name = "select-sites"
+
+[[bin]]
+name = "bistatic-predict"
+path = "src/bin/bistatic-predict.rs"
