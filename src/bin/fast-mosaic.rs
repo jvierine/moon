@@ -242,7 +242,7 @@ fn main() -> Result<()> {
     let g = basis(lon0, lat0);
     let (os, ow, nu) = accumulate(Path::new(&a[7]), &g, half, px, n)?;
     println!("OC: {nu} patches on the map");
-    let oc: Vec<f64> = os.iter().zip(&ow).map(|(s, w)| if *w > 1e-3 { s / w } else { f64::NAN }).collect();
+    let oc: Vec<f64> = os.iter().zip(&ow).map(|(s, w)| if *w > 1e-6 { s / w } else { f64::NAN }).collect();
     let f = hdf5::File::create(&a[1])?;
     let to32 = |v: &[f64]| v.iter().map(|x| *x as f32).collect::<Vec<f32>>();
     f.new_dataset::<f32>().shape((n, n)).create("oc_power")?.write_raw(&to32(&oc))?;
@@ -254,7 +254,7 @@ fn main() -> Result<()> {
     if a.len() > 8 {
         let (ss, sw, ns) = accumulate(Path::new(&a[8]), &g, half, px, n)?;
         println!("SC: {ns} patches on the map");
-        let sc: Vec<f64> = ss.iter().zip(&sw).map(|(s, w)| if *w > 1e-3 { s / w } else { f64::NAN }).collect();
+        let sc: Vec<f64> = ss.iter().zip(&sw).map(|(s, w)| if *w > 1e-6 { s / w } else { f64::NAN }).collect();
         let cpr: Vec<f64> = sc.iter().zip(&oc).map(|(s, o)| if s.is_finite() && o.is_finite() && *o > 0. { s / o } else { f64::NAN }).collect();
         f.new_dataset::<f32>().shape((n, n)).create("sc_power")?.write_raw(&to32(&sc))?;
         f.new_dataset::<f32>().shape((n, n)).create("sc_weight")?.write_raw(&to32(&sw))?;
