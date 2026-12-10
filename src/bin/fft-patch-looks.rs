@@ -634,8 +634,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     // Band-limited unit echo at the scatterer's exact delay and carrier phase.
                     let block = ((t / 600.) as usize).min(p.target_delay.len() - 1);
                     let tau = eval(&p.target_delay[block], ((t - 600. * block as f64 - 300.) / 300.).clamp(-1., 1.));
-                    let delay = tau.rem_euclid(ipp());
-                    let np = (delay - gate[i]) * fs();
+                    let delay = if absolute { tau } else { tau.rem_euclid(ipp()) };
+                    let np = (delay + o.delay_bias - gate[i]) * fs();
                     let phase = -std::f64::consts::TAU * (fc() * (tau - 2.4) + fd[i] * delay).rem_euclid(1.);
                     for (m, z) in w.iter_mut().enumerate() {
                         let u = (start + m as i64) as f64 - np;
