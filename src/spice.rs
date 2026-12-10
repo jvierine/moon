@@ -18,7 +18,17 @@ pub fn norm(a: V) -> f64 {
 }
 pub struct Spice {
     lib: Library,
+    /// Transmitter (ITRF93, km); also the receiver unless `rx` is set.
     site: V,
+    /// Separate receiver for bistatic links (ITRF93, km).
+    rx: Option<V>,
+}
+/// Geodetic WGS84 latitude, longitude (degrees) and height (km) to ITRF93 (km).
+pub fn geodetic(lat_deg: f64, lon_deg: f64, h_km: f64) -> V {
+    let (lat, lon) = (lat_deg.to_radians(), lon_deg.to_radians());
+    let e2 = (1. / 298.257223563) * (2. - 1. / 298.257223563);
+    let n = 6378.137 / (1. - e2 * lat.sin().powi(2)).sqrt();
+    [(n + h_km) * lat.cos() * lon.cos(), (n + h_km) * lat.cos() * lon.sin(), (n * (1. - e2) + h_km) * lat.sin()]
 }
 impl Spice {
     fn check(&self) -> Result<()> {
@@ -42,6 +52,7 @@ impl Spice {
         let s = Self {
             lib: unsafe { Library::new(lib)? },
             site: [0.; 3],
+            rx: None,
         };
         unsafe {
             let action: libloading::Symbol<unsafe extern "C" fn(*const i8, i32, *mut i8)> =
@@ -70,18 +81,7 @@ impl Spice {
                 s.check()?;
             }
         }
-        let lat = 18.3492f64.to_radians();
-        let lon = 109.6222f64.to_radians();
-        let e2 = (1. / 298.257223563) * (2. - 1. / 298.257223563);
-        let n = 6378.137 / (1. - e2 * lat.sin().powi(2)).sqrt();
-        Ok(Self {
-            lib: s.lib,
-            site: [
-                (n + 0.060) * lat.cos() * lon.cos(),
-                (n + 0.060) * lat.cos() * lon.sin(),
-                (n * (1. - e2) + 0.060) * lat.sin(),
-            ],
-        })
+        Ok(Self { lib: s.lib, site: geodetic(18.3492, 109.6222, 0.060), rx: None })
     }
     pub fn et(&self, t: f64) -> Result<f64> {
         let st = chrono::DateTime::from_timestamp(t.floor() as i64, ((t - t.floor()) * 1e9) as u32)
@@ -144,14 +144,27 @@ impl Spice {
             m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
         ])
     }
+    /// Use a separate receiver (bistatic link); the transmitter stays at the constructor's site.
+    pub fn with_receiver(mut self, itrf: V) -> Self {
+        self.rx = Some(itrf);
+        self
+    }
+    /// Transmitter position (J2000, solar-system barycentre, km).
     pub fn site(&self, t: f64) -> Result<V> {
         Ok(add(
             self.position("EARTH", t)?,
             self.rotate("ITRF93", "J2000", t, self.site)?,
         ))
     }
+    /// Receiver position (J2000, solar-system barycentre, km).
+    pub fn rx_site(&self, t: f64) -> Result<V> {
+        Ok(add(
+            self.position("EARTH", t)?,
+            self.rotate("ITRF93", "J2000", t, self.rx.unwrap_or(self.site))?,
+        ))
+    }
     pub fn surface(&self, t: f64, xyz: V) -> Result<f64> {
-        let rx = self.site(t)?;
+        let rx = self.rx_site(t)?;
         let mut tb = t - 1.2;
         let mut target = [0.; 3];
         let mut down = 0.;
@@ -172,7 +185,7 @@ impl Spice {
         Ok(down + up)
     }
     pub fn echo(&self, t: f64, kind: i32) -> Result<f64> {
-        let rx = self.site(t)?;
+        let rx = self.rx_site(t)?;
         let mut tb = t - 1.2;
         let mut target = [0.; 3];
         let r = 1737.4;

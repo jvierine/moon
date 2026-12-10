@@ -112,7 +112,11 @@ fn main() -> Result<()> {
         bar.horizontal = true;
         fig.colorbars.push(bar);
         let minutes = ((utc[1] - utc[0]) / 60.).round();
-        fig.heading(format!("{} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]), Some(&format!("Unfocused {minutes:.0}-minute lunar range-Doppler map, incoherently integrated to the plot grid; Moon-centre motion removed; {}", iono_note(&h))))?;
+        // Products from other instruments may describe their own processing in a subtitle attribute.
+        let sub = h.attr("subtitle").ok().and_then(|a| a.read_scalar::<hdf5::types::VarLenUnicode>().ok()).map(|v| v.to_string()).unwrap_or_else(|| {
+            format!("Unfocused {minutes:.0}-minute lunar range-Doppler map, incoherently integrated to the plot grid; Moon-centre motion removed; {}", iono_note(&h))
+        });
+        fig.heading(format!("{} to {} UTC", stamp(utc[0]), &stamp(utc[1])[11..]), Some(&sub))?;
         let k = path.file_stem().unwrap().to_string_lossy().trim_start_matches("look-").to_string();
         fig.save(format!("{}/rd-{k}.png", a[2]))?;
     }
