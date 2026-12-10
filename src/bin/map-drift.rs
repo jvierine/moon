@@ -13,6 +13,8 @@
 //!   prints the factor c in shift = c * f_added / gradient (expected about +1 or -1).
 //! map-drift fit OUT_PHASE_H5 PRIOR_PHASE_H5 C MEASURE_H5... [--knot-s K] [--lambda L]
 //!   [--min-quality Q] [--carrier-hz F]
+//!   Measure files may cover different looks (one file per beam-field dwell of a session that
+//!   hops between fields): looks are merged by mid-time and each file has its own unknown offset.
 //!   The added Doppler that cancels each look's shift is f = -shift * gradient / c; its
 //!   median over patches per look is fitted by a piecewise-linear f(t) with knots every K s
 //!   (default 1200), averaged over each look's Hann window, with a second-difference penalty L
@@ -279,27 +281,34 @@ fn fit_drift(a: &[String]) -> Result<()> {
     ensure!(a.len() >= 6, "usage: map-drift fit OUT_PHASE_H5 PRIOR_PHASE_H5 C MEASURE_H5... [--knot-s K] [--lambda L] [--min-quality Q] [--carrier-hz F]");
     let c: f64 = a[4].parse()?;
     // Per look: added Doppler that cancels each patch's shift; median over patches.
+    // Per look: added Doppler that cancels each patch's shift; median over patches. Measure
+    // files may cover different looks (one file per beam-field dwell); looks are merged by
+    // mid-time and every file is its own group with its own unknown reference offset.
     let mut per_look: Vec<Vec<f64>> = Vec::new();
-    let mut mid = Vec::new();
-    for path in &a[5..] {
+    let mut mid: Vec<f64> = Vec::new();
+    let mut groups: Vec<usize> = Vec::new();
+    let mut len = f64::NAN;
+    for (gi, path) in a[5..].iter().enumerate() {
         let (np, looks, m, d, g, q) = load(path)?;
-        if per_look.is_empty() {
-            per_look = vec![Vec::new(); looks];
-            mid = m.clone();
+        if looks > 1 {
+            let l = 2. * (m[1] - m[0]);
+            ensure!(len.is_nan() || (l - len).abs() < 1e-3, "{path}: different look length");
+            len = l;
         }
-        ensure!(m == mid, "{path}: different looks");
+        let idx: Vec<usize> = m.iter().map(|&t| look_slot(&mut mid, &mut per_look, &mut groups, t, gi)).collect();
         // The quality cut is applied per look: a patch drops out only of the looks it fails.
         for p in 0..np {
             for k in 0..looks {
                 if q[p * looks + k] >= min_q {
-                    per_look[k].push(-d[p * looks + k] * g[p * looks + k] / c);
+                    per_look[idx[k]].push(-d[p * looks + k] * g[p * looks + k] / c);
                 }
             }
         }
     }
-    let len = 2. * (mid[1] - mid[0]);
+    ensure!(len.is_finite(), "need at least two looks in one measure file");
+    let (per_look, mid, groups) = sort_looks(per_look, mid, groups);
     let source = format!("the added Doppler that cancels the Doppler-direction shift against the stack of the other looks (calibration factor {c}, quality at least {min_q})");
-    fit_core(per_look, &mid, len, knot_s, lambda, cycles_per_tecu, &a[3], &a[2], &source, false)
+    fit_core(per_look, &mid, &groups, len, knot_s, lambda, cycles_per_tecu, &a[3], &a[2], &source, false)
 }
 
 /// Fit a smooth added Doppler to per-look samples (one Vec per look; looks with fewer than 3
@@ -308,7 +317,7 @@ fn fit_drift(a: &[String]) -> Result<()> {
 /// free common offset is fitted and the mean Doppler is kept. Otherwise (relative shifts) the
 /// constant is unobservable and removed.
 #[allow(clippy::too_many_arguments)]
-fn fit_core(per_look: Vec<Vec<f64>>, mid: &[f64], len: f64, knot_s: f64, lambda: f64, cycles_per_tecu: f64, prior_path: &str, out_path: &str, source: &str, absolute: bool) -> Result<()> {
+fn fit_core(per_look: Vec<Vec<f64>>, mid: &[f64], groups: &[usize], len: f64, knot_s: f64, lambda: f64, cycles_per_tecu: f64, prior_path: &str, out_path: &str, source: &str, absolute: bool) -> Result<()> {
     let looks = mid.len();
     // Looks with fewer than 3 patches passing the quality cut carry no weight.
     let usable: Vec<bool> = per_look.iter().map(|v| v.len() >= 3).collect();
@@ -323,14 +332,15 @@ fn fit_core(per_look: Vec<Vec<f64>>, mid: &[f64], len: f64, knot_s: f64, lambda:
     let (t_lo, t_hi) = (mid[0] - 0.5 * len, mid[looks - 1] + 0.5 * len);
     let nk = ((t_hi - t_lo) / knot_s).ceil() as usize + 1;
     let hat = |j: usize, t: f64| (1. - ((t - t_lo) / knot_s - j as f64).abs()).max(0.);
-    let nu = if absolute { nk } else { nk + 1 };
+    let ngroups = groups.iter().copied().max().unwrap_or(0) + 1;
+    let nu = if absolute { nk } else { nk + ngroups };
     let mut rel = vec![0.; looks * nu];
     for k in 0..looks {
         for j in 0..nk {
             rel[k * nu + j] = look_mean(|t| hat(j, t), mid[k], len);
         }
         if !absolute {
-            rel[k * nu + nk] = 1.;
+            rel[k * nu + nk + groups[k]] = 1.;
         }
     }
     // Normal equations with a second-difference penalty on the knots and a small ridge.
@@ -394,7 +404,7 @@ fn fit_core(per_look: Vec<Vec<f64>>, mid: &[f64], len: f64, knot_s: f64, lambda:
     save_vec(&o, "look_added_doppler_hz", &fk)?;
     save_vec(&o, "look_added_doppler_error_hz", &mad)?;
     save_vec(&o, "knot_doppler_hz", &x.iter().map(|v| v - fmean).collect::<Vec<_>>())?;
-    text(&o, "processing", &format!("{prior_path} plus a correction: piecewise-linear Doppler with {knot_s:.0} s knots{}, fitted (second-difference penalty {lambda}) to the per-look median over at least {used} patches of {source}, integrated to phase{}.", if absolute { "" } else { " plus one common offset" }, if absolute { " (constant Doppler kept: the reference is absolute)" } else { " (mean Doppler removed: unobservable)" }))?;
+    text(&o, "processing", &format!("{prior_path} plus a correction: piecewise-linear Doppler with {knot_s:.0} s knots{}, fitted (second-difference penalty {lambda}) to the per-look median over at least {used} patches of {source}, integrated to phase{}.", if absolute { String::new() } else if ngroups > 1 { format!(" plus one offset per each of {ngroups} look groups") } else { " plus one common offset".to_string() }, if absolute { " (constant Doppler kept: the reference is absolute)" } else { " (mean Doppler removed: unobservable)" }))?;
     let span = add.iter().cloned().fold(f64::MIN, f64::max) - add.iter().cloned().fold(f64::MAX, f64::min);
     println!("added phase span {span:.2} rad");
     Ok(())
@@ -415,25 +425,24 @@ fn fit_lroc(a: &[String]) -> Result<()> {
     ensure!(a.len() >= 5, "usage: map-drift fit-lroc OUT_PHASE_H5 PRIOR_PHASE_H5 PATCH_H5=SHIFTS_H5... [--knot-s K] [--lambda L] [--min-ncc R] [--max-shift-km S] [--carrier-hz F]");
     let mut per_look: Vec<Vec<f64>> = Vec::new();
     let mut mid: Vec<f64> = Vec::new();
-    let mut len = 0.;
+    let mut groups: Vec<usize> = Vec::new();
+    let mut len = f64::NAN;
     for spec in &a[4..] {
         let (patch, shifts) = spec.split_once('=').ok_or_else(|| anyhow::anyhow!("expected PATCH=SHIFTS, got {spec}"))?;
         let p = hdf5::File::open(patch)?;
         let s = hdf5::File::open(shifts)?;
         let se = read_vec(&p, "utc_look_start_end_s")?;
         let m: Vec<f64> = se.chunks(2).map(|v| 0.5 * (v[0] + v[1])).collect();
-        if per_look.is_empty() {
-            per_look = vec![Vec::new(); m.len()];
-            mid = m.clone();
-            len = se[1] - se[0];
-        }
-        ensure!(m.len() == mid.len() && m.iter().zip(&mid).all(|(x, y)| (x - y).abs() < 1e-3), "{patch}: different looks");
+        let l = se[1] - se[0];
+        ensure!(len.is_nan() || (l - len).abs() < 1e-3, "{patch}: different look length");
+        len = l;
+        let idx: Vec<usize> = m.iter().map(|&t| look_slot(&mut mid, &mut per_look, &mut groups, t, 0)).collect();
         let rate = read_vec(&p, "doppler_rate_rad_per_km_s")?;
         let (sc, ncc) = (read_vec(&s, "shift_cross_km")?, read_vec(&s, "peak_ncc")?);
         let (ee, nn) = (read_vec(&s, "shift_east_km")?, read_vec(&s, "shift_north_km")?);
-        for k in 0..mid.len() {
+        for k in 0..m.len() {
             if ncc[k] >= min_ncc && ee[k].abs() < max_km && nn[k].abs() < max_km && sc[k].is_finite() {
-                per_look[k].push(rate[k] * sc[k] / std::f64::consts::TAU);
+                per_look[idx[k]].push(rate[k] * sc[k] / std::f64::consts::TAU);
             }
         }
     }
@@ -447,7 +456,26 @@ fn fit_lroc(a: &[String]) -> Result<()> {
     let n: Vec<usize> = per_look.iter().map(|v| v.len()).collect();
     println!("patches per look passing the registration cut: {n:?}");
     let source = format!("the added Doppler that cancels the LROC-registered Doppler error (peak NCC at least {min_ncc}, shift within {max_km} km)");
-    fit_core(per_look, &mid, len, knot_s, lambda, cycles_per_tecu, &a[3], &a[2], &source, true)
+    let (per_look, mid, groups) = sort_looks(per_look, mid, groups);
+    fit_core(per_look, &mid, &groups, len, knot_s, lambda, cycles_per_tecu, &a[3], &a[2], &source, true)
+}
+
+/// Index of the look with mid-time t (within 1 ms), appending a new look (in group g) if absent.
+fn look_slot(mid: &mut Vec<f64>, per_look: &mut Vec<Vec<f64>>, groups: &mut Vec<usize>, t: f64, g: usize) -> usize {
+    if let Some(i) = mid.iter().position(|&x| (x - t).abs() < 1e-3) {
+        return i;
+    }
+    mid.push(t);
+    per_look.push(Vec::new());
+    groups.push(g);
+    mid.len() - 1
+}
+
+/// Sort looks by mid-time.
+fn sort_looks(per_look: Vec<Vec<f64>>, mid: Vec<f64>, groups: Vec<usize>) -> (Vec<Vec<f64>>, Vec<f64>, Vec<usize>) {
+    let mut o: Vec<usize> = (0..mid.len()).collect();
+    o.sort_by(|&x, &y| mid[x].total_cmp(&mid[y]));
+    (o.iter().map(|&i| per_look[i].clone()).collect(), o.iter().map(|&i| mid[i]).collect(), o.iter().map(|&i| groups[i]).collect())
 }
 
 fn solve(mut m: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
