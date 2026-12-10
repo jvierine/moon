@@ -331,3 +331,7 @@ path = "src/bin/bistatic-predict.rs"
 [[bin]]
 name = "plot-bistatic-calibration"
 required-features = ["plot"]
+
+[[bin]]
+name = "fast-beam-disc"
+required-features = ["plot"]

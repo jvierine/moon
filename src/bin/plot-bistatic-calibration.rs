@@ -21,10 +21,20 @@ fn main() -> Result<()> {
     let sample_us = h.attr("sample_s")?.read_scalar::<f64>()? * 1e6;
     let mut days: Vec<String> = h.member_names()?;
     days.sort();
-    let mut f = Figure::new(IntendedUse::ArticleWide);
-    f.width_mm = 220.;
-    f.height_mm = 158.;
-    f.raster_dpi = 150.;
+    // A .pdf output is a memo figure: article width, panel letters, no titles or footnote.
+    let article = a[2].ends_with(".pdf");
+    let mut f = if article {
+        ArticleLayout::new(179.32, 10.)?.figure(1., 102.)?
+    } else {
+        let mut f = Figure::new(IntendedUse::ArticleWide);
+        f.width_mm = 220.;
+        f.height_mm = 158.;
+        f.raster_dpi = 150.;
+        f
+    };
+    let (cx, cw, dx, ry, rh, top) = if article { (17., 74., 86., 50., 34., 4.) } else { (24., 83., 100., 70., 52., 14.) };
+    let ms = if article { 1.6 } else { 2.2 };
+    let letter = |i: usize| ["(a)", "(b)", "(c)", "(d)"][i];
     for (col, d) in days.iter().enumerate() {
         let g = h.group(d)?;
         let lt0 = read_vec(&g, "local_time_offset_s")?[0];
@@ -39,31 +49,43 @@ fn main() -> Result<()> {
         let date = format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..]);
         let x0 = x0.max(te[0].floor());
         // Top: delay residual (microseconds).
-        let mut ax = Axes::new([x0, x1], [-30., 30.], "Beijing time (h)", if col == 0 { "Leading-edge delay residual ($\\mu$s)" } else { "" });
+        let mut ax = Axes::new([x0, x1], [-30., 30.], "Beijing time (h)", if col == 0 { if article { "Delay residual ($\\mu$s)" } else { "Leading-edge delay residual ($\\mu$s)" } } else { "" });
         ax.yticks = vec![-30., -15., 0., 15., 30.];
-        let mut p = Panel::new(Rect::new(24. + col as f64 * 100., 14., 83., 52.), ax);
+        let mut p = Panel::new(Rect::new(cx + col as f64 * dx, top, cw, rh), ax);
         let good: Vec<[f64; 2]> = te.iter().zip(&re).zip(&used).filter(|(_, u)| **u > 0.5).map(|((t, r), _)| [*t, r * sample_us]).collect();
         let bad: Vec<[f64; 2]> = te.iter().zip(&re).zip(&used).filter(|(_, u)| **u <= 0.5).map(|((t, r), _)| [*t, (r * sample_us).clamp(-29., 29.)]).collect();
         let _ = p.marker_groups(&[
-            MarkerGroup { label: "Used", points: &good, style: MarkerStyle { shape: MarkerShape::Circle, size_pt: 2.2, color: [0., 0., 0.] } },
-            MarkerGroup { label: "Rejected (clipped)", points: &bad, style: MarkerStyle { shape: MarkerShape::Square, size_pt: 2.2, color: [0.65, 0.65, 0.65] } },
+            MarkerGroup { label: "Used", points: &good, style: MarkerStyle { shape: MarkerShape::Circle, size_pt: ms, color: [0., 0., 0.] } },
+            MarkerGroup { label: "Rejected (clipped)", points: &bad, style: MarkerStyle { shape: MarkerShape::Square, size_pt: ms, color: [0.65, 0.65, 0.65] } },
         ])?;
-        f.labels.push(Label::new(date.clone(), 65. + col as f64 * 100., 8.));
+        if article {
+            p.label_at(letter(col), [x0 + 0.04 * (x1 - x0), 24.]);
+        } else {
+            f.labels.push(Label::new(date.clone(), 65. + col as f64 * 100., 8.));
+        }
         f.panels.push(p);
         // Bottom: wrapped Doppler residual for both data hypotheses.
-        let mut ax = Axes::new([x0, x1], [-8.5, 8.5], "Beijing time (h)", if col == 0 { "Wrapped Doppler residual (Hz)" } else { "" });
+        let mut ax = Axes::new([x0, x1], [-8.5, 8.5], "Beijing time (h)", if col == 0 { if article { "Doppler residual (Hz)" } else { "Wrapped Doppler residual (Hz)" } } else { "" });
         ax.yticks = vec![-8., -4., 0., 4., 8.];
-        let mut p = Panel::new(Rect::new(24. + col as f64 * 100., 84., 83., 52.), ax);
+        let mut p = Panel::new(Rect::new(cx + col as f64 * dx, top + ry, cw, rh), ax);
         let pa: Vec<[f64; 2]> = td.iter().zip(&ra).map(|(t, r)| [*t, (r - mean_circ(&ra)).clamp(-8.4, 8.4)]).collect();
         let pc: Vec<[f64; 2]> = td.iter().zip(&rc).map(|(t, r)| [*t, (r - mean_circ(&rc)).clamp(-8.4, 8.4)]).collect();
         let _ = p.marker_groups(&[
-            MarkerGroup { label: "Data as recorded", points: &pa, style: MarkerStyle { shape: MarkerShape::Circle, size_pt: 2.2, color: [0., 0., 0.] } },
-            MarkerGroup { label: "Data conjugated", points: &pc, style: MarkerStyle { shape: MarkerShape::Square, size_pt: 2.2, color: [0.65, 0.65, 0.65] } },
+            MarkerGroup { label: "Data as recorded", points: &pa, style: MarkerStyle { shape: MarkerShape::Circle, size_pt: ms, color: [0., 0., 0.] } },
+            MarkerGroup { label: "Data conjugated", points: &pc, style: MarkerStyle { shape: MarkerShape::Square, size_pt: ms, color: [0.65, 0.65, 0.65] } },
         ])?;
+        if article {
+            p.label_at(letter(2 + col), [x0 + 0.04 * (x1 - x0), 6.8]);
+        }
         f.panels.push(p);
     }
-    f.labels.push(Label::new("Lower panels: filled circles, data as recorded; grey squares, data conjugated".to_string(), 110., 153.));
-    f.save(&a[2])?;
+    if article {
+        let name = std::path::Path::new(&a[2]).file_name().unwrap().to_string_lossy().to_string();
+        f.save_for_article(&a[2], &format!("figures/memo116/{name}"))?;
+    } else {
+        f.labels.push(Label::new("Lower panels: filled circles, data as recorded; grey squares, data conjugated".to_string(), 110., 153.));
+        f.save(&a[2])?;
+    }
     Ok(())
 }
 
