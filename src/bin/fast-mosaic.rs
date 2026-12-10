@@ -1,7 +1,8 @@
 //! Equal-area mosaic of one field's patch products, with optional circular polarisation ratio.
 //!
 //! fast-mosaic OUT_H5 OUT_PREFIX LON0 LAT0 HALF_KM PIXEL_KM OC_DIR [SC_DIR] [--db-range LO HI]
-//!     [--title-free]
+//!     [--no-png]
+//! fast-mosaic render MOSAIC_H5 OUT_PREFIX [--db-range LO HI]
 //! The map is a Lambert azimuthal equal-area grid on the 1737.4 km sphere centred at (LON0, LAT0)
 //! (degrees east, north), spanning +-HALF_KM in both axes with square PIXEL_KM pixels; x runs
 //! along local east and y along local north at the centre. Every patch-NNNNN.h5 in a directory
@@ -172,12 +173,69 @@ fn render(out: &str, map: &[f64], n: usize, half: f64, label: &str, db: bool, ra
     Ok(())
 }
 
+/// Block-average a square map (linear values, NaN = empty) by an integer factor.
+fn decimate(m: &[f64], n: usize, k: usize) -> (Vec<f64>, usize) {
+    let nn = n / k;
+    let mut o = vec![f64::NAN; nn * nn];
+    for j in 0..nn {
+        for i in 0..nn {
+            let (mut s, mut c) = (0., 0);
+            for dj in 0..k {
+                for di in 0..k {
+                    let v = m[(j * k + dj) * n + i * k + di];
+                    if v.is_finite() {
+                        s += v;
+                        c += 1;
+                    }
+                }
+            }
+            if 2 * c >= k * k {
+                o[j * nn + i] = s / c as f64;
+            }
+        }
+    }
+    (o, nn)
+}
+
+/// Render OC, SC and CPR from a mosaic product, block-averaged to at most 2000 pixels across.
+fn render_all(h5: &str, prefix: &str, db_range: Option<(f64, f64)>) -> Result<()> {
+    let f = hdf5::File::open(h5)?;
+    let half = read_vec(&f, "half_width_km")?[0];
+    let get = |name: &str| -> Result<Option<(Vec<f64>, usize)>> {
+        let Ok(d) = f.dataset(name) else { return Ok(None) };
+        let n = d.shape()[0];
+        let v: Vec<f32> = d.read_raw()?;
+        let v: Vec<f64> = v.into_iter().map(|x| x as f64).collect();
+        let k = n.div_ceil(2000).max(1);
+        Ok(Some(if k > 1 { decimate(&v, n, k) } else { (v, n) }))
+    };
+    if let Some((oc, n)) = get("oc_power")? {
+        render(&format!("{prefix}-oc.png"), &oc, n, half, "OC backscatter relative to the map median (dB)", true, db_range)?;
+    }
+    if let Some((sc, n)) = get("sc_power")? {
+        render(&format!("{prefix}-sc.png"), &sc, n, half, "SC backscatter relative to the map median (dB)", true, db_range)?;
+    }
+    if let (Some((oc, n)), Some((sc, _))) = (get("oc_power")?, get("sc_power")?) {
+        let cpr: Vec<f64> = sc.iter().zip(&oc).map(|(s, o)| if s.is_finite() && o.is_finite() && *o > 0. { s / o } else { f64::NAN }).collect();
+        let mut c: Vec<f64> = cpr.iter().copied().filter(|v| v.is_finite()).collect();
+        c.sort_by(f64::total_cmp);
+        let hi = c[c.len() * 99 / 100].min(2.);
+        render(&format!("{prefix}-cpr.png"), &cpr, n, half, "Circular polarisation ratio SC/OC", false, Some((0., hi)))?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
+    let no_png = a.iter().position(|v| v == "--no-png").map(|i| a.remove(i)).is_some();
     let db_range = a.iter().position(|v| v == "--db-range").map(|i| {
         let v: Vec<f64> = a.drain(i..i + 3).skip(1).map(|s| s.parse().unwrap()).collect();
         (v[0], v[1])
     });
+    if a.get(1).map(String::as_str) == Some("render") {
+        ensure!(a.len() >= 4, "usage: fast-mosaic render MOSAIC_H5 OUT_PREFIX [--db-range LO HI]");
+        return render_all(&a[2], &a[3], db_range);
+    }
     ensure!(a.len() >= 8, "usage: fast-mosaic OUT_H5 OUT_PREFIX LON0 LAT0 HALF_KM PIXEL_KM OC_DIR [SC_DIR] [--db-range LO HI]");
     let (lon0, lat0, half, px): (f64, f64, f64, f64) = (a[3].parse()?, a[4].parse()?, a[5].parse()?, a[6].parse()?);
     let n = (2. * half / px).round() as usize;
@@ -193,7 +251,6 @@ fn main() -> Result<()> {
     save_vec(&f, "half_width_km", &[half])?;
     save_vec(&f, "pixel_km", &[px])?;
     text(&f, "layout", "Lambert azimuthal equal-area on the 1737.4 km sphere centred at centre_lon_lat_deg; row j, column i at x = -half + (i + 0.5) pixel, y = -half + (j + 0.5) pixel (x local east, y local north at the centre). Powers are support-density-weighted look means in receiver-noise units.")?;
-    render(&format!("{}-oc.png", a[2]), &oc, n, half, "OC backscatter relative to the map median (dB)", true, db_range)?;
     if a.len() > 8 {
         let (ss, sw, ns) = accumulate(Path::new(&a[8]), &g, half, px, n)?;
         println!("SC: {ns} patches on the map");
@@ -203,11 +260,10 @@ fn main() -> Result<()> {
         f.new_dataset::<f32>().shape((n, n)).create("sc_weight")?.write_raw(&to32(&sw))?;
         f.new_dataset::<f32>().shape((n, n)).create("cpr")?.write_raw(&to32(&cpr))?;
         text(&f, "cpr_note", "cpr = sc_power / oc_power per pixel; each channel is in its own receiver-noise units, so the ratio holds up to the ratio of the two system noise temperatures.")?;
-        render(&format!("{}-sc.png", a[2]), &sc, n, half, "SC backscatter relative to the map median (dB)", true, db_range)?;
-        let mut c: Vec<f64> = cpr.iter().copied().filter(|v| v.is_finite()).collect();
-        c.sort_by(f64::total_cmp);
-        let hi = c[c.len() * 99 / 100].min(2.);
-        render(&format!("{}-cpr.png", a[2]), &cpr, n, half, "Circular polarisation ratio SC/OC", false, Some((0., hi)))?;
+    }
+    drop(f);
+    if !no_png {
+        render_all(&a[1], &a[2], db_range)?;
     }
     Ok(())
 }
