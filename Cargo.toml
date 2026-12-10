@@ -327,3 +327,7 @@ name = "select-sites"
 [[bin]]
 name = "bistatic-predict"
 path = "src/bin/bistatic-predict.rs"
+
+[[bin]]
+name = "plot-bistatic-calibration"
+required-features = ["plot"]
