@@ -344,3 +344,11 @@ path = "src/bin/fast-geometry.rs"
 name = "fast-mosaic"
 path = "src/bin/fast-mosaic.rs"
 required-features = ["plot"]
+
+[[bin]]
+name = "psr-map"
+path = "src/bin/psr-map.rs"
+
+[[bin]]
+name = "sun-envelope"
+path = "src/bin/sun-envelope.rs"
