@@ -6,6 +6,7 @@
 //! --centres images every listed centre (lon_deg, lat_deg, index) in one pass over the echoes,
 //! writing patch-NNNNN.h5 for each and skipping those already present.
 //! --echo-dataset NAME reads that dataset of each shard (default complex_echo; e.g. oc_echo).
+//! --complex also writes the complex field of every look at the fine surface samples (look_field_re_im).
 //! Shards with gate_delay_s hold absolute two-way gate delays (remote receivers, no IPP wrap).
 //! --time-offset evaluates the reference geometry at pulse time + S seconds (time-tag bias).
 //! --delay-bias D adds D seconds of instrumental group delay to the echo position only.
@@ -106,6 +107,7 @@ struct Options {
     centres: Option<PathBuf>,
     cells: usize,
     echo_dataset: String,
+    complex: bool,
 }
 
 /// Chebyshev blocks of the centre delay, its east/north/up gradient (s/km) and incidence.
@@ -729,6 +731,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         let mut chips: Vec<f32> = Vec::new();
         let mut psf: Vec<f64> = Vec::new();
         let mut psf_z: Vec<f64> = Vec::new();
+        let mut field: Vec<f32> = Vec::new();
         let mut layover = vec![0f64; 2 * nlooks];
         for k in 0..nlooks {
             let lk = p.looks[k];
@@ -741,7 +744,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             let g0 = gain(mu0);
             let view = &mid_frames[((tm / 600.) as usize).min(mid_frames.len() - 1)];
             let mut fine_power = vec![f64::NAN; side * side];
-            let mut fine_z = if o.simulate.is_some() { vec![[f64::NAN; 2]; side * side] } else { Vec::new() };
+            let mut fine_z = if o.simulate.is_some() || o.complex { vec![[f64::NAN; 2]; side * side] } else { Vec::new() };
             for (idx, d) in p.offsets.iter().enumerate() {
                 // Facets tilted away from the radar (mu <= 0) keep their measured power without a
                 // local-incidence correction instead of being dropped from the image.
@@ -765,6 +768,9 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     let sc = ratio / wtotal[k].sqrt();
                     fine_z[idx] = [z.re as f64 * sc, z.im as f64 * sc];
                 }
+            }
+            if o.complex {
+                field.extend(fine_z.iter().flat_map(|z| [z[0] as f32, z[1] as f32]));
             }
             for &(cx, cy) in &chip_points {
                 let ci = ((cx - axis[0]) / fine).round() as i64;
@@ -846,6 +852,11 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             save_vec(&out, "simulated_fine_spacing_km", &[fine])?;
             text(&out, "simulation", "Unit point scatterer synthesised with its own exact delay and carrier phase; fine power is centred on the nominal target sample. simulated_fine_field_re_im is the complex focused field (real, imaginary) on the same grid, with the power normalisation of simulated_fine_power.")?;
         }
+        if o.complex {
+            out.new_dataset::<f32>().shape((nlooks, side, side, 2)).create("look_field_re_im")?.write_raw(&field)?;
+            save_vec(&out, "look_field_spacing_km", &[fine])?;
+            text(&out, "look_field", "Complex focused field (real, imaginary) of every look at the fine LOLA surface samples (row = north, column = east), with the scaling of the look power before cell pooling. All looks share the patch-centre phase reference, so looks can be summed coherently.")?;
+        }
         text(&out, "surface_model", &surface_model(&terrain))?;
         text(&out, "terrain_label", &terrain.label)?;
         text(&out, "power_pooling", &format!("Each {:.0} m square averages {} image samples spaced {:.1} m in linear power within its own look. Cells require support at all samples.", 1e3 * cell_km, o.sub * o.sub, 1e3 * fine))?;
@@ -876,7 +887,7 @@ fn surface_model(t: &Terrain) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., window: None, cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS, echo_dataset: "complex_echo".into() };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., window: None, cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS, echo_dataset: "complex_echo".into(), complex: false };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -957,6 +968,7 @@ fn options() -> Result<Options> {
                 ensure!(o.sub >= 1);
                 i += 1;
             }
+            "--complex" => o.complex = true,
             "--simulate" => {
                 let e: f64 = value(i)?.parse()?;
                 let n: f64 = a.get(i + 2).ok_or_else(|| anyhow::anyhow!("--simulate E N"))?.parse()?;
