@@ -16,7 +16,9 @@
 //! blended linear powers (both channels in their own receiver-noise units, so it holds up to the
 //! ratio of the two system noise temperatures). Writes oc_power, sc_power, cpr, weights and the
 //! grid description to OUT_H5, and OUT_PREFIX-oc.png, -sc.png and -cpr.png (grayscale).
-//! render --psr PSR_H5 outlines permanent solar shadow (psr-map product on the same mosaic grid).
+//! render --psr PSR_H5 outlines permanent solar shadow (psr-map product on the same mosaic grid);
+//! --false-color KM adds OUT_PREFIX-false.png: OC brightness coloured by CPR, with SC and OC each
+//! box-averaged over KM before the ratio.
 use anyhow::{ensure, Context, Result};
 use lunar_sar::{read_vec, save_vec, text};
 use std::path::Path;
@@ -208,8 +210,100 @@ fn decimate(m: &[f64], n: usize, k: usize) -> (Vec<f64>, usize) {
     (o, nn)
 }
 
+/// NaN-aware k x k box mean (same grid) of a square map, by summed-area tables.
+fn box_mean(m: &[f64], n: usize, k: usize) -> Vec<f64> {
+    let mut s = vec![0f64; (n + 1) * (n + 1)];
+    let mut c = vec![0f64; (n + 1) * (n + 1)];
+    for j in 0..n {
+        for i in 0..n {
+            let v = m[j * n + i];
+            let (a, b) = if v.is_finite() { (v, 1.) } else { (0., 0.) };
+            let o = (j + 1) * (n + 1) + i + 1;
+            s[o] = a + s[o - 1] + s[o - n - 1] - s[o - n - 2];
+            c[o] = b + c[o - 1] + c[o - n - 1] - c[o - n - 2];
+        }
+    }
+    let h = k / 2;
+    let mut out = vec![f64::NAN; n * n];
+    for j in 0..n {
+        let (j0, j1) = (j.saturating_sub(h), (j + k - h).min(n));
+        for i in 0..n {
+            let (i0, i1) = (i.saturating_sub(h), (i + k - h).min(n));
+            let at = |jj: usize, ii: usize| jj * (n + 1) + ii;
+            let cnt = c[at(j1, i1)] - c[at(j0, i1)] - c[at(j1, i0)] + c[at(j0, i0)];
+            if cnt >= 0.5 * ((j1 - j0) * (i1 - i0)) as f64 && m[j * n + i].is_finite() {
+                out[j * n + i] = (s[at(j1, i1)] - s[at(j0, i1)] - s[at(j1, i0)] + s[at(j0, i0)]) / cnt;
+            }
+        }
+    }
+    out
+}
+
+/// False-colour composite: brightness from OC power (dB, 1st..99th percentile), colour from the
+/// CPR formed from SC and OC powers each box-averaged over `k` pixels (speckle reduction), with
+/// each channel's noise floor subtracted; colour fades to grey where the OC SNR is low.
+#[allow(clippy::too_many_arguments)]
+fn render_false(out: &str, oc: &[f64], sc: &[f64], n: usize, half: f64, k: usize, avg_km: f64, psr: Option<&Overlay>) -> Result<()> {
+    use rustplotlib::*;
+    let (oa, sa) = (box_mean(oc, n, k), box_mean(sc, n, k));
+    // Noise floor of each channel: 1st percentile of the box means (radar-shadowed terrain).
+    let floor = |m: &[f64]| {
+        let mut f: Vec<f64> = m.iter().copied().filter(|v| v.is_finite()).collect();
+        f.sort_by(f64::total_cmp);
+        f[f.len() / 100]
+    };
+    let (no, ns) = (floor(&oa), floor(&sa));
+    let db: Vec<f64> = oc.iter().map(|v| 10. * v.log10()).collect();
+    let mut fin: Vec<f64> = db.iter().copied().filter(|v| v.is_finite()).collect();
+    ensure!(fin.len() > 100, "nothing to render");
+    fin.sort_by(f64::total_cmp);
+    let (lo, hi) = (fin[fin.len() / 100], fin[fin.len() * 99 / 100]);
+    let (c0, c1) = (0., 1.5);
+    let cmap = ColorMap::turbo();
+    let mut img = image::RgbaImage::new(n as u32, n as u32);
+    for j in 0..n {
+        for i in 0..n {
+            let p = img.get_pixel_mut(i as u32, (n - 1 - j) as u32);
+            let v = db[j * n + i];
+            let (o, s) = (oa[j * n + i] - no, sa[j * n + i] - ns);
+            let r = s.max(0.) / o;
+            *p = if v.is_finite() && oa[j * n + i].is_finite() {
+                let b = 0.12 + 0.88 * ((v - lo) / (hi - lo)).clamp(0., 1.);
+                // Colour saturation fades from SNR 2 to 10 of the box-mean OC power.
+                let sat = if r.is_finite() && o > 0. { ((o / no - 2.) / 8.).clamp(0., 1.) } else { 0. };
+                let c = cmap.sample((r - c0) / (c1 - c0));
+                let mix = |ch: u8| ((ch as f64 * sat + 255. * (1. - sat)) * b) as u8;
+                image::Rgba([mix(c[0]), mix(c[1]), mix(c[2]), 255])
+            } else {
+                image::Rgba([0, 0, 0, 255])
+            };
+        }
+    }
+    let w = 150.;
+    let mut fig = Figure::new(IntendedUse::Custom { width_mm: 170., font_pt: 9. });
+    fig.width_mm = 170.;
+    fig.height_mm = w + 30.;
+    fig.raster_dpi = 300.;
+    let sc_cpr = fig.scale(Scale::new([c0, c1], Normalization::Linear, ColorMap::turbo())?);
+    let ax = Axes::new([-half, half], [-half, half], "East (km)", "North (km)");
+    let mut panel = Panel::new(Rect::new(14., 4., w, w), ax);
+    panel.push(Layer::Image(img));
+    if let Some((x, y, m)) = psr {
+        let ws = fig.scale(Scale::new([0., 1.], Normalization::Linear, lunar_sar::power_colormap())?);
+        let mut c = Contour::new(x.clone(), y.clone(), m.iter().map(|v| if *v < 0. { 1. } else { 0. }).collect(), vec![0.5, 1000.], ws, false)?;
+        c.width_pt = 0.6;
+        panel.push(Layer::Contour(c));
+    }
+    fig.panels.push(panel);
+    let mut bar = Colorbar::new(Rect::new(14., w + 14., w, 2.), sc_cpr, format!("CPR (noise-subtracted, {avg_km:.1} km boxes)"), vec![0., 0.25, 0.5, 0.75, 1., 1.25, 1.5]);
+    bar.horizontal = true;
+    fig.colorbars.push(bar);
+    fig.save(out)?;
+    Ok(())
+}
+
 /// Render OC, SC and CPR from a mosaic product, block-averaged to at most 2000 pixels across.
-fn render_all(h5: &str, prefix: &str, db_range: Option<(f64, f64)>, psr: Option<&str>) -> Result<()> {
+fn render_all(h5: &str, prefix: &str, db_range: Option<(f64, f64)>, psr: Option<&str>, false_km: Option<f64>) -> Result<()> {
     let f = hdf5::File::open(h5)?;
     let half = read_vec(&f, "half_width_km")?[0];
     // A permanent-shadow product on the parent mosaic grid, shifted to this map's centre.
@@ -247,6 +341,11 @@ fn render_all(h5: &str, prefix: &str, db_range: Option<(f64, f64)>, psr: Option<
         c.sort_by(f64::total_cmp);
         let hi = c[c.len() * 99 / 100].min(2.);
         render(&format!("{prefix}-cpr.png"), &cpr, n, half, "Circular polarisation ratio SC/OC", false, Some((0., hi)), overlay.as_ref())?;
+        if let Some(km) = false_km {
+            let px = 2. * half / n as f64;
+            let k = ((km / px).round() as usize).max(1);
+            render_false(&format!("{prefix}-false.png"), &oc, &sc, n, half, k, k as f64 * px, overlay.as_ref())?;
+        }
     }
     Ok(())
 }
@@ -259,9 +358,10 @@ fn main() -> Result<()> {
         (v[0], v[1])
     });
     let psr = a.iter().position(|v| v == "--psr").map(|i| a.drain(i..i + 2).nth(1).unwrap());
+    let false_km = a.iter().position(|v| v == "--false-color").map(|i| a.drain(i..i + 2).nth(1).unwrap().parse::<f64>().unwrap());
     if a.get(1).map(String::as_str) == Some("render") {
         ensure!(a.len() >= 4, "usage: fast-mosaic render MOSAIC_H5 OUT_PREFIX [--db-range LO HI] [--psr PSR_H5]");
-        return render_all(&a[2], &a[3], db_range, psr.as_deref());
+        return render_all(&a[2], &a[3], db_range, psr.as_deref(), false_km);
     }
     ensure!(a.len() >= 8, "usage: fast-mosaic OUT_H5 OUT_PREFIX LON0 LAT0 HALF_KM PIXEL_KM OC_DIR [SC_DIR] [--db-range LO HI]");
     let (lon0, lat0, half, px): (f64, f64, f64, f64) = (a[3].parse()?, a[4].parse()?, a[5].parse()?, a[6].parse()?);
@@ -290,7 +390,7 @@ fn main() -> Result<()> {
     }
     drop(f);
     if !no_png {
-        render_all(&a[1], &a[2], db_range, psr.as_deref())?;
+        render_all(&a[1], &a[2], db_range, psr.as_deref(), false_km)?;
     }
     Ok(())
 }
