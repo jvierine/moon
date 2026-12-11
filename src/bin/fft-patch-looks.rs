@@ -732,6 +732,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         let mut psf: Vec<f64> = Vec::new();
         let mut psf_z: Vec<f64> = Vec::new();
         let mut field: Vec<f32> = Vec::new();
+        let mut field_x: Vec<f32> = Vec::new();
+        let mut look_k0: Vec<f64> = Vec::new();
         let mut layover = vec![0f64; 2 * nlooks];
         for k in 0..nlooks {
             let lk = p.looks[k];
@@ -745,11 +747,15 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             let view = &mid_frames[((tm / 600.) as usize).min(mid_frames.len() - 1)];
             let mut fine_power = vec![f64::NAN; side * side];
             let mut fine_z = if o.simulate.is_some() || o.complex { vec![[f64::NAN; 2]; side * side] } else { Vec::new() };
+            let mut fine_x = if o.complex { vec![f32::NAN; side * side] } else { Vec::new() };
             for (idx, d) in p.offsets.iter().enumerate() {
                 // Facets tilted away from the radar (mu <= 0) keep their measured power without a
                 // local-incidence correction instead of being dropped from the image.
                 let mu = view.incidence_cos(p.surface[idx]);
                 let (x, y) = lk.plane(*d);
+                if !fine_x.is_empty() {
+                    fine_x[idx] = x as f32;
+                }
                 let u = (x - lk.xc) / (0.5 * lk.dx) + lk.nx as f64;
                 let v = (y - lk.yc) / (0.5 * lk.dy) + lk.ny as f64;
                 let (i0, j0) = (u.floor(), v.floor());
@@ -771,6 +777,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             }
             if o.complex {
                 field.extend(fine_z.iter().flat_map(|z| [z[0] as f32, z[1] as f32]));
+                field_x.extend_from_slice(&fine_x);
+                look_k0.push(lk.k0);
             }
             for &(cx, cy) in &chip_points {
                 let ci = ((cx - axis[0]) / fine).round() as i64;
@@ -855,7 +863,9 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         if o.complex {
             out.new_dataset::<f32>().shape((nlooks, side, side, 2)).create("look_field_re_im")?.write_raw(&field)?;
             save_vec(&out, "look_field_spacing_km", &[fine])?;
-            text(&out, "look_field", "Complex focused field (real, imaginary) of every look at the fine LOLA surface samples (row = north, column = east), with the scaling of the look power before cell pooling. All looks share the patch-centre phase reference, so looks can be summed coherently.")?;
+            out.new_dataset::<f32>().shape((nlooks, side, side)).create("look_plane_x_km")?.write_raw(&field_x)?;
+            save_vec(&out, "look_k0_rad_per_km", &look_k0)?;
+            text(&out, "look_field", "Complex focused field (real, imaginary) of every look at the fine LOLA surface samples (row = north, column = east), with the scaling of the look power before cell pooling. The field is demodulated by each look's own reference wavenumber look_k0_rad_per_km along the look-plane coordinate look_plane_x_km; restore exp(+-i k0 x) before summing looks coherently.")?;
         }
         text(&out, "surface_model", &surface_model(&terrain))?;
         text(&out, "terrain_label", &terrain.label)?;
