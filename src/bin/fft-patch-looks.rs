@@ -946,7 +946,7 @@ fn options() -> Result<Options> {
             }
             "--look-seconds" => {
                 o.look_s = value(i)?.parse()?;
-                ensure!(o.look_s >= 60., "--look-seconds must be at least 60");
+                ensure!(o.look_s >= 5., "--look-seconds must be at least 5");
                 i += 1;
             }
             "--window" => {
