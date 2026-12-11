@@ -1,6 +1,6 @@
 # Per-patch gain model for the SYISR-FAST lunar maps and the refitted FAST scattering law.
-# Transmit (Sanya): element gain sin(el)^1.37 (one-way half of the 2026 Sanya two-way exponent 2.74) times a
-# circular Gaussian main beam, HPBW 1.5 deg (20 Oct target-power fit), steered at the Moon centre with a phase
+# Transmit (Sanya): elevation gain sin(el)^2.74 (the exponent used in the 2026 Sanya processing) times a
+# circular Gaussian main beam, HPBW 1.85 deg (20 Oct target-power fit with that exponent), steered at the Moon centre with a phase
 # table computed for 440 MHz and used at 430.2 MHz on a horizontal array: the in-plane direction cosines of
 # the beam are 440/430.2 times the commanded ones (same azimuth, larger zenith angle).
 # Receive (FAST): assumed 300 m aperture pattern at the patch centre (beam_gain_db of the centre files).
@@ -13,7 +13,7 @@ import h5py, numpy as np, spiceypy as sp, datetime as dt, glob, os, sys
 K = "/Users/jvi019/src/moon-claude/local/n30/kernels/"
 for k in ["naif0012.tls", "pck00011.tpc", "de440s.bsp", "earth_latest_high_prec.bpc", "moon_pa_de440_200625.bpc", "moon_de440_250416.tf"]: sp.furnsh(K + k)
 G = "/Users/jvi019/src/moon-claude/local/fast/gain/"; L = "/Users/jvi019/src/moon-claude/local/fast/law/"
-HPBW, ELEM, KSTEER = 1.5, 1.37, 440 / 430.2
+HPBW, ELEM, KSTEER = 1.85, 2.74, 440 / 430.2
 def site(la, lo, hk): return np.array(sp.georec(np.radians(lo), np.radians(la), hk, 6378.1366, (6378.1366 - 6356.7519) / 6378.1366))
 la, lo = np.radians(18.3492), np.radians(109.6222); TX = site(18.3492, 109.6222, 0.06); RX = site(25.652944, 106.855667, 1.11)
 E_ = np.array([-np.sin(lo), np.cos(lo), 0]); N_ = np.array([-np.sin(la) * np.cos(lo), -np.sin(la) * np.sin(lo), np.cos(la)]); U_ = np.cross(E_, N_)
