@@ -40,16 +40,45 @@ def tx_gain_and_inc(lon, lat, t):
     g = -12 * (du * du + dn * dn) + 10 * ELEM * np.log10(max(dv[2], 1e-3))
     a = -d; r = (RX - p) / np.linalg.norm(RX - p); bis = (a + r) / np.linalg.norm(a + r)
     return g, np.degrees(np.arccos(np.clip(n @ bis, -1, 1))), off
-rows = []
+from scipy.special import jv
+LAM = 299792.458e3 / 430.2e6
+def fast_beam(theta):
+    # Tapered 300 m circular aperture, -11 dB edge taper (as in the FAST beam-on-disc figures).
+    c = 10 ** (-11 / 20); u = np.pi * 300. * np.sin(np.maximum(theta, 1e-12)) / LAM; e0 = c / 2 + (1 - c) / 4
+    return ((c * jv(1, u) / u + (1 - c) * 2 * jv(2, u) / u ** 2) / e0) ** 2
+def body(lon, lat):
+    return np.array([np.cos(np.radians(lat)) * np.cos(np.radians(lon)), np.cos(np.radians(lat)) * np.sin(np.radians(lon)), np.sin(np.radians(lat))])
+def delay_form(t):
+    # Bistatic delay of body-fixed unit vector x is const + b(t).x (far field), b in the body frame.
+    mo, A = frame(t)
+    return A.T @ (1737.4 * ((mo - TX) / np.linalg.norm(mo - TX) + (mo - RX) / np.linalg.norm(mo - RX)))
+def mirror(x, t):
+    # Point with the same delay and Doppler: reflect across the plane spanned by b and db/dt.
+    b = delay_form(t); g = (delay_form(t + 30) - delay_form(t - 30)) / 60
+    m = np.cross(b, g); m /= np.linalg.norm(m)
+    return x - 2 * (x @ m) * m, b
+def fast_gain_db(x, t, bore):
+    mo, A = frame(t); p = mo + 1737.4 * (A @ x); q = mo + 1737.4 * (A @ bore)
+    d = (p - RX) / np.linalg.norm(p - RX); e = (q - RX) / np.linalg.norm(q - RX)
+    return 10 * np.log10(max(fast_beam(np.arccos(np.clip(d @ e, -1, 1))), 1e-12))
+rows = []; amb = {}
 for f in sorted(glob.glob(G + "2022*-*.h5")):
     name = os.path.basename(f)[9:-3]                              # p1-A ... or A
     h = h5py.File(f, "r"); t0, t1 = h["utc_start_end_s"][:]
     ts = np.arange(t0 + 30, t1, 60.)
+    bg = h["beam_gain_db"][:]; ww = np.where(bg > -0.5, 1.0, 0.0)
+    bore = sum(wi * body(lo_, la_) for wi, lo_, la_ in zip(ww, h["lon_deg"][:], h["lat_deg"][:])); bore /= np.linalg.norm(bore)
+    tm = 0.5 * (t0 + t1); chk = []
     for lon, lat, idx, rx in zip(h["lon_deg"][:], h["lat_deg"][:], h["index"][:], h["beam_gain_db"][:]):
+        x = body(lon, lat); xm, b = mirror(x, tm)
+        gp, gm = fast_gain_db(x, tm, bore), fast_gain_db(xm, tm, bore)
+        if xm @ b > 0: gm = -120.                                 # mirror on the far side: no ambiguity
+        amb[f"{name}-{int(idx):05d}"] = (gp - gm, gm); chk.append(gp - rx)
         gi = [tx_gain_and_inc(lon, lat, t) for t in ts]
         g = 10 * np.log10(np.mean([10 ** (x[0] / 10) for x in gi]))
         rows.append((f"{name}-{int(idx):05d}", g, rx, np.mean([x[1] for x in gi]), np.mean([x[2] for x in gi])))
-    print(name, len(h["index"][:]), "patches", flush=True)
+    a = np.array([amb[f"{name}-{int(i):05d}"][0] for i in h["index"][:]])
+    print(name, len(h["index"][:]), "patches; beam model minus centre-file gain %.2f +- %.2f dB; patch/mirror > 10 dB: %d" % (np.mean(chk), np.std(chk), (a > 10).sum()), flush=True)
 key = np.array([r[0] for r in rows]); tx = np.array([r[1] for r in rows]); rx = np.array([r[2] for r in rows])
 inc = np.array([r[3] for r in rows]); off = np.array([r[4] for r in rows])
 # Refit the law residual with both gains removed (18 Oct OC patch medians, FAST beam > -6 dB).
@@ -78,6 +107,7 @@ D = np.interp(inc, kn, Dk)
 with h5py.File(sys.argv[1], "w") as o:
     o["key"] = key.astype("S16"); o["tx_gain_db"] = tx; o["rx_gain_db"] = rx; o["incidence_deg"] = inc; o["tx_beam_offset_deg"] = off
     o["law_correction_db"] = -D; o["multiplier_db"] = -D - tx - rx
+    o["mirror_suppression_db"] = np.array([amb[k][0] for k in key]); o["mirror_rx_gain_db"] = np.array([amb[k][1] for k in key])
     o["law_residual_knots_deg"] = kn; o["law_residual_db"] = Dk
     o["dwell"] = np.array(dw, dtype="S8"); o["dwell_offset_db"] = off_dw - off_dw.mean()
     o.attrs["model"] = (f"Transmit: sin(el)^{ELEM} element gain times Gaussian beam in direction cosines, zenith widths {WU} x {WV} deg (E-W x N-S), steered at the Moon centre "
