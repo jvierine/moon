@@ -1,8 +1,10 @@
 # Per-patch gain model for the SYISR-FAST lunar maps and the refitted FAST scattering law.
-# Transmit (Sanya): elevation gain sin(el)^2.74 (the exponent used in the 2026 Sanya processing) times a
-# circular Gaussian main beam, HPBW 1.85 deg (20 Oct target-power fit with that exponent), steered at the Moon centre with a phase
-# table computed for 440 MHz and used at 430.2 MHz on a horizontal array: the in-plane direction cosines of
-# the beam are 440/430.2 times the commanded ones (same azimuth, larger zenith angle).
+# Transmit (Sanya), one way: element gain sin(el)^1.37 (half the two-way 2.74 of the 2026 Sanya processing) times
+# a horizontal-aperture Gaussian beam in direction-cosine space with the measured zenith half-power widths
+# 1.07 deg east-west and 1.46 deg north-south (Yue et al. 2022), steered at the Moon centre with a phase table
+# computed for 440 MHz and used at 430.2 MHz: the beam's direction cosines are 440/430.2 times the commanded ones.
+# Sanya's own two-way lunar echo power on 18 and 20 Oct 2022 confirms this beam: full squint, measured widths
+# and two-way exponent 2.74 fit to 0.28 and 0.22 dB rms; without squint an exponent of 17 would be needed.
 # Receive (FAST): assumed 300 m aperture pattern at the patch centre (beam_gain_db of the centre files).
 # Both averaged in linear power over the patch's look window in 60 s steps (CSPICE geometry, DE440s).
 # Scattering: the applied (Sanya 30 Nov) law plus a smooth residual D(theta) in bistatic bisector incidence,
@@ -13,7 +15,7 @@ import h5py, numpy as np, spiceypy as sp, datetime as dt, glob, os, sys
 K = "/Users/jvi019/src/moon-claude/local/n30/kernels/"
 for k in ["naif0012.tls", "pck00011.tpc", "de440s.bsp", "earth_latest_high_prec.bpc", "moon_pa_de440_200625.bpc", "moon_de440_250416.tf"]: sp.furnsh(K + k)
 G = "/Users/jvi019/src/moon-claude/local/fast/gain/"; L = "/Users/jvi019/src/moon-claude/local/fast/law/"
-HPBW, ELEM, KSTEER = 1.85, 2.74, 440 / 430.2
+WU, WV, ELEM, KSTEER = 1.07, 1.46, 1.37, 440 / 430.2
 def site(la, lo, hk): return np.array(sp.georec(np.radians(lo), np.radians(la), hk, 6378.1366, (6378.1366 - 6356.7519) / 6378.1366))
 la, lo = np.radians(18.3492), np.radians(109.6222); TX = site(18.3492, 109.6222, 0.06); RX = site(25.652944, 106.855667, 1.11)
 E_ = np.array([-np.sin(lo), np.cos(lo), 0]); N_ = np.array([-np.sin(la) * np.cos(lo), -np.sin(la) * np.sin(lo), np.cos(la)]); U_ = np.cross(E_, N_)
@@ -32,11 +34,10 @@ def tx_gain_and_inc(lon, lat, t):
     d = (p - TX) / np.linalg.norm(p - TX)
     c = (mo - TX) / np.linalg.norm(mo - TX)                       # commanded: Moon centre
     ce, cn, cu = c @ E_, c @ N_, c @ U_
-    s = np.hypot(ce, cn); s2 = min(KSTEER * s, 1.0)             # actual: in-plane cosines scaled
-    b = np.array([ce / s * s2, cn / s * s2, np.sqrt(1 - s2 * s2)])
     dv = np.array([d @ E_, d @ N_, d @ U_])
-    off = np.degrees(np.arccos(np.clip(dv @ b, -1, 1)))
-    g = -12 * (off / HPBW) ** 2 + 10 * ELEM * np.log10(max(dv[2], 1e-3))
+    du, dn = (dv[0] - KSTEER * ce) / np.radians(WU), (dv[1] - KSTEER * cn) / np.radians(WV)   # actual beam: scaled cosines
+    off = np.degrees(np.hypot(dv[0] - KSTEER * ce, dv[1] - KSTEER * cn))
+    g = -12 * (du * du + dn * dn) + 10 * ELEM * np.log10(max(dv[2], 1e-3))
     a = -d; r = (RX - p) / np.linalg.norm(RX - p); bis = (a + r) / np.linalg.norm(a + r)
     return g, np.degrees(np.arccos(np.clip(n @ bis, -1, 1))), off
 rows = []
@@ -79,7 +80,7 @@ with h5py.File(sys.argv[1], "w") as o:
     o["law_correction_db"] = -D; o["multiplier_db"] = -D - tx - rx
     o["law_residual_knots_deg"] = kn; o["law_residual_db"] = Dk
     o["dwell"] = np.array(dw, dtype="S8"); o["dwell_offset_db"] = off_dw - off_dw.mean()
-    o.attrs["model"] = (f"Transmit: sin(el)^{ELEM} element gain times circular Gaussian beam HPBW {HPBW} deg steered at the Moon centre "
+    o.attrs["model"] = (f"Transmit: sin(el)^{ELEM} element gain times Gaussian beam in direction cosines, zenith widths {WU} x {WV} deg (E-W x N-S), steered at the Moon centre "
         f"with in-plane direction cosines scaled by {KSTEER:.5f} (440 MHz phase table at 430.2 MHz, horizontal array assumed). "
         "Receive: assumed FAST 300 m aperture pattern at the patch centre. Gains averaged in linear power over the look window (60 s steps). "
         "Law: applied law plus a smooth residual in bistatic bisector incidence refitted from 18 Oct focused OC patch medians "
