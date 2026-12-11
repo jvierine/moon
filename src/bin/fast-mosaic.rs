@@ -16,6 +16,10 @@
 //! blended linear powers (both channels in their own receiver-noise units, so it holds up to the
 //! ratio of the two system noise temperatures). Writes oc_power, sc_power, cpr, weights and the
 //! grid description to OUT_H5, and OUT_PREFIX-oc.png, -sc.png and -cpr.png (grayscale).
+//! --gain TABLE PREFIX multiplies each patch by 10^(multiplier_db/10) from a gain table keyed
+//! "<dwell>-<index>" (PREFIX is prepended to bare patch-NNNNN names; "-" for none), removing the
+//! transmit and receive antenna gains, the law correction and per-dwell calibration, and weights
+//! the blend by the inverse multiplier (received-power scale); patches absent from the table are skipped.
 //! render --psr PSR_H5 outlines permanent solar shadow (psr-map product on the same mosaic grid);
 //! --false-color KM adds OUT_PREFIX-false.png: OC brightness coloured by CPR, with SC and OC each
 //! box-averaged over KM before the ratio.
@@ -45,7 +49,7 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// Accumulate one directory of patches into weighted linear power sums on the map grid.
-fn accumulate(dir: &Path, g: &Grid, half: f64, px: f64, n: usize) -> Result<(Vec<f64>, Vec<f64>, usize)> {
+fn accumulate(dir: &Path, g: &Grid, half: f64, px: f64, n: usize, gain: Option<&Gain>) -> Result<(Vec<f64>, Vec<f64>, usize)> {
     let mut sum = vec![0.; n * n];
     let mut wsum = vec![0.; n * n];
     let mut files: Vec<_> = std::fs::read_dir(dir)?
@@ -55,6 +59,19 @@ fn accumulate(dir: &Path, g: &Grid, half: f64, px: f64, n: usize) -> Result<(Vec
     files.sort();
     let mut used = 0;
     for f in &files {
+        // Gain-table multiplier (linear) and the matching blending weight (received-power scale).
+        let (mult, wgain) = match gain {
+            Some((table, prefix)) => {
+                let stem = f.file_stem().unwrap().to_string_lossy();
+                let key = stem.trim_start_matches("patch-");
+                let full = if prefix.is_empty() { key.to_string() } else { format!("{prefix}-{key}") };
+                match table.get(&full) {
+                    Some(m) => (10f64.powf(m / 10.), 10f64.powf(-m / 10.)),
+                    None => continue,
+                }
+            }
+            None => (1., 1.),
+        };
         let h = hdf5::File::open(f).with_context(|| format!("{}", f.display()))?;
         let c = read_vec(&h, "centre_lon_lat_deg")?;
         let east = read_vec(&h, "east_km")?;
@@ -76,7 +93,7 @@ fn accumulate(dir: &Path, g: &Grid, half: f64, px: f64, n: usize) -> Result<(Vec
                     cnt += 1;
                 }
             }
-            mean[k] = if cnt == nl { s / cnt as f64 * density } else { f64::NAN };
+            mean[k] = if cnt == nl { s / cnt as f64 * density * mult } else { f64::NAN };
         }
         let p = basis(c[0], c[1]);
         let dx = east[1] - east[0];
@@ -138,8 +155,8 @@ fn accumulate(dir: &Path, g: &Grid, half: f64, px: f64, n: usize) -> Result<(Vec
                     continue;
                 }
                 let taper = (std::f64::consts::FRAC_PI_2 * ex / hw).cos().powi(2) * (std::f64::consts::FRAC_PI_2 * ny / hw).cos().powi(2);
-                sum[iy * n + ix] += taper * v / wv;
-                wsum[iy * n + ix] += taper;
+                sum[iy * n + ix] += taper * wgain * v / wv;
+                wsum[iy * n + ix] += taper * wgain;
             }
         }
     }
@@ -148,6 +165,15 @@ fn accumulate(dir: &Path, g: &Grid, half: f64, px: f64, n: usize) -> Result<(Vec
 
 /// Permanent-shadow overlay: cell-centre coordinates on the rendered map and the solar margin (deg).
 type Overlay = (Vec<f64>, Vec<f64>, Vec<f64>);
+/// Per-patch multiplier table (dB, keyed "<dwell>-<index>") and the dwell prefix for bare patch names.
+type Gain = (std::collections::HashMap<String, f64>, String);
+fn read_gain(path: &str, prefix: &str) -> Result<Gain> {
+    let h = hdf5::File::open(path)?;
+    let keys: Vec<hdf5::types::FixedAscii<16>> = h.dataset("key")?.read_raw()?;
+    let m = read_vec(&h, "multiplier_db")?;
+    let map = keys.iter().map(|k| k.as_str().to_string()).zip(m).collect();
+    Ok((map, if prefix == "-" { String::new() } else { prefix.to_string() }))
+}
 
 fn render(out: &str, map: &[f64], n: usize, half: f64, label: &str, db: bool, range: Option<(f64, f64)>, psr: Option<&Overlay>) -> Result<()> {
     use rustplotlib::*;
@@ -358,6 +384,8 @@ fn main() -> Result<()> {
         (v[0], v[1])
     });
     let psr = a.iter().position(|v| v == "--psr").map(|i| a.drain(i..i + 2).nth(1).unwrap());
+    let gain_arg = a.iter().position(|v| v == "--gain").map(|i| a.drain(i..i + 3).skip(1).collect::<Vec<_>>());
+    let gain = match &gain_arg { Some(v) => Some(read_gain(&v[0], &v[1])?), None => None };
     let false_km = a.iter().position(|v| v == "--false-color").map(|i| a.drain(i..i + 2).nth(1).unwrap().parse::<f64>().unwrap());
     if a.get(1).map(String::as_str) == Some("render") {
         ensure!(a.len() >= 4, "usage: fast-mosaic render MOSAIC_H5 OUT_PREFIX [--db-range LO HI] [--psr PSR_H5]");
@@ -367,7 +395,7 @@ fn main() -> Result<()> {
     let (lon0, lat0, half, px): (f64, f64, f64, f64) = (a[3].parse()?, a[4].parse()?, a[5].parse()?, a[6].parse()?);
     let n = (2. * half / px).round() as usize;
     let g = basis(lon0, lat0);
-    let (os, ow, nu) = accumulate(Path::new(&a[7]), &g, half, px, n)?;
+    let (os, ow, nu) = accumulate(Path::new(&a[7]), &g, half, px, n, gain.as_ref())?;
     println!("OC: {nu} patches on the map");
     let oc: Vec<f64> = os.iter().zip(&ow).map(|(s, w)| if *w > 1e-6 { s / w } else { f64::NAN }).collect();
     let f = hdf5::File::create(&a[1])?;
@@ -377,9 +405,15 @@ fn main() -> Result<()> {
     save_vec(&f, "centre_lon_lat_deg", &[lon0, lat0])?;
     save_vec(&f, "half_width_km", &[half])?;
     save_vec(&f, "pixel_km", &[px])?;
+    if let Some(v) = &gain_arg {
+        text(&f, "gain_table", &v[0])?;
+        if let Ok(m) = hdf5::File::open(&v[0]).and_then(|h| h.attr("model")?.read_scalar::<hdf5::types::VarLenUnicode>()) {
+            text(&f, "gain_model", m.as_str())?;
+        }
+    }
     text(&f, "layout", "Lambert azimuthal equal-area on the 1737.4 km sphere centred at centre_lon_lat_deg; row j, column i at x = -half + (i + 0.5) pixel, y = -half + (j + 0.5) pixel (x local east, y local north at the centre). Powers are support-density-weighted look means in receiver-noise units.")?;
     if a.len() > 8 {
-        let (ss, sw, ns) = accumulate(Path::new(&a[8]), &g, half, px, n)?;
+        let (ss, sw, ns) = accumulate(Path::new(&a[8]), &g, half, px, n, gain.as_ref())?;
         println!("SC: {ns} patches on the map");
         let sc: Vec<f64> = ss.iter().zip(&sw).map(|(s, w)| if *w > 1e-6 { s / w } else { f64::NAN }).collect();
         let cpr: Vec<f64> = sc.iter().zip(&oc).map(|(s, o)| if s.is_finite() && o.is_finite() && *o > 0. { s / o } else { f64::NAN }).collect();
