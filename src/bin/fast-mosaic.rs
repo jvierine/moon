@@ -16,6 +16,7 @@
 //! blended linear powers (both channels in their own receiver-noise units, so it holds up to the
 //! ratio of the two system noise temperatures). Writes oc_power, sc_power, cpr, weights and the
 //! grid description to OUT_H5, and OUT_PREFIX-oc.png, -sc.png and -cpr.png (grayscale).
+//! render --psr PSR_H5 outlines permanent solar shadow (psr-map product on the same mosaic grid).
 use anyhow::{ensure, Context, Result};
 use lunar_sar::{read_vec, save_vec, text};
 use std::path::Path;
@@ -143,7 +144,10 @@ fn accumulate(dir: &Path, g: &Grid, half: f64, px: f64, n: usize) -> Result<(Vec
     Ok((sum, wsum, used))
 }
 
-fn render(out: &str, map: &[f64], n: usize, half: f64, label: &str, db: bool, range: Option<(f64, f64)>) -> Result<()> {
+/// Permanent-shadow overlay: cell-centre coordinates on the rendered map and the solar margin (deg).
+type Overlay = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+fn render(out: &str, map: &[f64], n: usize, half: f64, label: &str, db: bool, range: Option<(f64, f64)>, psr: Option<&Overlay>) -> Result<()> {
     use rustplotlib::*;
     let vals: Vec<f64> = map.iter().map(|v| if db { 10. * v.log10() } else { *v }).collect();
     let mut fin: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
@@ -162,6 +166,13 @@ fn render(out: &str, map: &[f64], n: usize, half: f64, label: &str, db: bool, ra
     let ax = Axes::new([e[0], e[n]], [e[0], e[n]], "East (km)", "North (km)");
     let mut panel = Panel::new(Rect::new(14., 4., w, w), ax);
     panel.push(Layer::Pcolormesh(Field::new(e.clone(), e, data, sc)?));
+    if let Some((x, y, m)) = psr {
+        // Outline of permanent solar shadow (upper solar limb never above the terrain horizon).
+        let ps = fig.scale(Scale::new([-1., 1.], Normalization::Linear, ColorMap::plasma())?);
+        let mut c = Contour::new(x.clone(), y.clone(), m.clone(), vec![0., 1000.], ps, false)?;
+        c.width_pt = 0.6;
+        panel.push(Layer::Contour(c));
+    }
     fig.panels.push(panel);
     let span = hi - lo;
     let st = [0.05, 0.1, 0.2, 0.25, 0.5, 1., 2., 4., 5., 10.].into_iter().find(|s| span / s <= 6.).unwrap_or(20.);
@@ -198,9 +209,24 @@ fn decimate(m: &[f64], n: usize, k: usize) -> (Vec<f64>, usize) {
 }
 
 /// Render OC, SC and CPR from a mosaic product, block-averaged to at most 2000 pixels across.
-fn render_all(h5: &str, prefix: &str, db_range: Option<(f64, f64)>) -> Result<()> {
+fn render_all(h5: &str, prefix: &str, db_range: Option<(f64, f64)>, psr: Option<&str>) -> Result<()> {
     let f = hdf5::File::open(h5)?;
     let half = read_vec(&f, "half_width_km")?[0];
+    // A permanent-shadow product on the parent mosaic grid, shifted to this map's centre.
+    let overlay: Option<Overlay> = match psr {
+        None => None,
+        Some(path) => {
+            let g = hdf5::File::open(path)?;
+            let (gh, gp) = (read_vec(&g, "half_width_km")?[0], read_vec(&g, "pixel_km")?[0]);
+            let c0 = read_vec(&g, "first_column_row")?;
+            let shape = g.dataset("sun_margin_deg")?.shape();
+            let m: Vec<f64> = g.dataset("sun_margin_deg")?.read_raw()?;
+            let centre = read_vec(&f, "crop_centre_km").unwrap_or(vec![0., 0.]);
+            let x: Vec<f64> = (0..shape[1]).map(|i| -gh + (c0[0] + i as f64 + 0.5) * gp - centre[0]).collect();
+            let y: Vec<f64> = (0..shape[0]).map(|j| -gh + (c0[1] + j as f64 + 0.5) * gp - centre[1]).collect();
+            Some((x, y, m))
+        }
+    };
     let get = |name: &str| -> Result<Option<(Vec<f64>, usize)>> {
         let Ok(d) = f.dataset(name) else { return Ok(None) };
         let n = d.shape()[0];
@@ -210,17 +236,17 @@ fn render_all(h5: &str, prefix: &str, db_range: Option<(f64, f64)>) -> Result<()
         Ok(Some(if k > 1 { decimate(&v, n, k) } else { (v, n) }))
     };
     if let Some((oc, n)) = get("oc_power")? {
-        render(&format!("{prefix}-oc.png"), &oc, n, half, "OC backscatter relative to the map median (dB)", true, db_range)?;
+        render(&format!("{prefix}-oc.png"), &oc, n, half, "OC backscatter relative to the map median (dB)", true, db_range, overlay.as_ref())?;
     }
     if let Some((sc, n)) = get("sc_power")? {
-        render(&format!("{prefix}-sc.png"), &sc, n, half, "SC backscatter relative to the map median (dB)", true, db_range)?;
+        render(&format!("{prefix}-sc.png"), &sc, n, half, "SC backscatter relative to the map median (dB)", true, db_range, overlay.as_ref())?;
     }
     if let (Some((oc, n)), Some((sc, _))) = (get("oc_power")?, get("sc_power")?) {
         let cpr: Vec<f64> = sc.iter().zip(&oc).map(|(s, o)| if s.is_finite() && o.is_finite() && *o > 0. { s / o } else { f64::NAN }).collect();
         let mut c: Vec<f64> = cpr.iter().copied().filter(|v| v.is_finite()).collect();
         c.sort_by(f64::total_cmp);
         let hi = c[c.len() * 99 / 100].min(2.);
-        render(&format!("{prefix}-cpr.png"), &cpr, n, half, "Circular polarisation ratio SC/OC", false, Some((0., hi)))?;
+        render(&format!("{prefix}-cpr.png"), &cpr, n, half, "Circular polarisation ratio SC/OC", false, Some((0., hi)), overlay.as_ref())?;
     }
     Ok(())
 }
@@ -232,9 +258,10 @@ fn main() -> Result<()> {
         let v: Vec<f64> = a.drain(i..i + 3).skip(1).map(|s| s.parse().unwrap()).collect();
         (v[0], v[1])
     });
+    let psr = a.iter().position(|v| v == "--psr").map(|i| a.drain(i..i + 2).nth(1).unwrap());
     if a.get(1).map(String::as_str) == Some("render") {
-        ensure!(a.len() >= 4, "usage: fast-mosaic render MOSAIC_H5 OUT_PREFIX [--db-range LO HI]");
-        return render_all(&a[2], &a[3], db_range);
+        ensure!(a.len() >= 4, "usage: fast-mosaic render MOSAIC_H5 OUT_PREFIX [--db-range LO HI] [--psr PSR_H5]");
+        return render_all(&a[2], &a[3], db_range, psr.as_deref());
     }
     ensure!(a.len() >= 8, "usage: fast-mosaic OUT_H5 OUT_PREFIX LON0 LAT0 HALF_KM PIXEL_KM OC_DIR [SC_DIR] [--db-range LO HI]");
     let (lon0, lat0, half, px): (f64, f64, f64, f64) = (a[3].parse()?, a[4].parse()?, a[5].parse()?, a[6].parse()?);
@@ -263,7 +290,7 @@ fn main() -> Result<()> {
     }
     drop(f);
     if !no_png {
-        render_all(&a[1], &a[2], db_range)?;
+        render_all(&a[1], &a[2], db_range, psr.as_deref())?;
     }
     Ok(())
 }
