@@ -7,6 +7,9 @@
 # Lattice points facing FAST are kept where the assumed beam (BEAM_H5: beam_offset_arcmin,
 # beam_power_db) exceeds MIN_GAIN_DB (default -6). Writes OUT_DIR/{field}.h5 with lon_deg, lat_deg,
 # index, beam_gain_db, and the dwell window (utc_start_end_s).
+# Environment: FACING (minimum cos of the emission angle towards FAST times R, default 0.05; 0 keeps
+# points to the limb). EXTEND_FROM_DB: write only points at or below this gain (the ones an earlier
+# run with MIN_GAIN_DB = EXTEND_FROM_DB left out), indexed from 10000, as {field}-ext.h5.
 import sys, os, glob, numpy as np, h5py, spiceypy as sp, datetime as dt
 
 kern, pdir, beam, out = sys.argv[1:5]
@@ -72,13 +75,14 @@ for day, passes in (("20221018", [("05-40LT", "p1"), ("07-10LT", "p2")]), ("2022
             Q = sp.pxform("MOON_ME", "J2000", tb)
             X = moon + P @ Q.T
             d = X - obs; dn = d / np.linalg.norm(d, axis=1)[:, None]
-            facing = np.einsum("ij,ij->i", P @ Q.T, -dn) > 0.05 * R
+            facing = np.einsum("ij,ij->i", P @ Q.T, -dn) > float(os.environ.get("FACING", 0.05)) * R
             off = np.degrees(np.arccos(np.clip(dn @ b, -1, 1))) * 60
             g = np.interp(off, th, pw)
-            k = np.where(facing & (g > gmin))[0]
-            fname = f"{day}{('-' + pn) if pn else ''}-{name}"
+            ext = os.environ.get("EXTEND_FROM_DB")
+            k = np.where(facing & (g > gmin) & ((g <= float(ext)) if ext else True))[0]
+            fname = f"{day}{('-' + pn) if pn else ''}-{name}" + ("-ext" if ext else "")
             with h5py.File(os.path.join(out, fname + ".h5"), "w") as h:
-                h["lon_deg"] = np.degrees(lon_l[k]); h["lat_deg"] = np.degrees(lat_l[k]); h["index"] = np.arange(len(k)).astype(float)
+                h["lon_deg"] = np.degrees(lon_l[k]); h["lat_deg"] = np.degrees(lat_l[k]); h["index"] = (np.arange(len(k)) + (10000 if ext else 0)).astype(float)
                 h["beam_gain_db"] = g[k]; h["utc_start_end_s"] = np.array([t0, t1])
                 h.attrs["spacing_km"] = spacing; h.attrs["min_gain_db"] = gmin
             print(fname, len(k), "centres; dwell %.0f s" % (t1 - t0))

@@ -352,3 +352,7 @@ path = "src/bin/psr-map.rs"
 [[bin]]
 name = "sun-envelope"
 path = "src/bin/sun-envelope.rs"
+
+[[bin]]
+name = "plot-outline-fit"
+path = "src/bin/plot-outline-fit.rs"
