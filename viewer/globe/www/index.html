@@ -192,8 +192,8 @@ try {
 }
 
 // Label overlays: landing sites and IAU feature names, loaded when first shown; hand edits from
-// label-edits.json. With ?edit in the URL, an editor saves the edits back to that file (via PUT
-// on the local preview server; otherwise as a download).
+// label-edits.json. With ?edit in the URL (juha.no/moon/?edit), an editor saves the edits as a
+// label-edits.json download, to commit in viewer/globe/data.
 function setupLabels(g) {
   const $ = id => document.getElementById(id);
   const text = url => fetch(`${url}?v=${build}`).then(r => r.ok ? r.text() : Promise.reject(`${url}: HTTP ${r.status}`));
