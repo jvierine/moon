@@ -29,7 +29,8 @@ def tau_f(x, y, et):
     return L0 / C * 1e6, -(path(lon, lat, et + 0.5) - path(lon, lat, et - 0.5)) * 1e3 * F0 / 299792458.   # us, Hz
 sh = h5py.File(sys.argv[1], "r"); rows = []; names = []
 for d in sorted(sh.keys()):
-    t0, t1 = h5py.File(G + "foot/20221018-%s.h5" % d, "r")["utc_start_end_s"][:]
+    cf = G + "foot/20221018-%s.h5" % d; cf = cf if __import__("os").path.exists(cf) else G + "%s.h5" % d
+    t0, t1 = h5py.File(cf, "r")["utc_start_end_s"][:]
     et = sp.str2et(dt.datetime.fromtimestamp(0.5 * (t0 + t1), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f"))
     for x, y, se, sn, ncc, med in sh[d + "/tiles_x_y_shift_e_n_ncc_median"][:]:
         if ncc < 0.2 or ncc - med < 0.15: continue          # weak or ambiguous correlation peaks

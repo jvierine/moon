@@ -8,7 +8,7 @@ for set in "$@"; do
   [ "$set" = none ] && set=""
   for c in $C/20221020-A$set-chunks/chunk-*.h5; do
     k=A$set-$pol-$(basename $c .h5); mkdir -p $out/logs
-    sbatch -p node -N1 -n${NP:-16} --mem=${MEM:-230G} -t 900 -J o20 -o $out/logs/$k.log \
-      --wrap "NP=${NP:-16} $HOME/fast/focus.sh 20221020 $out/$pol/A --centres $c --phase $PH --look-seconds 6400 --cell-km 0.25 --cells 400 --sub 4 --echo-dataset ${pol}_echo --delay-bias $db" > /dev/null
+    sbatch -p node --exclusive -N1 -n${NP:-32} -t 900 -J o20 -o $out/logs/$k.log \
+      --wrap "NP=${NP:-32} $HOME/fast/focus.sh 20221020 $out/$pol/A --centres $c --phase $PH --look-seconds 6400 --cell-km 0.25 --cells 400 --sub 4 --echo-dataset ${pol}_echo --delay-bias $db" > /dev/null
   done
 done
