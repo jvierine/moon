@@ -53,4 +53,5 @@ with h5py.File(outp, "w") as out:
     out.create_dataset("rd_log10_power", data=np.log10(np.maximum(np.array(maps), 1e-6)).astype(np.float16), compression="gzip")
     out["utc_mid_s"] = np.array(tmid); out["pulses"] = np.array(npul); out["doppler_hz"] = fr
     out["delay_from_model_edge_s"] = ((np.arange(4800 // dec) * dec + (dec - 1) / 2) - 200) / 375e3
-    out.attrs["description"] = f"{pol.upper()} unfocused range-Doppler looks of {look:.0f} s from delay-tracked shards; delay relative to the modelled leading edge; ephemeris Moon-centre Doppler and LO offset removed{" with calibrated phase " + cal if cal else ""}; log10 of power over receiver noise, {dec}-sample range means"
+    calnote = " with calibrated phase " + cal if cal else ""
+    out.attrs["description"] = f"{pol.upper()} range-Doppler looks of {look:.0f} s from delay-tracked shards; delay relative to the modelled leading edge; ephemeris Moon-centre Doppler and LO offset removed{calnote}; log10 of power over receiver noise, {dec}-sample range means"
