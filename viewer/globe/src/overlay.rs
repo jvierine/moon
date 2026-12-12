@@ -609,8 +609,15 @@ impl Overlay {
             if e.is_some_and(|e| e.hidden == Some(true)) && !self.edit_mode {
                 continue;
             }
-            if dot(l.pos, view.u) < -0.3 && e.is_none_or(|e| e.path.is_none() && e.lon.is_none()) {
-                continue;
+            // Labels at their feature must be near the screen; hand-placed ones are checked
+            // after layout. Without this, zoomed in, larger features all over the visible
+            // hemisphere would use up the label budget off-screen.
+            if e.is_none_or(|e| e.path.is_none() && e.lon.is_none()) {
+                let (x, y, z) = view.project(l.pos);
+                let m = 250. * dpr;
+                if z <= 0. || x < -m || y < -m || x > view.w + m || y > view.h + m {
+                    continue;
+                }
             }
             let d_px = l.diam_km / R_MOON * view.scale / dpr;
             // Hand-placed labels first, then landing sites, then features by size on screen.
@@ -733,7 +740,18 @@ impl Overlay {
             if let Some((x, y, _)) = marker {
                 boxes.push([x - 5. * dpr, y - 5. * dpr, x + 5. * dpr, y + 5. * dpr]);
             }
+            if boxes.iter().all(|b| b[2] < 0. || b[0] > view.w || b[3] < 0. || b[1] > view.h) {
+                continue;
+            }
             if !selected && boxes.iter().any(|b| collide(b, &placed)) {
+                // A landing site keeps its marker when its name does not fit.
+                if let Some((mx, my, z)) = marker {
+                    ctx.set_global_alpha(smoothstep(0., 0.2, z));
+                    draw_marker(&ctx, group, mx, my, dpr);
+                    let b = [mx - 5. * dpr, my - 5. * dpr, mx + 5. * dpr, my + 5. * dpr];
+                    placed.push(b);
+                    self.rendered.push(Rendered { key, boxes: vec![b], center: (mx, my), marker: Some((mx, my)) });
+                }
                 continue;
             }
             placed.extend(boxes.iter().copied());
