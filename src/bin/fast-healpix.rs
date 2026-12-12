@@ -1,6 +1,6 @@
 //! Native-resolution equal-area mosaic of focused patch products on a HEALPix grid.
 //!
-//! fast-healpix build OUT_H5 NSIDE OC_DIR [SC_DIR] [--gain TABLE PREFIX] [--threads N]
+//! fast-healpix build OUT_H5 NSIDE OC_DIR [SC_DIR] [--gain TABLE PREFIX] [--threads N] [--weight-power P]
 //! fast-healpix view HEALPIX_H5 OUT_H5 LON0 LAT0 HALF_KM PIXEL_KM [--sub K]
 //!
 //! build: the map is the HEALPix RING pixelisation of the 1737.4 km sphere in the MOON_ME frame
@@ -12,7 +12,9 @@
 //! contributes the mean of its looks (normalized_look_power) times its focused k-space support
 //! density (delay gradient times mean cross-range Doppler rate), times the gain-table multiplier
 //! (antenna gains, law, dwell calibration), and patches are blended in linear power with weight
-//! cos^2(pi x / 2h) cos^2(pi y / 2h) times the received-power scale (inverse multiplier).
+//! cos^2(pi x / 2h) cos^2(pi y / 2h) times the received-power scale (inverse multiplier) raised to P
+//! (default 1; P = 2 is the inverse-variance weight when receiver noise dominates, so a patch seen
+//! 10 dB lower in a dwell's beam counts 100 times less).
 //! Patches absent from the gain table are skipped. Pixels of a patch are found by stepping its
 //! native grid at a fifth of a HEALPix pixel and collecting the distinct pixels hit. Writes the
 //! covered pixels only: pixel (u32 RING index), oc_power, oc_weight and, with SC_DIR, sc_power,
@@ -84,14 +86,14 @@ fn read_gain(path: &str, prefix: &str) -> Result<Gain> {
 }
 
 /// Weighted samples (pixel, taper * wgain * value, taper * wgain) of one patch.
-fn patch_samples(f: &Path, nside: u64, gain: Option<&Gain>) -> Result<Option<Vec<(u32, f32, f32)>>> {
+fn patch_samples(f: &Path, nside: u64, gain: Option<&Gain>, wpow: f64) -> Result<Option<Vec<(u32, f32, f32)>>> {
     let (mult, wgain) = match gain {
         Some((table, prefix)) => {
             let stem = f.file_stem().unwrap().to_string_lossy();
             let key = stem.trim_start_matches("patch-");
             let full = if prefix.is_empty() { key.to_string() } else { format!("{prefix}-{key}") };
             match table.get(&full) {
-                Some(m) => (10f64.powf(m / 10.), 10f64.powf(-m / 10.)),
+                Some(m) => (10f64.powf(m / 10.), 10f64.powf(-wpow * m / 10.)),
                 None => return Ok(None),
             }
         }
@@ -175,7 +177,7 @@ fn patch_samples(f: &Path, nside: u64, gain: Option<&Gain>) -> Result<Option<Vec
 }
 
 /// Blend one directory of patches into dense HEALPix sums (value, weight); returns patches used.
-fn accumulate(dir: &Path, nside: u64, gain: Option<&Gain>, threads: usize, sum: &mut [f32], wsum: &mut [f32]) -> Result<usize> {
+fn accumulate(dir: &Path, nside: u64, gain: Option<&Gain>, wpow: f64, threads: usize, sum: &mut [f32], wsum: &mut [f32]) -> Result<usize> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.file_name().is_some_and(|f| f.to_string_lossy().starts_with("patch-")) && p.extension().is_some_and(|e| e == "h5"))
@@ -193,7 +195,7 @@ fn accumulate(dir: &Path, nside: u64, gain: Option<&Gain>, threads: usize, sum: 
                 if i >= files.len() {
                     break;
                 }
-                if tx.send(patch_samples(&files[i], nside, gain)).is_err() {
+                if tx.send(patch_samples(&files[i], nside, gain, wpow)).is_err() {
                     break;
                 }
             });
@@ -216,20 +218,20 @@ fn accumulate(dir: &Path, nside: u64, gain: Option<&Gain>, threads: usize, sum: 
     Ok(used)
 }
 
-fn build(a: &[String], gain: Option<&Gain>, gain_path: Option<&str>, threads: usize) -> Result<()> {
+fn build(a: &[String], gain: Option<&Gain>, gain_path: Option<&str>, threads: usize, wpow: f64) -> Result<()> {
     ensure!(a.len() >= 5, "usage: fast-healpix build OUT_H5 NSIDE OC_DIR [SC_DIR] [--gain TABLE PREFIX] [--threads N]");
     let nside: u64 = a[3].parse()?;
     ensure!(npix(nside) < u32::MAX as u64, "NSIDE too large for u32 pixel indices");
     let np = npix(nside) as usize;
     let mut os = vec![0f32; np];
     let mut ow = vec![0f32; np];
-    let nu = accumulate(Path::new(&a[4]), nside, gain, threads, &mut os, &mut ow)?;
+    let nu = accumulate(Path::new(&a[4]), nside, gain, wpow, threads, &mut os, &mut ow)?;
     println!("OC: {nu} patches");
     let (mut ss, mut sw) = (Vec::new(), Vec::new());
     if a.len() > 5 {
         ss = vec![0f32; np];
         sw = vec![0f32; np];
-        let n2 = accumulate(Path::new(&a[5]), nside, gain, threads, &mut ss, &mut sw)?;
+        let n2 = accumulate(Path::new(&a[5]), nside, gain, wpow, threads, &mut ss, &mut sw)?;
         println!("SC: {n2} patches");
     }
     let has_sc = !ss.is_empty();
@@ -251,6 +253,7 @@ fn build(a: &[String], gain: Option<&Gain>, gain_path: Option<&str>, threads: us
     if let Some(g) = gain_path {
         text(&f, "gain_table", g)?;
     }
+    save_vec(&f, "weight_power", &[wpow])?;
     println!("{} covered pixels of {} ({:.3} km)", covered.len(), np, pix_km);
     Ok(())
 }
@@ -336,12 +339,13 @@ fn main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().collect();
     let gain_arg = a.iter().position(|v| v == "--gain").map(|i| a.drain(i..i + 3).skip(1).collect::<Vec<_>>());
     let threads = a.iter().position(|v| v == "--threads").map(|i| a.drain(i..i + 2).nth(1).unwrap().parse::<usize>().unwrap());
+    let wpow = a.iter().position(|v| v == "--weight-power").map(|i| a.drain(i..i + 2).nth(1).unwrap().parse::<f64>().unwrap()).unwrap_or(1.);
     let sub = a.iter().position(|v| v == "--sub").map(|i| a.drain(i..i + 2).nth(1).unwrap().parse::<usize>().unwrap());
     match a.get(1).map(String::as_str) {
         Some("build") => {
             let gain = match &gain_arg { Some(v) => Some(read_gain(&v[0], &v[1])?), None => None };
             let t = threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-            build(&a, gain.as_ref(), gain_arg.as_ref().map(|v| v[0].as_str()), t)
+            build(&a, gain.as_ref(), gain_arg.as_ref().map(|v| v[0].as_str()), t, wpow)
         }
         Some("view") => view(&a, sub),
         _ => anyhow::bail!("usage: fast-healpix build|view ..."),
