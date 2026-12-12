@@ -356,3 +356,7 @@ path = "src/bin/sun-envelope.rs"
 [[bin]]
 name = "plot-outline-fit"
 path = "src/bin/plot-outline-fit.rs"
+
+[[bin]]
+name = "fast-healpix"
+path = "src/bin/fast-healpix.rs"
