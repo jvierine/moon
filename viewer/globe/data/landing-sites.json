@@ -1,0 +1,32 @@
+{
+  "description": "Successful soft landings on the Moon, crewed and robotic, to mid-2026. Longitude east-positive, degrees; mean-Earth/polar-axis frame as given by the sources. Dates are UTC landing dates.",
+  "sites": [
+    {"name": "Apollo 11", "type": "crewed", "lon": 23.4730, "lat": 0.6741, "date": "1969-07-20", "source": "Lunar module position, Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Apollo 12", "type": "crewed", "lon": -23.4216, "lat": -3.0124, "date": "1969-11-19", "source": "Lunar module position, Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Apollo 14", "type": "crewed", "lon": -17.4714, "lat": -3.6453, "date": "1971-02-05", "source": "Lunar module position, Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Apollo 15", "type": "crewed", "lon": 3.6339, "lat": 26.1322, "date": "1971-07-30", "source": "Lunar module position, Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Apollo 16", "type": "crewed", "lon": 15.5002, "lat": -8.9730, "date": "1972-04-21", "source": "Lunar module position, Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Apollo 17", "type": "crewed", "lon": 30.7717, "lat": 20.1908, "date": "1972-12-11", "source": "Lunar module position, Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Luna 9", "type": "robotic", "lon": -64.37, "lat": 7.08, "date": "1966-02-03", "source": "NASA NSSDCA, Soviet lunar missions"},
+    {"name": "Surveyor 1", "type": "robotic", "lon": -43.339, "lat": -2.474, "date": "1966-06-02", "source": "Wikipedia: Surveyor 1, citing NSSDCA"},
+    {"name": "Luna 13", "type": "robotic", "lon": -62.05, "lat": 18.87, "date": "1966-12-24", "source": "NASA NSSDCA, Soviet lunar missions"},
+    {"name": "Surveyor 3", "type": "robotic", "lon": -23.418, "lat": -3.015, "date": "1967-04-20", "source": "Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Surveyor 5", "type": "robotic", "lon": 23.195, "lat": 1.461, "date": "1967-09-11", "source": "Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Surveyor 6", "type": "robotic", "lon": -1.4275, "lat": 0.474, "date": "1967-11-10", "source": "Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Surveyor 7", "type": "robotic", "lon": -11.514, "lat": -40.980, "date": "1968-01-10", "source": "Wikipedia: List of artificial objects on the Moon"},
+    {"name": "Luna 16", "type": "robotic", "lon": 56.30, "lat": -0.68, "date": "1970-09-20", "source": "NASA NSSDCA, Soviet lunar missions"},
+    {"name": "Luna 17 / Lunokhod 1", "type": "robotic", "lon": -35.00, "lat": 38.28, "date": "1970-11-17", "source": "NASA NSSDCA, Soviet lunar missions"},
+    {"name": "Luna 20", "type": "robotic", "lon": 56.50, "lat": 3.57, "date": "1972-02-21", "source": "NASA NSSDCA, Soviet lunar missions"},
+    {"name": "Luna 21 / Lunokhod 2", "type": "robotic", "lon": 30.45, "lat": 25.85, "date": "1973-01-15", "source": "NASA NSSDCA, Soviet lunar missions"},
+    {"name": "Luna 24", "type": "robotic", "lon": 62.20, "lat": 12.75, "date": "1976-08-18", "source": "NASA NSSDCA, Soviet lunar missions"},
+    {"name": "Chang'e 3", "type": "robotic", "lon": -19.517, "lat": 44.117, "date": "2013-12-14", "source": "Wikipedia: Chang'e 3"},
+    {"name": "Chang'e 4", "type": "robotic", "lon": 177.589, "lat": -45.456, "date": "2019-01-03", "source": "Wikipedia: Chang'e 4"},
+    {"name": "Chang'e 5", "type": "robotic", "lon": -51.916, "lat": 43.058, "date": "2020-12-01", "source": "Wikipedia: Chang'e 5"},
+    {"name": "Chandrayaan-3", "type": "robotic", "lon": 32.319, "lat": -69.373, "date": "2023-08-23", "source": "Wikipedia: Chandrayaan-3"},
+    {"name": "SLIM", "type": "robotic", "lon": 25.251, "lat": -13.316, "date": "2024-01-19", "source": "Wikipedia: Smart Lander for Investigating Moon"},
+    {"name": "IM-1 Odysseus", "type": "robotic", "lon": 1.44, "lat": -80.13, "date": "2024-02-22", "source": "LROC NAC identification near Malapert A, as reported by NASA/ASU, February 2024"},
+    {"name": "Chang'e 6", "type": "robotic", "lon": -153.9852, "lat": -41.6385, "date": "2024-06-01", "source": "Wikipedia: Chang'e 6"},
+    {"name": "Blue Ghost M1", "type": "robotic", "lon": 61.810, "lat": 18.562, "date": "2025-03-02", "source": "Wikipedia: Blue Ghost Mission 1"},
+    {"name": "IM-2 Athena", "type": "robotic", "lon": 29.1957, "lat": -84.7906, "date": "2025-03-06", "source": "Wikipedia: IM-2 (landed on its side)"}
+  ]
+}

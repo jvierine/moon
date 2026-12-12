@@ -8,6 +8,11 @@
 //! Several layers (tile sets with the same layout, e.g. the radar map and an optical mosaic)
 //! share the texture array; switching layers keeps the view and the other layer's tiles, so
 //! toggling back and forth is immediate once both are loaded.
+//! Optional label overlays (feature names, landing sites) are drawn on a 2-D canvas on top; see
+//! the overlay module.
+mod overlay;
+
+use overlay::{Group, Overlay, View};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -68,6 +73,7 @@ struct Globe {
     palette: String,
     /// Active pointers (id -> device-pixel position) for drag and pinch.
     pointers: HashMap<i32, (f64, f64)>,
+    overlay: Overlay,
 }
 
 /// Colormaps offered in the viewer, by name, from rustplotlib's palettes. Gray (black low,
@@ -187,6 +193,12 @@ impl Globe {
         let [e, n, u] = self.basis();
         let b: Vec<f64> = (0..3).map(|k| x * e[k] + y * n[k] + z * u[k]).collect();
         Some((b[1].atan2(b[0]).to_degrees(), b[2].clamp(-1., 1.).asin().to_degrees()))
+    }
+
+    fn view(&self) -> View {
+        let (w, h) = self.size();
+        let [e, n, u] = self.basis();
+        View { e, n, u, scale: self.scale, w, h, dpr: window().device_pixel_ratio() }
     }
 
     fn tile_of(&self, z: u32, lon: f64, lat: f64) -> Key {
@@ -435,6 +447,8 @@ impl Globe {
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.lut));
         gl.uniform1i(loc("lut").as_ref(), 2);
         gl.draw_arrays(GL::TRIANGLES, 0, 3);
+        let view = self.view();
+        self.overlay.draw(&view);
     }
 }
 
@@ -560,6 +574,82 @@ impl Handle {
         g.lat0 = lat_deg.clamp(-89.99, 89.99).to_radians();
         g.scale = 0.5 * w.min(h) * 1737.4 / half_km.max(1.);
     }
+
+    /// Load a feature-name table (nomenclature.json or nomenclature-satellite.json); returns the
+    /// number of features.
+    pub fn set_features(&self, json: &str) -> Result<usize, JsValue> {
+        Ok(self.0.borrow_mut().overlay.set_features(json)?)
+    }
+    /// Load landing sites (landing-sites.json).
+    pub fn set_sites(&self, json: &str) -> Result<usize, JsValue> {
+        Ok(self.0.borrow_mut().overlay.set_sites(json)?)
+    }
+    /// Load label edits (label-edits.json).
+    pub fn set_edits(&self, json: &str) -> Result<usize, JsValue> {
+        Ok(self.0.borrow_mut().overlay.set_edits(json)?)
+    }
+    /// All label edits as JSON, for saving.
+    pub fn edits_json(&self) -> String {
+        self.0.borrow().overlay.edits_json()
+    }
+    /// Show or hide a label group: maria, craters, satellite, montes, valles, dorsa, other,
+    /// crewed, robotic.
+    pub fn set_overlay(&self, group: &str, on: bool) {
+        let mut g = self.0.borrow_mut();
+        if let Some(k) = Group::by_name(group) {
+            if on { g.overlay.on.insert(k); } else { g.overlay.on.remove(&k); }
+            g.overlay.changed();
+        }
+    }
+    /// Number of labels drawn in the last frame.
+    pub fn labels_shown(&self) -> usize {
+        self.0.borrow().overlay.shown
+    }
+    /// Redraw labels (e.g. after web fonts load).
+    pub fn overlay_changed(&self) {
+        self.0.borrow_mut().overlay.changed();
+    }
+    /// Label edit mode: pressing a label selects and drags it instead of rotating the globe.
+    pub fn set_edit_mode(&self, on: bool) {
+        let mut g = self.0.borrow_mut();
+        g.overlay.edit_mode = on;
+        if !on {
+            g.overlay.selected = None;
+        }
+        g.overlay.changed();
+    }
+    /// Key of the selected label, or an empty string.
+    pub fn selected_label(&self) -> String {
+        self.0.borrow().overlay.selected.clone().unwrap_or_default()
+    }
+    pub fn select_label(&self, key: &str) {
+        let mut g = self.0.borrow_mut();
+        g.overlay.selected = (!key.is_empty()).then(|| key.to_string());
+        g.overlay.changed();
+    }
+    /// Effective settings of a label as JSON (null if unknown).
+    pub fn label_info(&self, key: &str) -> String {
+        self.0.borrow().overlay.label_info(key)
+    }
+    /// Merge typography from JSON ({size, bold, italic, color, halo, spacing, text, hidden};
+    /// null restores a default) into a label's edit, or into `group:<name>`.
+    pub fn set_label_style(&self, key: &str, json: &str) -> Result<(), JsValue> {
+        Ok(self.0.borrow_mut().overlay.set_style(key, json)?)
+    }
+    /// Make a label follow a curved path (or straighten it).
+    pub fn set_label_curved(&self, key: &str, on: bool) {
+        self.0.borrow_mut().overlay.set_curved(key, on);
+    }
+    pub fn add_path_point(&self, key: &str) {
+        self.0.borrow_mut().overlay.add_point(key);
+    }
+    pub fn remove_path_point(&self, key: &str) {
+        self.0.borrow_mut().overlay.remove_point(key);
+    }
+    /// Remove all edits of a label.
+    pub fn reset_label(&self, key: &str) {
+        self.0.borrow_mut().overlay.reset(key);
+    }
 }
 
 /// Load one layer's meta.json and optional index.json.
@@ -672,6 +762,7 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         lut: gl_lut,
         palette: "gray".into(),
         pointers: HashMap::new(),
+        overlay: Overlay::new(doc.get_element_by_id("labels").and_then(|c| c.dyn_into().ok())),
     };
     let rc = Rc::new(RefCell::new(g));
     {
@@ -693,7 +784,14 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |e: PointerEvent| {
             e.prevent_default();
             let _ = c2.set_pointer_capture(e.pointer_id());
-            rc.borrow_mut().pointers.insert(e.pointer_id(), (e.offset_x() as f64 * dpr(), e.offset_y() as f64 * dpr()));
+            let (x, y) = (e.offset_x() as f64 * dpr(), e.offset_y() as f64 * dpr());
+            let mut g = rc.borrow_mut();
+            // In label edit mode a press on a label drags the label instead of the globe.
+            let view = g.view();
+            if g.pointers.is_empty() && g.overlay.press(&view, x, y) {
+                return;
+            }
+            g.pointers.insert(e.pointer_id(), (x, y));
         });
         canvas.add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref())?;
         cb.forget();
@@ -701,7 +799,9 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
     for ev in ["pointerup", "pointercancel", "pointerleave"] {
         let rc = rc.clone();
         let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |e: PointerEvent| {
-            rc.borrow_mut().pointers.remove(&e.pointer_id());
+            let mut g = rc.borrow_mut();
+            g.pointers.remove(&e.pointer_id());
+            g.overlay.release();
         });
         canvas.add_event_listener_with_callback(ev, cb.as_ref().unchecked_ref())?;
         cb.forget();
@@ -711,6 +811,10 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |e: PointerEvent| {
             let (x, y) = (e.offset_x() as f64 * dpr(), e.offset_y() as f64 * dpr());
             let mut g = rc.borrow_mut();
+            let view = g.view();
+            if g.overlay.drag_to(&view, x, y) {
+                return;
+            }
             let id = e.pointer_id();
             if let Some(&(x0, y0)) = g.pointers.get(&id) {
                 if g.pointers.len() == 1 {
@@ -735,10 +839,11 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
             let text = match g.lonlat(x, y) {
                 Some((lon, lat)) => {
                     let place = format!("{:.3}° {}, {:.3}° {}", lat.abs(), if lat < 0. { "S" } else { "N" }, lon.abs(), if lon < 0. { "W" } else { "E" });
+                    let site = g.overlay.site_at(x, y, dpr()).map(|s| format!("<br>{s}")).unwrap_or_default();
                     match g.value(lon, lat) {
-                        Some((v, z)) if g.layer().unit == "dB" => format!("{place} &nbsp; {v:+.1} dB <span class=\"dim\">(level {z})</span>"),
-                        Some((v, z)) => format!("{place} &nbsp; {} {v:.0} <span class=\"dim\">(level {z})</span>", g.layer().unit),
-                        None => format!("{place} &nbsp; no data"),
+                        Some((v, z)) if g.layer().unit == "dB" => format!("{place} &nbsp; {v:+.1} dB <span class=\"dim\">(level {z})</span>{site}"),
+                        Some((v, z)) => format!("{place} &nbsp; {} {v:.0} <span class=\"dim\">(level {z})</span>{site}", g.layer().unit),
+                        None => format!("{place} &nbsp; no data{site}"),
                     }
                 }
                 None => "&nbsp;".into(),

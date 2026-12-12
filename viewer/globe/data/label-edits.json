@@ -1,0 +1,7 @@
+{
+  "description": "Hand edits of the globe viewer's labels, keyed by label: f<IAU gazetteer id> for named features, s:<mission> for landing sites, group:<name> for a whole group. Positions are degrees (longitude east). size is in CSS pixels, spacing in em.",
+  "labels": {
+    "f3678": {"name":"Mare Imbrium","size":22.0,"spacing":0.35,"path":[[-32.459,30.4084],[-15.0,40.0692],[1.3706,33.6349]]},
+    "f4004": {"name":"Montes Apenninus","size":15.0,"bold":true,"spacing":0.25,"path":[[-9.1056,15.6748],[0.0253,20.9106],[4.9037,24.6116]]}
+  }
+}

@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>Moon 440 MHz Globe</title>
 <style>
+  /* TeX Gyre Pagella: the Palatino face of rustplotlib's default LaTeX style. */
+  @font-face { font-family: RustplotlibPagella; src: url(fonts/texgyrepagella-regular.otf); font-weight: normal; font-style: normal; }
+  @font-face { font-family: RustplotlibPagella; src: url(fonts/texgyrepagella-bold.otf); font-weight: bold; font-style: normal; }
+  @font-face { font-family: RustplotlibPagella; src: url(fonts/texgyrepagella-italic.otf); font-weight: normal; font-style: italic; }
+  @font-face { font-family: RustplotlibPagella; src: url(fonts/texgyrepagella-bolditalic.otf); font-weight: bold; font-style: italic; }
   html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
   #globe { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
   #globe:active { cursor: grabbing; }
@@ -32,14 +37,35 @@
   #layers.none { display: none; }
   #readout { margin-top: 8px; min-height: 1.4em; font-variant-numeric: tabular-nums; }
   #error { color: #f88; }
+  #labels { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+  #ovl { margin-top: 8px; }
+  #ovl summary { cursor: pointer; }
+  #ovl .groups { display: grid; grid-template-columns: 1fr 1fr; gap: 0 8px; }
+  #ovl .groups label { margin-top: 3px; }
+  .key { display: inline-block; width: 9px; height: 9px; border: 1px solid #000; }
+  .key.crewed { background: #ffd24a; border-radius: 50%; }
+  .key.robotic { background: #8fdcff; transform: rotate(45deg) scale(0.8); }
+  #editbtn { margin-top: 6px; }
+  #editor { position: absolute; top: calc(12px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); width: 250px; box-sizing: border-box; background: rgba(18, 18, 22, 0.92); padding: 10px 12px; border-radius: 6px; display: none; }
+  #editor.on { display: block; }
+  #editor h2 { font-size: 13px; margin: 0 0 4px; font-weight: 600; }
+  #editor input[type=text], #editor input[type=number] { flex: 1; min-width: 0; background: #2a2a30; color: #ddd; border: 1px solid #444; border-radius: 4px; font: inherit; padding: 1px 4px; }
+  #editor button, #editbtn { background: #2a2a30; color: #ddd; border: 1px solid #444; border-radius: 4px; font: inherit; padding: 2px 8px; cursor: pointer; }
+  #editor button:hover, #editbtn:hover { background: #3a3a42; }
+  #editor .row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  #editor fieldset { border: 0; padding: 0; margin: 0; }
+  #editor fieldset:disabled { opacity: 0.4; }
+  #edstatus { margin-top: 6px; min-height: 1.4em; }
+  body.editing #globe { cursor: default; }
 </style>
 </head>
 <body>
 <canvas id="globe"></canvas>
+<canvas id="labels" aria-hidden="true"></canvas>
 <div id="panel">
   <div class="head"><h1>The Moon at 440 MHz</h1><button id="hide" title="Hide controls (H)">Hide</button></div>
   <div class="dim about">A 440 MHz radar map of the Moon made with the Sanya Incoherent Scatter Radar, operated by the Institute of Geology and Geophysics, Chinese Academy of Sciences. Focused delay-Doppler map 1.0, 27 November 2026. <span id="unitnote">The colour scale is power in dB relative to the map median.</span></div>
-  <div id="layers" class="none"><button data-i="0" class="on" title="Radar map (L toggles)">Radar 440 MHz</button><button data-i="1" title="LROC WAC optical mosaic (L toggles)">LROC WAC</button><button data-i="2" title="Radar map with the opposite-hemisphere leakage removed, about 4 km (L toggles)">Leakage removed</button></div>
+  <div id="layers" class="none"><button data-i="0" class="on" title="Radar map (L toggles)">Radar 440 MHz</button><button data-i="1" title="LROC WAC optical mosaic (L toggles)">LROC WAC</button><button data-i="2" title="Radar map with the opposite-hemisphere leakage removed, about 4 km (L toggles)">Leakage removed</button><button data-i="3" title="GRAIL Bouguer gravity gradient (L toggles)">GRAIL gradient</button></div>
   <canvas id="colorbar" aria-label="Colorbar, power in dB relative to the map median"></canvas>
   <label>Palette <select id="palette">
     <option value="gray">Gray</option><option value="inferno">Inferno</option><option value="plasma">Plasma</option>
@@ -49,6 +75,21 @@
   <label>Low <input id="lo" type="range" min="-8" max="12" step="0.1" value="-3"><span class="val" id="lov"></span></label>
   <label>High <input id="hi" type="range" min="-8" max="12" step="0.1" value="7"><span class="val" id="hiv"></span></label>
   <label><input id="grid" type="checkbox" checked> 10° latitude-longitude grid</label>
+  <details id="ovl"><summary>Labels</summary>
+    <div class="groups">
+      <label><input type="checkbox" data-g="crewed"> <span class="key crewed"></span> Crewed landings</label>
+      <label><input type="checkbox" data-g="robotic"> <span class="key robotic"></span> Robotic landings</label>
+      <label><input type="checkbox" data-g="maria"> Maria, lakes, bays</label>
+      <label><input type="checkbox" data-g="craters"> Craters</label>
+      <label><input type="checkbox" data-g="montes"> Mountains</label>
+      <label><input type="checkbox" data-g="valles"> Valleys, rilles</label>
+      <label><input type="checkbox" data-g="dorsa"> Ridges, scarps</label>
+      <label><input type="checkbox" data-g="other"> Other names</label>
+      <label><input type="checkbox" data-g="satellite"> Lettered craters</label>
+    </div>
+    <div class="dim">Feature names from the IAU Gazetteer of Planetary Nomenclature (USGS Astrogeology); more appear as you zoom in, larger features first. N toggles the names.</div>
+    <button id="editbtn" hidden>Edit labels</button>
+  </details>
   <div id="sites"></div>
   <div id="readout">&nbsp;</div>
   <div class="dim">Drag to rotate; scroll or pinch to zoom. L switches between the layers; H hides the controls.</div>
@@ -56,6 +97,35 @@
   <div id="error"></div>
 </div>
 <button id="show" title="Show controls (H)">Controls</button>
+<div id="editor" aria-label="Label editor">
+  <h2>Label editor</h2>
+  <div class="dim">Click a label to select it; drag it to move it, or drag the blue points of a curved label. Drag elsewhere to rotate.</div>
+  <label>Find <input id="find" type="text" placeholder="feature name, Enter"></label>
+  <fieldset id="edfields" disabled>
+    <div id="edname" style="margin-top:6px">&nbsp;</div>
+    <label>Text <input id="edtext" type="text"></label>
+    <label>Size <input id="edsize" type="number" min="5" max="60" step="0.5"> px</label>
+    <label>Spacing <input id="edspacing" type="range" min="-0.05" max="0.8" step="0.01"><span class="val" id="edspv"></span></label>
+    <div class="row">
+      <label><input id="edbold" type="checkbox"> Bold</label>
+      <label><input id="editalic" type="checkbox"> Italic</label>
+      <label><input id="edhalo" type="checkbox"> Outline</label>
+      <label>Colour <input id="edcolor" type="color"></label>
+    </div>
+    <div class="row">
+      <label><input id="edcurved" type="checkbox"> Curved</label>
+      <button id="edadd" title="Add a point to the path">+ point</button>
+      <button id="edrem" title="Remove a point from the path">− point</button>
+    </div>
+    <div class="row">
+      <label><input id="edhidden" type="checkbox"> Hidden</label>
+      <button id="edgroup" title="Use this label's size, weight, slant, outline, colour and spacing for its whole group">Style whole group</button>
+      <button id="edreset">Reset label</button>
+    </div>
+  </fieldset>
+  <div class="row"><button id="edsave">Save edits</button><button id="edrestore" hidden>Restore unsaved edits</button><button id="edclose">Done</button></div>
+  <div id="edstatus" class="dim"></div>
+</div>
 <script type="module">
 const build = '__BUILD__';
 const { default: init, start } = await import(`./pkg/globe.js?v=${build}`);
@@ -66,7 +136,7 @@ const sites = [
 ];
 try {
   await init({ module_or_path: `./pkg/globe_bg.wasm?v=${build}` });
-  const g = await start('globe', 'tiles,lroc,joint');
+  const g = await start('globe', 'tiles,lroc,joint,grail');
   const lo = document.getElementById('lo'), hi = document.getElementById('hi');
   const digits = () => g.unit() === 'dB' ? 1 : 0;
   const upd = () => {
@@ -77,14 +147,15 @@ try {
   lo.oninput = hi.oninput = upd;
   const notes = ['The colour scale is power in dB relative to the map median.',
     'LROC WAC global morphologic mosaic (NASA/GSFC/Arizona State University), 100 m, shown at the radar tile resolution; the scale is the mosaic\'s 8-bit value.',
-    'Backscatter with the leakage from the opposite hemisphere removed by a joint least-squares inversion of all seven one-hour looks, about 4 km resolution; dB relative to the map median. Empty where every look is within 100 km of its Doppler equator.'];
+    'Backscatter with the leakage from the opposite hemisphere removed by a joint least-squares inversion of all seven one-hour looks, about 4 km resolution; dB relative to the map median. Empty where every look is within 100 km of its Doppler equator.',
+    'Bouguer gravity gradient from the GRAIL gravity field GRGM1200A (Goossens et al. 2016, NASA PDS Geosciences Node): the largest-magnitude eigenvalue of the horizontal gravity gradient tensor, as in Andrews-Hanna et al. (2013, Science 339, 675), spherical-harmonic degrees 6 to about 660 at 1738 km radius. Eötvös (10<sup>−9</sup> s<sup>−2</sup>), positive for a local mass excess. Features narrower than about 8 km are not resolved.'];
   const layers = document.getElementById('layers');
   const showLayer = i => {
     g.set_layer(i);
     const [elo, ehi] = g.encoding(), [dlo, dhi] = g.display(), step = g.unit() === 'dB' ? 0.1 : 1;
     for (const r of [lo, hi]) { r.min = elo; r.max = ehi; r.step = step; }
     lo.value = dlo; hi.value = dhi; upd();
-    document.getElementById('unitnote').textContent = notes[g.layer()] ?? '';
+    document.getElementById('unitnote').innerHTML = notes[g.layer()] ?? '';
     for (const b of layers.querySelectorAll('button')) b.classList.toggle('on', +b.dataset.i === g.layer());
     document.getElementById('readout').innerHTML = '&nbsp;';
   };
@@ -110,6 +181,7 @@ try {
     if ((e.key === 'l' || e.key === 'L') && g.layer_count() > 1) showLayer((g.layer() + 1) % g.layer_count());
   });
   addEventListener('resize', () => g.redraw_colorbar());
+  setupLabels(g);
   const box = document.getElementById('sites');
   for (const [name, lon, lat, half] of sites) {
     const b = document.createElement('button');
@@ -117,6 +189,137 @@ try {
   }
 } catch (e) {
   document.getElementById('error').textContent = String(e);
+}
+
+// Label overlays: landing sites and IAU feature names, loaded when first shown; hand edits from
+// label-edits.json. With ?edit in the URL, an editor saves the edits back to that file (via PUT
+// on the local preview server; otherwise as a download).
+function setupLabels(g) {
+  const $ = id => document.getElementById(id);
+  const text = url => fetch(`${url}?v=${build}`).then(r => r.ok ? r.text() : Promise.reject(`${url}: HTTP ${r.status}`));
+  const loaded = {};
+  const once = (k, url, set) => loaded[k] ??= text(url).then(t => { set(t); return t; });
+  const named = () => once('named', 'nomenclature.json', t => g.set_features(t));
+  const sources = { crewed: () => once('sites', 'landing-sites.json', t => g.set_sites(t)), satellite: () => once('sat', 'nomenclature-satellite.json', t => g.set_features(t)) };
+  sources.robotic = sources.crewed;
+  let saved = '';
+  const edits = text('label-edits.json').then(t => { g.set_edits(t); saved = g.edits_json(); }).catch(() => { saved = g.edits_json(); });
+  for (const f of ['400 12px', 'bold 12px', 'italic 12px', 'italic bold 12px']) document.fonts.load(`${f} RustplotlibPagella`).then(() => g.overlay_changed());
+  const boxes = [...document.querySelectorAll('#ovl input[data-g]')];
+  const show = async (box) => {
+    const k = box.dataset.g;
+    try {
+      if (box.checked) await (sources[k] ?? named)();
+      g.set_overlay(k, box.checked);
+    } catch (e) { $('error').textContent = String(e); }
+  };
+  for (const b of boxes) b.onchange = () => show(b);
+  // N toggles the feature names (all groups except landing sites and lettered craters).
+  const names = boxes.filter(b => !['crewed', 'robotic', 'satellite'].includes(b.dataset.g));
+  addEventListener('keydown', e => {
+    if (e.target.closest('input,select')) return;
+    if (e.key === 'n' || e.key === 'N') {
+      const on = !names.some(b => b.checked);
+      for (const b of names) { b.checked = on; show(b); }
+      $('ovl').open = true;
+    }
+  });
+
+  if (!new URLSearchParams(location.search).has('edit')) return;
+  const ed = $('editor'), canvas = $('globe');
+  let key = '';
+  const autosave = () => {
+    const j = g.edits_json();
+    localStorage.setItem('moon-label-edits', j);
+    $('edsave').textContent = j === saved ? 'Save edits' : 'Save edits *';
+  };
+  const fields = ['edtext', 'edsize', 'edspacing', 'edbold', 'editalic', 'edhalo', 'edcolor', 'edcurved', 'edhidden'];
+  const refresh = () => {
+    key = g.selected_label();
+    const info = key ? JSON.parse(g.label_info(key)) : null;
+    $('edfields').disabled = !info;
+    if (!info) { $('edname').innerHTML = '&nbsp;'; return; }
+    $('edname').textContent = `${info.name} (${info.group}${info.diameter_km ? `, ${Math.round(info.diameter_km)} km` : ''})`;
+    $('edtext').value = info.text; $('edsize').value = info.size; $('edspacing').value = info.spacing;
+    $('edspv').textContent = (+info.spacing).toFixed(2);
+    $('edbold').checked = info.bold; $('editalic').checked = info.italic; $('edhalo').checked = info.halo;
+    $('edcolor').value = info.color; $('edcurved').checked = info.curved; $('edhidden').checked = info.hidden;
+    $('edadd').disabled = $('edrem').disabled = !info.curved;
+  };
+  const style = obj => { if (key) { g.set_label_style(key, JSON.stringify(obj)); refresh(); autosave(); } };
+  $('edtext').onchange = e => style({ text: e.target.value });
+  $('edsize').onchange = e => style({ size: +e.target.value });
+  $('edspacing').oninput = e => { $('edspv').textContent = (+e.target.value).toFixed(2); style({ spacing: +e.target.value }); };
+  $('edbold').onchange = e => style({ bold: e.target.checked });
+  $('editalic').onchange = e => style({ italic: e.target.checked });
+  $('edhalo').onchange = e => style({ halo: e.target.checked });
+  $('edcolor').oninput = e => style({ color: e.target.value });
+  $('edhidden').onchange = e => style({ hidden: e.target.checked });
+  $('edcurved').onchange = e => { g.set_label_curved(key, e.target.checked); refresh(); autosave(); };
+  $('edadd').onclick = () => { g.add_path_point(key); autosave(); };
+  $('edrem').onclick = () => { g.remove_path_point(key); autosave(); };
+  $('edreset').onclick = () => { g.reset_label(key); refresh(); autosave(); };
+  $('edgroup').onclick = () => {
+    const i = JSON.parse(g.label_info(key));
+    g.set_label_style(`group:${i.group}`, JSON.stringify({ size: i.size, bold: i.bold, italic: i.italic, halo: i.halo, color: i.color, spacing: i.spacing }));
+    g.set_label_style(key, JSON.stringify({ size: null, bold: null, italic: null, halo: null, color: null, spacing: null }));
+    refresh(); autosave();
+    $('edstatus').textContent = `Style applied to all ${i.group} labels.`;
+  };
+  // Selection and drags happen on the globe canvas; follow them after each press.
+  canvas.addEventListener('pointerup', () => { if (g.selected_label() !== key) refresh(); autosave(); });
+  canvas.addEventListener('pointerdown', () => setTimeout(() => { if (g.selected_label() !== key) refresh(); }));
+  $('find').onkeydown = async e => {
+    if (e.key !== 'Enter') return;
+    const q = e.target.value.trim().toLowerCase();
+    if (!q) return;
+    const tables = [JSON.parse(await named())];
+    if (loaded.sat) tables.push(JSON.parse(await loaded.sat));
+    let hit = null;
+    for (const t of tables) for (const f of t.features) {
+      const n = f[1].toLowerCase();
+      if (n === q) { hit = f; break; }
+      if (!hit && n.startsWith(q)) hit = f;
+    }
+    if (!hit) { $('edstatus').textContent = `No feature named "${e.target.value}".`; return; }
+    const [id, name, code, lon, lat, diam] = hit;
+    const group = { AA: 'craters', SF: 'satellite', MO: 'montes', PR: 'montes', VA: 'valles', RI: 'valles', CA: 'valles', DO: 'dorsa', RU: 'dorsa', ME: 'maria', OC: 'maria', LC: 'maria', SI: 'maria', PA: 'maria', PL: 'maria' }[code] ?? 'other';
+    const b = boxes.find(b => b.dataset.g === group);
+    if (!b.checked) { b.checked = true; await show(b); }
+    g.go_to(lon, lat, Math.max(1.2 * diam, 60));
+    g.select_label(`f${id}`); refresh();
+    $('edstatus').textContent = `${name}: ${lat.toFixed(2)}°, ${lon.toFixed(2)}°`;
+  };
+  $('edsave').onclick = async () => {
+    const j = g.edits_json();
+    try {
+      const r = await fetch('label-edits.json', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: j });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      saved = j; $('edstatus').textContent = 'Saved label-edits.json.';
+    } catch (err) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([j], { type: 'application/json' }));
+      a.download = 'label-edits.json'; a.click(); URL.revokeObjectURL(a.href);
+      saved = j; $('edstatus').textContent = 'Downloaded label-edits.json (this server does not accept saves).';
+    }
+    autosave();
+  };
+  $('edrestore').onclick = () => { g.set_edits(localStorage.getItem('moon-label-edits')); $('edrestore').hidden = true; refresh(); autosave(); };
+  const setMode = on => {
+    g.set_edit_mode(on); ed.classList.toggle('on', on); document.body.classList.toggle('editing', on);
+    $('editbtn').textContent = on ? 'Stop editing' : 'Edit labels';
+    refresh();
+  };
+  $('editbtn').hidden = false;
+  $('editbtn').onclick = () => setMode(!ed.classList.contains('on'));
+  $('edclose').onclick = () => setMode(false);
+  edits.then(() => {
+    const local = localStorage.getItem('moon-label-edits');
+    const labels = j => { try { return JSON.stringify(JSON.parse(j).labels); } catch { return ''; } };
+    if (local && labels(local) !== labels(saved)) $('edrestore').hidden = false;
+    setMode(true);
+    $('ovl').open = true;
+  });
 }
 </script>
 </body>
