@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Full-dwell 18 Oct images with the disc-outline Doppler phase and the LROC-calibrated group delay:
-# --delay-bias = (6.05 - 0.86 (t_mid - 1666048675 s)/3600 s) us per dwell (delay-bias-20221018.txt; t_mid = dwell UTC midpoint), fitted to LROC tile shifts of the
-# uncorrected images (fit_shift_model.py); the leading-edge trend agrees (-1.2 us/h).
+# --delay-bias per dwell from delay-bias-20221018.txt and Doppler per dwell in reg-phase-s1.h5, both from the robust
+# LROC tile-shift fit of the uncorrected images (fit_shift_model.py, reg_phase.py SIGN +1, verified on p2-C).
 # Usage: img18d.sh OUT POL SET DWELL...   SET = "" (footprint) or "-ext" (limb extension). One job per chunk.
-out=$1; pol=$2; set=$3; shift 3; C=/pub/data_other/juha/fast/centres; PH=/pub/data_other/juha/fast/root-20221018/outline-phase.h5
+out=$1; pol=$2; set=$3; shift 3; C=/pub/data_other/juha/fast/centres; PH=/pub/data_other/juha/fast/root-20221018/reg-phase-s1.h5
 export PATH=/opt/slurm/slurm-22.05.11/bin:$PATH
 for name in "$@"; do
   read _ s e < <(grep "^$name " $C/20221018-one/windows.txt)

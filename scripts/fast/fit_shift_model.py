@@ -32,7 +32,7 @@ for d in sorted(sh.keys()):
     t0, t1 = h5py.File(G + "foot/20221018-%s.h5" % d, "r")["utc_start_end_s"][:]
     et = sp.str2et(dt.datetime.fromtimestamp(0.5 * (t0 + t1), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f"))
     for x, y, se, sn, ncc, med in sh[d + "/tiles_x_y_shift_e_n_ncc_median"][:]:
-        if ncc - med < 0.08: continue
+        if ncc < 0.2 or ncc - med < 0.15: continue          # weak or ambiguous correlation peaks
         h = 5.; a = np.array(tau_f(x, y, et)); ex = (np.array(tau_f(x + h, y, et)) - np.array(tau_f(x - h, y, et))) / (2 * h)
         ny = (np.array(tau_f(x, y + h, et)) - np.array(tau_f(x, y - h, et))) / (2 * h)
         J = np.column_stack([ex, ny])                     # d(tau,f)/d(e,n): [[us/km, us/km],[Hz/km, Hz/km]]
@@ -43,7 +43,10 @@ def fit(sel):
     for r in sel:
         Ji = np.linalg.inv(r[6]); A += [Ji[0], Ji[1]]; b += [r[3], r[4]]; w += [r[5]] * 2
     A, b, w = np.array(A), np.array(b), np.array(w)
-    p = np.linalg.lstsq(A * w[:, None], b * w, rcond=None)[0]; res = b - A @ p
+    w0 = w.copy()
+    for it in range(5):                                   # iteratively down-weight > 3 km misfits (pairs of rows)
+        p = np.linalg.lstsq(A * w[:, None], b * w, rcond=None)[0]; res = b - A @ p
+        rr = np.repeat(np.hypot(res[0::2], res[1::2]), 2); w = w0 * np.minimum(1, 3. / np.maximum(rr, 1e-9))
     return p, np.sqrt(np.average(res ** 2, weights=w)), np.sqrt(np.average(b ** 2, weights=w))
 p, r, r0 = fit(rows)
 print("GLOBAL: delay error %+.2f us, Doppler error %+.3f Hz; shift rms %.1f km -> residual %.1f km" % (p[0], p[1], r0, r))
