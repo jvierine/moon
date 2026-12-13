@@ -364,3 +364,7 @@ path = "src/bin/fast-healpix.rs"
 [[bin]]
 name = "plot-coherence-limits"
 required-features = ["plot"]
+
+[[bin]]
+name = "fast-coverage"
+required-features = ["plot"]
