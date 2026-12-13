@@ -385,3 +385,7 @@ required-features = ["plot"]
 [[bin]]
 name = "plot-fast-focus-check"
 required-features = ["plot"]
+
+[[bin]]
+name = "plot-fast-gain-check"
+required-features = ["plot"]
