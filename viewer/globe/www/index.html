@@ -75,7 +75,9 @@
   </select></label>
   <label>Low <input id="lo" type="range" min="-8" max="12" step="0.1" value="-3"><span class="val" id="lov"></span></label>
   <label>High <input id="hi" type="range" min="-8" max="12" step="0.1" value="7"><span class="val" id="hiv"></span></label>
-  <label title="LOLA polar shadow boundaries and lower-latitude catalogue locations"><input id="psr" type="checkbox"> <span style="color:#ffc322">■</span> Permanently shadowed regions</label>
+  <label title="LOLA polar shadow boundaries"><input id="psr" type="checkbox"> <span style="color:#ffc322">■</span> Permanently shadowed regions</label>
+  <label><input id="catalogue" type="checkbox"> <span style="color:#ffc322">◇</span> Shadow site centres (58–65°)</label>
+  <small id="site-note" hidden>Diamonds mark <a href="https://doi.org/10.1016/j.icarus.2012.10.018">catalogue positions</a> only. Symbol size is fixed on screen.</small>
   <small id="psr-status" aria-live="polite"></small>
   <label id="core-option" hidden><input id="core" type="checkbox" checked> Remove subradar brightening</label>
   <label><input id="grid" type="checkbox"> 10° latitude-longitude grid</label>
@@ -247,6 +249,7 @@ try {
   showLayer(byBase.get(requestedLayer === 'fast' ? 'fast-oc' : requestedLayer) ?? 0);
   const shadows = document.getElementById('psr');
   const shadowStatus = document.getElementById('psr-status');
+  document.getElementById('catalogue').onchange=e=>{g.set_catalogue(e.target.checked);document.getElementById('site-note').hidden=!e.target.checked;};
   let shadowLoad;
   shadows.onchange = async () => {
     if (!shadows.checked) { g.set_shadows(false); shadowStatus.textContent=''; return; }
@@ -259,7 +262,7 @@ try {
       }));
       await shadowLoad;
       g.set_shadows(shadows.checked);
-      shadowStatus.innerHTML=shadows.checked ? 'Gold outlines: <a href="https://pgda.gsfc.nasa.gov/products/69">LOLA shadow boundaries</a>. Diamonds: <a href="https://doi.org/10.1016/j.icarus.2012.10.018">published locations at 58–65°</a>. <a href="./science-202210/lunar-shadow.pdf">Whole-Moon sunlight test</a>.' : '';
+      shadowStatus.innerHTML=shadows.checked ? 'Gold outlines: <a href="https://pgda.gsfc.nasa.gov/products/69">LOLA shadow boundaries</a>. <a href="./science-202210/lunar-shadow.pdf">Whole-Moon sunlight test</a>.' : '';
     } catch(err) {
       shadowLoad=undefined; shadows.checked=false; g.set_shadows(false);
       shadowStatus.textContent='Polar masks could not load. Select again to retry.';

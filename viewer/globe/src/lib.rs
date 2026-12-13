@@ -664,7 +664,8 @@ impl Handle {
         g.polar_ready=true;Ok(())
     }
 
-    pub fn set_shadows(&self, on: bool) { let mut g=self.0.borrow_mut(); g.shadows_on=on; g.overlay.shadow_sites=on; g.overlay.changed(); }
+    pub fn set_shadows(&self, on: bool) { let mut g=self.0.borrow_mut(); g.shadows_on=on; }
+    pub fn set_catalogue(&self, on: bool) { let mut g=self.0.borrow_mut(); g.overlay.shadow_sites=on; g.overlay.changed(); }
 
     pub fn load_shadow_mask(&self, north: bool, broad: bool, data: &[u8]) -> Result<(), JsValue> {
         let size:usize=if broad {3210} else {3800};
