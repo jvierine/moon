@@ -894,7 +894,7 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         lon0: 3.7f64.to_radians(),
         lat0: (-3.8f64).to_radians(),
         scale: 400.,
-        grid: true,
+        grid: false,
         polar_ready:false, polar_crop,
         shadows_on: false,
         shadow_masks: shadow_masks.try_into().unwrap(),
