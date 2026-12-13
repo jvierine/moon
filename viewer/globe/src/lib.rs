@@ -134,6 +134,7 @@ uniform vec2 disp;
 uniform int coreChannel;
 uniform float grid;
 uniform float shadows;
+uniform float pixelRatio;
 uniform sampler2D wideNorth;
 uniform sampler2D wideSouth;
 uniform sampler2D northShadow;
@@ -144,6 +145,19 @@ uniform sampler2D lut;
 out vec4 color;
 const float PI = 3.141592653589793;
 const float T = 180.0;
+// Sample both sides of the contour in screen space. Keep stroke widths
+// in CSS pixels and use the original mask gradients for mip selection.
+float shadowAt(vec2 xy, vec2 dx, vec2 dy, bool north) {
+  if(max(abs(xy.x),abs(xy.y))<304.0){
+    vec2 uv=0.5+xy/608.0;
+    return north ? textureGrad(northShadow,uv,dx/608.0,dy/608.0).r
+                 : textureGrad(southShadow,uv,dx/608.0,dy/608.0).r;
+  }
+  if(max(abs(xy.x),abs(xy.y))>=770.4) return 0.0;
+  vec2 uv=0.5+xy/1540.8;
+  return north ? textureGrad(wideNorth,uv,dx/1540.8,dy/1540.8).r
+               : textureGrad(wideSouth,uv,dx/1540.8,dy/1540.8).r;
+}
 void main() {
   vec2 p = (gl_FragCoord.xy - 0.5 * res) / scale;
   float r2 = dot(p, p);
@@ -193,16 +207,22 @@ void main() {
   }
   if (shadows > 0.5 && abs(b.z) > 0.81) {
     vec2 xy=2.0*1737.4*vec2(b.y,sign(b.z)*b.x)/(1.0+abs(b.z));
-    vec2 fine=0.5+xy/608.0;
-    vec2 coarse=0.5+xy/1540.8;
-    float mask=0.0;
-    if (all(lessThan(abs(fine-0.5),vec2(0.5)))) {
-      mask=b.z>0.0 ? texture(northShadow,fine).r : texture(southShadow,fine).r;
-    } else if (all(lessThan(abs(coarse-0.5),vec2(0.5)))) {
-      mask=b.z>0.0 ? texture(wideNorth,coarse).r : texture(wideSouth,coarse).r;
+    vec2 dx=dFdx(xy), dy=dFdy(xy);
+    bool north=b.z>0.0;
+    float m=shadowAt(xy,dx,dy,north);
+    vec2 low=vec2(m), high=vec2(m);
+    for(int i=0;i<8;i++){
+      float theta=float(i)*PI/4.0;
+      vec2 d=pixelRatio*(dx*cos(theta)+dy*sin(theta));
+      vec2 samplePair=vec2(shadowAt(xy+0.87*d,dx,dy,north),
+                           shadowAt(xy+1.85*d,dx,dy,north));
+      low=min(low,samplePair);
+      high=max(high,samplePair);
     }
-    float stroke=1.0-smoothstep(0.0,max(0.10,fwidth(mask)),abs(mask-0.5));
-    col=mix(col,vec3(1.0,0.76,0.13),0.94*stroke);
+    vec2 edge=smoothstep(vec2(0.20),vec2(0.67),high)*
+              (1.0-smoothstep(vec2(0.33),vec2(0.80),low));
+    col=mix(col,vec3(0.035,0.021,0.0),0.94*max(edge.x,edge.y));
+    col=mix(col,vec3(1.0,0.81,0.05),edge.x);
   }
   if (grid > 0.5) {
     vec2 d = vec2(lon, lat) * (18.0 / PI);
@@ -487,6 +507,7 @@ impl Globe {
         gl.viewport(0, 0, cw as i32, ch as i32);
         gl.use_program(Some(&self.prog));
         let loc = |n: &str| gl.get_uniform_location(&self.prog, n);
+        gl.uniform1f(loc("pixelRatio").as_ref(), dpr as f32);
         gl.uniform2f(loc("res").as_ref(), cw as f32, ch as f32);
         gl.uniform1f(loc("scale").as_ref(), self.scale as f32);
         let [e, n, u] = self.basis();
