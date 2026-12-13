@@ -1,6 +1,13 @@
 //! Compare FAST power with a 70 cm Arecibo–GBT Level 2 reference quadrangle.
 use anyhow::{ensure, Context, Result};
-use lunar_sar::{read_vec, save_vec, text};
+use lunar_sar::{
+    read_vec, save_vec,
+    spice::{add, mul, norm, sub},
+    text,
+};
+#[allow(dead_code)]
+#[path = "patch_support/frame.rs"]
+mod frame;
 use std::{collections::BTreeMap, fs, path::Path};
 
 struct Map {
@@ -78,8 +85,8 @@ fn median(a: &mut [f64]) -> f64 {
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     ensure!(
-        (6..=7).contains(&a.len()),
-        "usage: fast-pds-anchor FAST_MAP REFERENCE_IMG INC_IMG OUT_H5 oc|sc|cpr [MIN_INCIDENCE_DEG]"
+        (6..=8).contains(&a.len()),
+        "usage: fast-pds-anchor FAST_MAP REFERENCE_IMG INC_IMG OUT_H5 oc|sc|cpr [MIN_INCIDENCE_DEG [FAST_STATES_H5]]"
     );
     let h = hdf5::File::open(&a[1])?;
     let reference = Map::open(&a[2])?;
@@ -88,6 +95,24 @@ fn main() -> Result<()> {
     ensure!((0.0..70.0).contains(&min_incidence));
     let cpr = a[5] == "cpr";
     ensure!(matches!(a[5].as_str(), "oc" | "sc" | "cpr"));
+    let fast_view = a
+        .get(7)
+        .map(|path| -> Result<[f64; 3]> {
+            let state = hdf5::File::open(path)?;
+            let v = read_vec(&state, "mid_frames")?;
+            ensure!(!v.is_empty() && v.len() % 36 == 0);
+            let sum = v
+                .chunks_exact(36)
+                .map(|d| {
+                    frame::Frame {
+                        data: d.try_into().unwrap(),
+                    }
+                    .view()
+                })
+                .fold([0.; 3], add);
+            Ok(mul(sum, 36. / v.len() as f64))
+        })
+        .transpose()?;
     let x0 = read_vec(&h, "x0_km")?[0];
     let y0 = read_vec(&h, "y0_km")?[0];
     let pixel = read_vec(&h, "pixel_km")?[0];
@@ -140,6 +165,19 @@ fn main() -> Result<()> {
         };
         if !(min_incidence..=70.0).contains(&inc) {
             continue;
+        }
+        if let Some(view) = fast_view {
+            let direction = sub(view, mul(q, 1737.4));
+            let mu = direction
+                .into_iter()
+                .zip(q)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                / norm(direction);
+            let fast_inc = mu.clamp(-1., 1.).acos().to_degrees();
+            if (fast_inc - inc).abs() > 3. {
+                continue;
+            }
         }
         let t = tiles
             .entry(((x / 32.).floor() as i32, (y / 32.).floor() as i32))
@@ -213,6 +251,9 @@ fn main() -> Result<()> {
         .write_raw(&raw)?;
     text(&out,"columns","east km, north km, FAST mean power or ratio of mean SC and OC powers, PDS mean sigma0 or mean CPR, PDS incidence degrees, count")?;
     text(&out,"reference","PDS ARCB/NRAO-L-RTLS/GBT-4/5-70CM-V1.0, Level 2. Comparisons are diagnostic; no transfer factor is applied.")?;
+    if fast_view.is_some() {
+        save_vec(&out, "max_incidence_mismatch_deg", &[3.])?;
+    }
     save_vec(&out, "incidence_bounds_deg", &[min_incidence, 70.])?;
     save_vec(&out, "ratio_db_summary", &[centre, mad, corr])?;
     Ok(())
