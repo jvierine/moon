@@ -15,10 +15,14 @@ fn unit(a: V) -> V {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().collect();
+    let mut args: Vec<_> = std::env::args().collect();
+    let tx_only = args.last().is_some_and(|arg| arg == "--tx-only");
+    if tx_only {
+        args.pop();
+    }
     ensure!(
         args.len() >= 7,
-        "usage: fast-gain-table CSPICE_LIB KERNEL_DIR OUTPUT PREFIX CARRIER_HZ CENTRES [CENTRES ...]"
+        "usage: fast-gain-table CSPICE_LIB KERNEL_DIR OUTPUT PREFIX CARRIER_HZ CENTRES [CENTRES ...] [--tx-only]"
     );
     let spice = Spice::new(&args[1], Path::new(&args[2]), "de440s.bsp")?;
     let carrier_hz: f64 = args[5].parse()?;
@@ -110,7 +114,7 @@ fn main() -> Result<()> {
             let tx = 10. * gain.log10();
             tx_db.push(tx);
             rx_db.push(rx);
-            mult_db.push(-tx - rx);
+            mult_db.push(if tx_only { -tx } else { -tx - rx });
         }
     }
     let output = hdf5::File::create_excl(&args[3])?;
@@ -121,7 +125,13 @@ fn main() -> Result<()> {
     save_vec(&output, "tx_gain_db", &tx_db)?;
     save_vec(&output, "rx_gain_db", &rx_db)?;
     save_vec(&output, "multiplier_db", &mult_db)?;
-    text(&output, "model", "Relative only. Sanya sin(el)^1.37 times Gaussian direction-cosine beam, 1.07 by 1.46 deg widths and 440 MHz steering table assumed. FAST receive beam from centre file. Transmit gain averaged in linear power; empirical scattering law is applied separately in focusing.")?;
-    println!("{} patches, relative TX and nominal RX gains", keys.len());
+    let mode = if tx_only {
+        "Transmit correction only. Nominal FAST gains recorded for comparison."
+    } else {
+        "Transmit and nominal FAST receive corrections."
+    };
+    let model = format!("Relative only. {mode} Sanya sin(el)^1.37 times Gaussian direction-cosine beam, 1.07 by 1.46 deg widths and 440 MHz steering table assumed. Transmit gain averaged in linear power. The empirical scattering law is applied separately in focusing.");
+    text(&output, "model", &model)?;
+    println!("{} patches. {mode}", keys.len());
     Ok(())
 }
