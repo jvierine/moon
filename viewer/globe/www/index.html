@@ -77,6 +77,7 @@
   <label>High <input id="hi" type="range" min="-8" max="12" step="0.1" value="7"><span class="val" id="hiv"></span></label>
   <label title="LOLA polar shadow boundaries and lower-latitude catalogue locations"><input id="psr" type="checkbox"> <span style="color:#ffc322">■</span> Permanently shadowed regions</label>
   <small id="psr-status" aria-live="polite"></small>
+  <label id="core-option" hidden><input id="core" type="checkbox" checked> Remove subradar brightening</label>
   <label><input id="grid" type="checkbox"> 10° latitude-longitude grid</label>
   <details id="ovl"><summary>Labels</summary>
     <div class="groups">
@@ -158,7 +159,7 @@ const footprints = [
 ];
 try {
   await init({ module_or_path: `./pkg/globe_bg.wasm?v=${build}` });
-  const g = await start('globe', 'tiles,lroc,joint,grail,fast-oc-v11,fast-sc-v11,fast-oc-sc-v11');
+  const g = await start('globe', 'tiles,lroc,joint,grail,fast-oc-v11,fast-sc-v11,fast-oc-sc-v12');
   const lo = document.getElementById('lo'), hi = document.getElementById('hi');
   const digits = () => g.unit() === 'dB' ? 1 : 0;
   const upd = () => {
@@ -207,11 +208,11 @@ try {
     const fastNotes = {
       'fast-oc': '70 cm SYISR → FAST. Opposite-circular normalized radar cross section, dB relative to 1 m²/m².',
       'fast-sc': '70 cm SYISR → FAST. Same-circular normalized radar cross section, dB relative to 1 m²/m².',
-      'fast-oc-sc': '70 cm SYISR → FAST. Opposite-circular divided by same-circular power, shown as 10 log₁₀(OC/SC) in dB.'
+      'fast-oc-sc': '70 cm SYISR → FAST. 10 log₁₀(OC/SC) in dB. Signed powers averaged over 3×3 pixels before division, widening to 7×7 where cancellation is strong. Unstable ratios are omitted.'
     };
     const fast = Object.hasOwn(fastNotes, g.layer_base().replace(/-v\d+$/, ''));
     if(fast && !polarLoad) {
-      const version=g.layer_base().match(/-v[0-9]+$/)?.[0];
+      const version='-v12';
       polarLoad=fetch('./fast-polar'+version+'.rgb').then(async r=>{
         if(!r.ok) throw Error('polar crop HTTP '+r.status);
         g.load_polar_crop(new Uint8Array(await r.arrayBuffer()));
@@ -226,7 +227,15 @@ try {
       focusPlace(query.get('site') || 'Nearside');
       visitedFast = true;
     }
-    document.getElementById('unitnote').innerHTML = fastNotes[g.layer_base().replace(/-v\d+$/, '')] ?? notes[sourceOrder.indexOf(g.layer_base().replace(/-v\d+$/, ''))] ?? '';
+    const core=document.getElementById('core');
+    const eligible=fast && !g.layer_base().startsWith('fast-oc-sc');
+    document.getElementById('core-option').style.display=eligible?'block':'none';
+    const updateCore=()=>{
+      g.set_flatten_core(core.checked);
+      document.getElementById('unitnote').innerHTML = eligible && core.checked ? 'Display in dB after removing the empirical central brightness rise. Uncheck for measured σ⁰.' : fastNotes[g.layer_base().replace(/-v\d+$/, '')] ?? notes[sourceOrder.indexOf(g.layer_base().replace(/-v\d+$/, ''))] ?? '';
+    };
+    core.onchange=updateCore;
+    updateCore();
     for (const b of layers.querySelectorAll('button')) b.classList.toggle('on', +b.dataset.i === g.layer());
     document.getElementById('readout').innerHTML = '&nbsp;';
   };

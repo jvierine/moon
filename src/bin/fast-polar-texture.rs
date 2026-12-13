@@ -1,4 +1,6 @@
 //! Losslessly select the native polar crop and encode the three viewer channels with the tile scales.
+#[path = "fast_support/ratio.rs"]
+mod ratio;
 use anyhow::{ensure, Result};
 use lunar_sar::read_vec;
 use ndarray::s;
@@ -33,12 +35,13 @@ fn main() -> Result<()> {
     let s = get("sc_sigma0")?;
     let mut data = Vec::with_capacity(3 * o.len());
     let mut linear = [vec![], vec![], vec![]];
-    for (&x, &y) in o.iter().zip(&s) {
+    for (pixel, (&x, &y)) in o.iter().zip(&s).enumerate() {
+        let (u, v) = ratio::pair(&o, &s, 1200, pixel);
         let (x, y) = (x as f64, y as f64);
         for (i, (v, lo, hi)) in [
             (x, -58., 2.),
             (y, -58., 2.),
-            (if x > 0. && y > 0. { x / y } else { f64::NAN }, -16., 22.),
+            (u as f64 / v as f64, -16., 22.),
         ]
         .into_iter()
         .enumerate()

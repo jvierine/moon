@@ -70,6 +70,7 @@ struct Globe {
     lon0: f64,
     lat0: f64,
     scale: f64,
+    flatten_core: bool,
     grid: bool,
     shadows_on: bool,
     shadow_masks: [WebGlTexture;4],
@@ -130,6 +131,7 @@ uniform sampler2DArray atlas;
 uniform ivec2 cells;
 uniform vec2 enc;
 uniform vec2 disp;
+uniform int coreChannel;
 uniform float grid;
 uniform float shadows;
 uniform sampler2D wideNorth;
@@ -178,6 +180,14 @@ void main() {
     col = vec3(0.10, 0.10, 0.11) * (0.5 + 0.5 * c.z);
   } else {
     float db = enc.x + (code - 1.0) / 254.0 * (enc.y - enc.x);
+    // Oct 18 mean bistatic direction in MOON_ME. Smooth approximation to
+    // 1-degree annular medians outside the unresolved specular bin.
+    if(coreChannel>0){
+      float angle=degrees(acos(clamp(dot(b,vec3(0.99328396,-0.01454444,-0.11478427)),-1.0,1.0)));
+      vec2 law=coreChannel==1 ? vec2(11.8,15.0) : vec2(5.8,10.5);
+      float x=angle/law.y;
+      db-=law.x*exp(-x*x)*(1.0-smoothstep(22.0,32.0,angle));
+    }
     float t = clamp((db - disp.x) / (disp.y - disp.x), 0.0, 1.0);
     col = texture(lut, vec2(t * (255.0 / 256.0) + 0.5 / 256.0, 0.5)).rgb;
   }
@@ -486,6 +496,9 @@ impl Globe {
         let (enc, disp) = (self.layer().enc, self.layer().disp);
         gl.uniform2f(loc("enc").as_ref(), enc.0 as f32, enc.1 as f32);
         gl.uniform2f(loc("disp").as_ref(), disp.0 as f32, disp.1 as f32);
+        let name=&self.layer().base;
+        let channel=if !self.flatten_core {0} else if name.starts_with("fast-oc-v"){1} else if name.starts_with("fast-sc-v"){2} else {0};
+        gl.uniform1i(loc("coreChannel").as_ref(),channel);
         gl.uniform1f(loc("grid").as_ref(), if self.grid { 1. } else { 0. });
         gl.active_texture(GL::TEXTURE5);
         gl.bind_texture(GL::TEXTURE_2D,Some(&self.polar_crop));
@@ -683,6 +696,7 @@ impl Handle {
         Ok(())
     }
 
+    pub fn set_flatten_core(&self,on:bool){self.0.borrow_mut().flatten_core=on;}
     pub fn set_grid(&self, on: bool) {
         self.0.borrow_mut().grid = on;
     }
@@ -894,6 +908,7 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         lon0: 3.7f64.to_radians(),
         lat0: (-3.8f64).to_radians(),
         scale: 400.,
+        flatten_core: true,
         grid: false,
         polar_ready:false, polar_crop,
         shadows_on: false,

@@ -1,5 +1,7 @@
 //! Encode calibrated OC, SC and OC/SC from a registered equal-area mosaic.
 //! Tile parents integrate signed linear powers on their common measured area.
+#[path = "fast_support/ratio.rs"]
+mod ratio;
 use anyhow::{ensure, Context, Result};
 use lunar_sar::read_vec;
 use serde_json::json;
@@ -129,6 +131,9 @@ impl Map {
         }
     }
 }
+fn ratio_only() -> bool {
+    std::env::var_os("FAST_RATIO_ONLY").is_some()
+}
 struct Pyramid {
     maps: Vec<Map>,
     out: PathBuf,
@@ -191,7 +196,11 @@ impl Pyramid {
                 p.area *= 0.25;
             }
         }
-        for (k, name) in NAMES.iter().enumerate() {
+        for (k, name) in NAMES
+            .iter()
+            .enumerate()
+            .skip(if ratio_only() { 2 } else { 0 })
+        {
             let [lo, hi] = self.range[k];
             let bytes: Vec<_> = pix
                 .iter()
@@ -245,6 +254,15 @@ fn main() -> Result<()> {
         .iter()
         .map(|p| Map::open(p))
         .collect::<Result<Vec<_>>>()?;
+    // Keep the direct OC and SC exports intact. In ratio mode only export
+    // the ratio pyramid, with pairs filtered before projection and reduction.
+    if std::env::var_os("FAST_RATIO_ONLY").is_some() {
+        for m in &mut maps {
+            (m.oc, m.sc) = (0..m.oc.len())
+                .map(|i| ratio::pair(&m.oc, &m.sc, m.w, i))
+                .unzip();
+        }
+    }
     ensure!(!maps.is_empty(), "no calibrated mosaics");
     maps.sort_by(|a, b| a.pixel.total_cmp(&b.pixel));
     let pixel = maps[0].pixel;
@@ -268,7 +286,11 @@ fn main() -> Result<()> {
     for x in 0..2 {
         p.tile(0, x, 0)?;
     }
-    for (k, name) in NAMES.iter().enumerate() {
+    for (k, name) in NAMES
+        .iter()
+        .enumerate()
+        .skip(if ratio_only() { 2 } else { 0 })
+    {
         ensure!(!p.index[k].is_empty(), "no measured pixels in {name}");
         let dir = p.out.join(name);
         let limits = p.range[k];

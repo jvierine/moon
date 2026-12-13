@@ -53,3 +53,23 @@ These are empirical transfers for the October observations. Their remaining erro
 
 
 `scripts/fast/download-psr.sh OUT_DIR` builds textures from the NASA Goddard fine and regional LOLA shadow products. Catalogue markers give site centres. `scripts/fast/global-shadow-search.sh OUT_DIR KERNEL_DIR CSPICE_LIB` runs the global solar-transit exclusion, searches actual solar positions over a nodal cycle, then tests unresolved lower-latitude terrain against the continuous solar-disk envelope. The input samples are the vertices of the native PDS grid. Target lists store lunar coordinates. Render the search with `plot-shadow-search` on polar equal-area axes. The official higher-resolution polar maps retain priority over the coarse global exclusion test.
+
+### FAST display revision 12
+
+Keep the original OC and SC pyramids. Generate a separate OC/SC pyramid with
+`FAST_RATIO_ONLY=1 fast-globe-tiles` and the same source and encoding arguments in
+a fresh destination. Rebuild the polar RGB texture with `fast-polar-texture`.
+On the native equal-area grid, average paired signed powers with the separable
+Hann interior [1, 2, 1] / 4. Require half the nominal weight, a measured centre
+and a signed sum exceeding half the weighted absolute sum in both channels.
+Retry failures using the seven interior taps of a nine-point Hann. Omit failures
+from the ratio. This is a cancellation check and does not measure thermal SNR.
+
+The default display subtracts a smooth approximation to the central rise in
+one-degree annular medians on the October 18 wide map. The central direction
+is the normalized sum of the two station unit vectors over the sector states.
+The OC and SC log-power terms are 11.8 and 5.8 dB times exp(−(angle/width)²),
+with widths 15 and 10.5 degrees and a cubic taper from 22 to 32 degrees.
+The unresolved central bin is excluded from the approximation. The checkbox
+restores the observed-incidence display. HDF5 and OC/SC retain the physical
+angular dependence.
