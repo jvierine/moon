@@ -614,7 +614,6 @@ fn run_batch(
                 continue;
             }
             let slice = |v: Vec<f64>| v[a..b].to_vec();
-            let volts: Vec<f32> = ds.read_slice::<f32, _, ndarray::Ix3>((a..b, .., ..))?.into_iter().collect();
             let utc = slice(read_vec(&h, "utc_s")?);
             let gate = slice(read_vec(&h, if absolute { "gate_delay_s" } else { "gate_start_s" })?);
             let fd = if h.link_exists("removed_doppler_hz") { slice(read_vec(&h, "removed_doppler_hz")?) } else { vec![0.; utc.len()] };
@@ -625,6 +624,15 @@ fn run_batch(
             } else {
                 utc
             };
+            // A short window often lies entirely outside this rank's slice of a shard.
+            let (lo, hi) = window();
+            if !utc.iter().any(|&t| (lo..hi).contains(&(t - epoch))) {
+                continue;
+            }
+            let volts: Vec<f32> = ds
+                .read_slice::<f32, _, ndarray::Ix3>((a..b, .., ..))?
+                .into_iter()
+                .collect();
             (utc, gate, fd, ns, volts)
         };
         for (i, &utc) in time.iter().enumerate() {
