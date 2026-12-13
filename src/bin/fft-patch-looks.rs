@@ -439,16 +439,16 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
         run_batch(root, world, o, chunk, single)?;
     }
     Ok(())
-    }
+}
 
-    fn run_batch(
-        root: &Path,
-        world: &mpi::topology::SimpleCommunicator,
-        o: &Options,
-        list: &[((f64, f64), String)],
-        single: bool,
-    ) -> Result<()> {
-        let t_start = std::time::Instant::now();
+fn run_batch(
+    root: &Path,
+    world: &mpi::topology::SimpleCommunicator,
+    o: &Options,
+    list: &[((f64, f64), String)],
+    single: bool,
+) -> Result<()> {
+    let t_start = std::time::Instant::now();
     let rank0 = world.rank() == 0;
     let epoch = exp().epoch;
     if let Some(w) = o.window {
