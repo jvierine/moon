@@ -389,3 +389,7 @@ required-features = ["plot"]
 [[bin]]
 name = "plot-fast-gain-check"
 required-features = ["plot"]
+
+[[bin]]
+name = "plot-fast-polarizations"
+required-features = ["plot"]
