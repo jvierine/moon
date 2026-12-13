@@ -372,3 +372,7 @@ required-features = ["plot"]
 [[bin]]
 name = "plot-fast-pds-anchor"
 required-features = ["plot"]
+
+[[bin]]
+name = "fast-anchor-map"
+required-features = ["plot"]

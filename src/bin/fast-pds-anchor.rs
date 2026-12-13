@@ -8,6 +8,9 @@ use lunar_sar::{
 #[allow(dead_code)]
 #[path = "patch_support/frame.rs"]
 mod frame;
+#[allow(dead_code)]
+#[path = "patch_support/scatter.rs"]
+mod scatter;
 use std::{collections::BTreeMap, fs, path::Path};
 
 struct Map {
@@ -85,8 +88,8 @@ fn median(a: &mut [f64]) -> f64 {
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     ensure!(
-        (6..=8).contains(&a.len()),
-        "usage: fast-pds-anchor FAST_MAP REFERENCE_IMG INC_IMG OUT_H5 oc|sc|cpr [MIN_INCIDENCE_DEG [FAST_STATES_H5]]"
+        (6..=8).contains(&a.len()) || a.len() == 10,
+        "usage: fast-pds-anchor FAST_MAP REFERENCE_IMG INC_IMG OUT_H5 oc|sc|cpr [MIN_INCIDENCE_DEG [FAST_STATES_H5 [FAST_LAW_H5 FAST_GAIN_H5]]]"
     );
     let h = hdf5::File::open(&a[1])?;
     let reference = Map::open(&a[2])?;
@@ -113,6 +116,19 @@ fn main() -> Result<()> {
             Ok(mul(sum, 36. / v.len() as f64))
         })
         .transpose()?;
+    let restore = if a.len() == 10 {
+        ensure!(!cpr, "the raw CPR reference retains its angular dependence");
+        let law = read_vec(&hdf5::File::open(&a[8])?, "parameters")?;
+        ensure!(law.len() == 90);
+        let gain = hdf5::File::open(&a[9])?;
+        let angles = read_vec(&gain, "law_residual_knots_deg")?;
+        let residual = read_vec(&gain, "law_residual_db")?;
+        ensure!(angles.len() >= 2 && angles.len() == residual.len());
+        let at_45 = scatter::law(45., &law);
+        Some((law, angles, residual, at_45))
+    } else {
+        None
+    };
     let x0 = read_vec(&h, "x0_km")?[0];
     let y0 = read_vec(&h, "y0_km")?[0];
     let pixel = read_vec(&h, "pixel_km")?[0];
@@ -157,7 +173,7 @@ fn main() -> Result<()> {
             std::array::from_fn(|i| (1. - r2 / 2.) * c[i] + g * (x * e[i] + y * n[i]));
         let lon = q[1].atan2(q[0]).to_degrees();
         let lat = q[2].asin().to_degrees();
-        let Some(ref_p) = reference.sample(lon, lat) else {
+        let Some(mut ref_p) = reference.sample(lon, lat) else {
             continue;
         };
         let Some(inc) = incidence.sample(lon, lat).map(f64::to_degrees) else {
@@ -166,6 +182,7 @@ fn main() -> Result<()> {
         if !(min_incidence..=70.0).contains(&inc) {
             continue;
         }
+        let mut power = f64::from(p);
         if let Some(view) = fast_view {
             let direction = sub(view, mul(q, 1737.4));
             let mu = direction
@@ -178,11 +195,27 @@ fn main() -> Result<()> {
             if (fast_inc - inc).abs() > 3. {
                 continue;
             }
+            if let Some((law, angles, residual, at_45)) = &restore {
+                let reference_law = if a[5] == "sc" {
+                    inc.to_radians().cos()
+                } else {
+                    10_f64.powf(
+                        (-1.4372 * inc + 0.02545 * inc.powi(2) - 0.000168 * inc.powi(3)) / 10.,
+                    )
+                };
+                ref_p *= reference_law;
+                let residual_db = lunar_sar::interp(
+                    angles,
+                    residual,
+                    fast_inc.clamp(angles[0], angles[angles.len() - 1]),
+                );
+                power *= scatter::law(fast_inc, law) / at_45 * 10_f64.powf(residual_db / 10.);
+            }
         }
         let t = tiles
             .entry(((x / 32.).floor() as i32, (y / 32.).floor() as i32))
             .or_default();
-        t[0] += f64::from(p);
+        t[0] += power;
         t[1] += ref_p;
         t[2] += inc;
         t[3] += 1.;
@@ -251,6 +284,9 @@ fn main() -> Result<()> {
         .write_raw(&raw)?;
     text(&out,"columns","east km, north km, FAST mean power or ratio of mean SC and OC powers, PDS mean sigma0 or mean CPR, PDS incidence degrees, count")?;
     text(&out,"reference","PDS ARCB/NRAO-L-RTLS/GBT-4/5-70CM-V1.0, Level 2. Comparisons are diagnostic; no transfer factor is applied.")?;
+    if restore.is_some() {
+        text(&out, "angular_convention", "Estimated observed-incidence values after restoring the PDS angular law and the FAST empirical law with its fitted residual. FAST angles from a mean spherical SPICE view.")?;
+    }
     if fast_view.is_some() {
         save_vec(&out, "max_incidence_mismatch_deg", &[3.])?;
     }
