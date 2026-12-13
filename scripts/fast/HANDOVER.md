@@ -17,7 +17,7 @@ Run from the repository root with Bash, HDF5, MPICH, Rust and shasum installed.
       --bin fast-polar-texture --bin fast-polar-relative --bin fast-globe-tiles
     export MOON_BIN=$PWD/target/release
 
-## Recreate the earlier south-pole figure from decoded echoes
+## Recreate the later o20d south-pole comparison from decoded echoes
 
 On the Beijing system FAST_ROOT is /pub/data_other/juha/fast. It contains
 dem and root-YYYYMMDD with sector-states.h5 and echoes/rank-NNN.h5.
@@ -47,7 +47,7 @@ The archived full.h5 is o20d/pole/full.h5 under FAST_ROOT. The 300 km
 square is centred 640 km south of the projection origin. Both channels
 have 1,440,000 valid samples. Median OC and SC powers are about 36984.9
 and 23193.8 in the original units. Check the texture against site.sha256.
-The browser shows ±15 dB relative to each median. This is a comparison of
+The offline comparison uses ±15 dB relative to each median. This is a comparison of
 focused power before gain transfer. The 20 overlapping 600 s looks are
 a separate experiment in processing and are not used here.
 
@@ -104,3 +104,41 @@ archive. Refit optical registration, control powers and reference transfers
 following README.md if replacing the historical inputs. The focused patches
 alone cannot regenerate those external fits. The verified replay starts at
 the registered checkpoint. A new raw reduction needs independent validation.
+
+## Recover the detail shown on the globe
+
+After replay.sh, keep the same environment and supply the seven additional
+HDF5 files listed in native-inputs.sha256 under FAST_AUX. Copy the archived
+map20d/mosaic-250m.h5 as map20d.h5. This earlier 6,400 s southern reduction
+is an external checkpoint. The compact phase record alone cannot recreate
+it. The later o20d comparison above uses a different delay and patch grid.
+
+For the six October 18 fields use the archived fields17 files. To rebuild
+from the corrected o18d patches instead, set FAST_ROOT to the shared tree
+containing o18d and FAST_WORK to a fresh absolute directory. Run
+
+    mkdir "$FAST_WORK"
+    sbatch --wait --array=0-5%3 scripts/fast/fields.slurm
+
+Copy the six p1-*.h5 outputs into FAST_AUX/fields17. HDF5 container bytes
+may differ on regeneration. Investigate mismatches before updating hashes.
+Use the archived checkpoints for an exact replay.
+
+    cargo build --release --bin fast-focus-ties --bin fast-polar-native --bin fast-polar-texture
+    bash scripts/fast/native.sh
+    bash viewer/globe/build.sh "$FAST_OUT/viewer"
+
+Serve the viewer with the existing globe assets and FAST_OUT/site/native16
+alongside index.html. The script checks 243 binary textures. Field IDs 64–69
+are the six 500 m fields. IDs 70–80 follow the sorted 250 m site filenames.
+Tiles 0–63 cover the southern mosaic. The viewer reads equal-area samples
+directly for both display and cursor values. Verify the grid in Chrome at
+?layer=fast-oc&site=Plato+region and ?layer=fast-oc&site=Plato.
+
+The early southern mosaic was shifted 1 km east and 0.25 km south relative
+to its original grid using 395 matches to the later reduction. Median and
+90th percentile residual distances were 0.25 and 0.79 km. Later data fill
+missing coverage. The noise controls and gain transfer are inherited from
+the later processing. Check faint returns independently. Agreement between
+reductions measures relative registration. Grid spacing alone cannot
+establish resolving power or absolute position accuracy.
