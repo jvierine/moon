@@ -17,6 +17,8 @@ mod noise;
 #[path = "fast_support/tx.rs"]
 mod tx;
 
+#[path = "fast_support/common_aperture.rs"]
+mod common_aperture;
 #[allow(dead_code)]
 #[path = "fast_support/fold.rs"]
 mod fold;
@@ -130,6 +132,7 @@ fn main() -> Result<()> {
         .get(12)
         .map(|p| -> Result<_> { dwell::Transfer::load(&hdf5::File::open(p)?) })
         .transpose()?;
+    let mut comparison = common_aperture::Comparison::default();
     let mut training = dwell::Training::new();
     let mut sums = vec![Sum::default(); N * N];
     let mut dwells = Vec::new();
@@ -199,12 +202,11 @@ fn main() -> Result<()> {
                     * scale[ch]
             });
             if let Some(k) = cell(x, y) {
-                let (factors, support) = join(
-                    factors,
-                    dwell::taper(edges[i]),
-                    supplement.remove(&k),
-                    scale.map(|g| g * law),
-                );
+                let extra = supplement.remove(&k);
+                let edge = dwell::taper(edges[i]);
+                let gain = scale.map(|g| g * law);
+                comparison.add(d, k, factors, extra, gain, edge);
+                let (factors, support) = join(factors, edge, extra, gain);
                 let w = w * support * floor.as_ref().map_or(1., |f| f.fold_weight(p));
                 training.add(d, k, factors, w);
                 sums[k].add(
@@ -403,12 +405,10 @@ fn main() -> Result<()> {
         });
         let power = [oc as f64 * g[0], sc as f64 * g[1]];
         if let Some(k) = cell(x, y) {
-            let (power, support) = join(
-                power,
-                dwell::taper(south_edges[i]),
-                supplement.remove(&k),
-                g,
-            );
+            let extra = supplement.remove(&k);
+            let edge = dwell::taper(south_edges[i]);
+            comparison.add(12, k, power, extra, g, edge);
+            let (power, support) = join(power, edge, extra, g);
             let w = (-0.5 * (rad / 280.).powi(2)).exp() * 4. * support;
             training.add(12, k, power, w);
             sums[k].add(
@@ -475,6 +475,7 @@ fn main() -> Result<()> {
         counts[0], counts[1], counts[2], counts[3]
     );
     let h = hdf5::File::create_excl(&a[7])?;
+    comparison.save(&h)?;
     if transfer.is_none() {
         let (f, t) = training.fit();
         f.save(&h, &t)?;
