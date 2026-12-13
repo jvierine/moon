@@ -1,5 +1,5 @@
 //! Compare FAST power with a 70 cm Arecibo–GBT Level 2 reference quadrangle.
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use lunar_sar::{
     read_vec, save_vec,
     spice::{add, mul, norm, sub},
@@ -11,74 +11,9 @@ mod frame;
 #[allow(dead_code)]
 #[path = "patch_support/scatter.rs"]
 mod scatter;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::collections::BTreeMap;
 
-struct Map {
-    pixels: Vec<u8>,
-    width: usize,
-    height: usize,
-    scale: f64,
-    sample: f64,
-    line: f64,
-    longitude: f64,
-}
-
-impl Map {
-    fn open(path: &str) -> Result<Self> {
-        let label = fs::read_to_string(Path::new(path).with_extension("lbl"))?;
-        let values: BTreeMap<_, _> = label
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(k, v)| (k.trim(), v.split_whitespace().next().unwrap_or("")))
-            .collect();
-        let find = |key| {
-            values
-                .get(key)
-                .copied()
-                .with_context(|| format!("missing PDS key {key}"))
-        };
-        let num = |key| -> Result<f64> { Ok(find(key)?.parse()?) };
-        ensure!(find("MAP_PROJECTION_TYPE")? == "SINUSOIDAL");
-        ensure!(find("SAMPLE_TYPE")? == "IEEE_REAL" && find("SAMPLE_BITS")? == "32");
-        ensure!(num("CENTER_LATITUDE")? == 0. && num("MAP_PROJECTION_ROTATION")? == 0.);
-        let width = find("LINE_SAMPLES")?.parse::<usize>()?;
-        let height = find("LINES")?.parse::<usize>()?;
-        let pixels = fs::read(path)?;
-        ensure!(width > 3 && height > 3 && pixels.len() == 4 * width * height);
-        Ok(Self {
-            pixels,
-            width,
-            height,
-            scale: num("A_AXIS_RADIUS")? * (std::f64::consts::PI / 180.)
-                / (num("MAP_SCALE")? / 1000.),
-            sample: num("SAMPLE_PROJECTION_OFFSET")?,
-            line: num("LINE_PROJECTION_OFFSET")?,
-            longitude: num("CENTER_LONGITUDE")?,
-        })
-    }
-
-    fn sample(&self, lon: f64, lat: f64) -> Option<f64> {
-        let dl = (lon - self.longitude + 180.).rem_euclid(360.) - 180.;
-        let x = (self.sample + dl * self.scale * lat.to_radians().cos() - 0.5).round();
-        let y = (self.line - lat * self.scale - 0.5).round();
-        if x < 1. || y < 1. || x >= (self.width - 1) as f64 || y >= (self.height - 1) as f64 {
-            return None;
-        }
-        let mut sum = 0.;
-        for j in y as usize - 1..=y as usize + 1 {
-            for i in x as usize - 1..=x as usize + 1 {
-                let k = 4 * (j * self.width + i);
-                let v = f32::from_be_bytes(self.pixels[k..k + 4].try_into().unwrap());
-                // The archive uses zero and 1e-19 for blanks.
-                if !v.is_finite() || v <= 0. || v == 1e-19_f32 {
-                    return None;
-                }
-                sum += f64::from(v);
-            }
-        }
-        Some(sum / 9.)
-    }
-}
+use lunar_sar::pds70::Map;
 
 fn median(a: &mut [f64]) -> f64 {
     let n = a.len() / 2;
@@ -96,6 +31,7 @@ fn main() -> Result<()> {
     let incidence = Map::open(&a[3])?;
     let min_incidence = a.get(6).map_or(Ok(25.0), |arg| arg.parse::<f64>())?;
     ensure!((0.0..70.0).contains(&min_incidence));
+    let max_incidence = if incidence.polar { 87. } else { 70. };
     let cpr = a[5] == "cpr";
     ensure!(matches!(a[5].as_str(), "oc" | "sc" | "cpr"));
     let fast_view = a
@@ -120,9 +56,17 @@ fn main() -> Result<()> {
         ensure!(!cpr, "the raw CPR reference retains its angular dependence");
         let law = read_vec(&hdf5::File::open(&a[8])?, "parameters")?;
         ensure!(law.len() == 90);
-        let gain = hdf5::File::open(&a[9])?;
-        let angles = read_vec(&gain, "law_residual_knots_deg")?;
-        let residual = read_vec(&gain, "law_residual_db")?;
+        let residual_table = (a[9] != "-").then(|| hdf5::File::open(&a[9])).transpose()?;
+        let angles = residual_table
+            .as_ref()
+            .map(|g| read_vec(g, "law_residual_knots_deg"))
+            .transpose()?
+            .unwrap_or_else(|| vec![0., 90.]);
+        let residual = residual_table
+            .as_ref()
+            .map(|g| read_vec(g, "law_residual_db"))
+            .transpose()?
+            .unwrap_or_else(|| vec![0., 0.]);
         ensure!(angles.len() >= 2 && angles.len() == residual.len());
         let at_45 = scatter::law(45., &law);
         Some((law, angles, residual, at_45))
@@ -176,10 +120,14 @@ fn main() -> Result<()> {
         let Some(mut ref_p) = reference.sample(lon, lat) else {
             continue;
         };
-        let Some(inc) = incidence.sample(lon, lat).map(f64::to_degrees) else {
+        let Some(inc) =
+            incidence
+                .sample(lon, lat)
+                .map(|v| if incidence.degrees { v } else { v.to_degrees() })
+        else {
             continue;
         };
-        if !(min_incidence..=70.0).contains(&inc) {
+        if !(min_incidence..=max_incidence).contains(&inc) {
             continue;
         }
         let mut power = f64::from(p);
@@ -290,7 +238,11 @@ fn main() -> Result<()> {
     if fast_view.is_some() {
         save_vec(&out, "max_incidence_mismatch_deg", &[3.])?;
     }
-    save_vec(&out, "incidence_bounds_deg", &[min_incidence, 70.])?;
+    save_vec(
+        &out,
+        "incidence_bounds_deg",
+        &[min_incidence, max_incidence],
+    )?;
     save_vec(&out, "ratio_db_summary", &[centre, mad, corr])?;
     Ok(())
 }

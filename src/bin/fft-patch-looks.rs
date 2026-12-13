@@ -666,7 +666,7 @@ fn run_batch(
                 let delay0 = if absolute { tau0 } else { tau0.rem_euclid(ipp()) };
                 // Instrumental group-delay bias moves the echo in fast time but not the carrier phase.
                 let n0 = (delay0 + o.delay_bias - gate[i]) * fs();
-                let start = n0.round() as i64 - (nw / 2) as i64;
+                let start = lunar_sar::fast_time::window_start(n0, nw);
                 let w = &mut win[..nw];
                 if simulate {
                     // Band-limited unit echo at the scatterer's exact delay and carrier phase.
@@ -706,12 +706,12 @@ fn run_batch(
                     let grid = p.grids[look].get_or_insert_with(|| nufft::Grid::new(lk.nx, lk.ny, lk.dx, lk.dy));
                     let scale = hw * amp0 / nw as f64;
                     for (k, z) in w.iter().enumerate() {
-                        let f = if k < nw / 2 { k as f64 } else { k as f64 - nw as f64 } * fs() / nw as f64;
+                        let f = lunar_sar::fast_time::baseband_hz(k, nw, fs());
                         let s = std::f64::consts::TAU * (fc() + fd[i] + f);
                         let (kx, ky) = (s * gx - lk.k0, s * gy);
                         // Centre the window on the reference delay, apply the RF Jacobian, remove the
                         // reference carrier phase and move the image origin to the grid centre.
-                        let phase = phi0 - std::f64::consts::TAU * f * shift + kx * lk.xc + ky * lk.yc;
+                        let phase = phi0 + lunar_sar::fast_time::reference_phase(f, shift) + kx * lk.xc + ky * lk.yc;
                         grid.add(kx, ky, *z * C::from_polar(scale * (1. + (f + fd[i]) / fc()), phase));
                     }
                 }

@@ -39,6 +39,14 @@ fn main() -> Result<()> {
     // Equal-area HEALPix RING input (healpix_nside present): every tile pixel takes the value of
     // the HEALPix pixel containing its centre (display only; the tiles are the viewer's format).
     let nside: Option<u64> = read_vec(&h, "healpix_nside").ok().map(|v| v[0] as u64);
+    // Sample an equal-area cropped mosaic directly into display tiles.
+    let laea = if h.link_exists("x0_km") && h.link_exists("y0_km") {
+        let origin = read_vec(&h, "centre_lon_lat_deg")?;
+        let (l, b) = (origin[0].to_radians(), origin[1].to_radians());
+        let spacing = read_vec(&h, "pixel_km")?[0];
+        ensure!(spacing.is_finite() && spacing > 0.);
+        Some((l, b.sin(), b.cos(), spacing, read_vec(&h, "x0_km")?[0], read_vec(&h, "y0_km")?[0]))
+    } else { None };
     let ppd = read_vec(&h, "pixels_per_degree").map(|v| v[0]).unwrap_or(1.);
     let mut fin: Vec<f32> = map.iter().copied().filter(|v| v.is_finite()).collect();
     ensure!(!fin.is_empty(), "empty mosaic");
@@ -52,11 +60,25 @@ fn main() -> Result<()> {
     for j in 0..hgt {
         let lat = 90. - (j as f64 + 0.5) * step;
         let iy = ((90. - lat) * ppd).floor() as usize;
-        if nside.is_none() && iy >= ny {
+        if laea.is_none() && nside.is_none() && iy >= ny {
             continue;
         }
         for i in 0..w {
             let lon = -180. + (i as f64 + 0.5) * step;
+            if let Some((l0, sb, cb, spacing, x0, y0)) = laea {
+                let (s, c) = lat.to_radians().sin_cos();
+                let (sd, cd) = (lon.to_radians() - l0).sin_cos();
+                let dot = sb * s + cb * c * cd;
+                if dot < 0. { continue; }
+                let k = 1737.4 * (2. / (1. + dot)).sqrt();
+                let x = ((k * c * sd - x0) / spacing).floor();
+                let y = ((k * (cb * s - sb * c * cd) - y0) / spacing).floor();
+                if x >= 0. && x < nx as f64 && y >= 0. && y < ny as f64 {
+                    let v = map[y as usize * nx + x as usize];
+                    if v.is_finite() { level[j * w + i] = (v as f64 - median) as f32; }
+                }
+                continue;
+            }
             if let Some(ns) = nside {
                 let v = map[lunar_sar::healpix::ang2pix(ns, lat.to_radians().sin(), lon.to_radians()) as usize];
                 if v.is_finite() {
