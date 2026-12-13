@@ -200,7 +200,7 @@ try {
     const fast = Object.hasOwn(fastNotes, g.layer_base().replace(/-v2$/, ''));
     document.getElementById('map-title').textContent = fast ? 'The Moon at 430 MHz' : 'The Moon at 440 MHz';
     document.getElementById('observation').textContent = fast
-      ? 'SYISR transmit, FAST receive. October 2022. Eleven 100 km footprints have a local 70 cm Arecibo–GBT calibration. The absolute reference uncertainty is up to 3 dB. Sampling is 250 m. Positional accuracy varies within each footprint.'
+      ? 'SYISR transmit, FAST receive. October 2022. Eleven 100 km footprints have a local 70 cm Arecibo–GBT calibration. The reference quotes up to 3 dB absolute uncertainty. Regional scale differences can be larger. The grid spacing is 250 m. Position and resolution vary across each footprint.'
       : originalObservation;
     document.getElementById('fast-places').hidden = !fast;
     if (fast && !visitedFast) {
