@@ -1,4 +1,4 @@
-//! Tie the large-scale mosaic to locally calibrated footprints on measured overlap.
+//! Tie the local footprints to the large-scale mosaic on measured overlap.
 //! Keep half the 20 km blocks out of each fit and record their transfer errors.
 use super::surface::*;
 use anyhow::{ensure, Result};
@@ -6,8 +6,6 @@ use lunar_sar::read_vec;
 use std::{collections::BTreeMap, path::Path};
 pub(super) fn apply(dir: &Path) -> Result<()> {
     let wide = Raster::open(&dir.join("wide.h5"), ["oc_sigma0", "sc_sigma0"])?;
-    let mut weights = vec![0f32; wide.p[0].len()];
-    let mut correction = [vec![0f32; weights.len()], vec![0f32; weights.len()]];
     let mut records = Vec::<[f64; 9]>::new();
     let mut files = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     files.sort_by_key(|p| p.file_name());
@@ -16,7 +14,7 @@ pub(super) fn apply(dir: &Path) -> Result<()> {
         if path.file_name().unwrap() == "wide.h5" {
             continue;
         }
-        let h = hdf5::File::open(&path)?;
+        let h = hdf5::File::open_rw(&path)?;
         let ll = read_vec(&h, "centre_lon_lat_deg")?;
         let ctr = direction(ll[0], ll[1]);
         let east = direction(ll[0] + 90., 0.);
@@ -69,45 +67,20 @@ pub(super) fn apply(dir: &Path) -> Result<()> {
                 u8::from(training(i, j)) as f64,
                 r[0],
                 r[1],
-                correction_db[0],
-                correction_db[1],
+                -correction_db[0],
+                -correction_db[1],
             ]);
         }
-        let (u, v) = xy(ctr);
-        let x0 = ((u - wide.x - 350.).floor().max(0.)) as usize;
-        let y0 = ((v - wide.y - 350.).floor().max(0.)) as usize;
-        let width = wide.w;
-        let height = wide.p[0].len() / width;
-        for j in y0..(y0 + 701).min(height) {
-            for i in x0..(x0 + 701).min(width) {
-                let k = j * width + i;
-                let (x, y) = wide.coords(k);
-                let p = pos(x, y);
-                let d = dot(p, ctr);
-                if d <= 0.98 {
-                    continue;
-                }
-                let a = (2. / (1. + d)).sqrt() * R;
-                let beyond = (a * dot(east, p)).abs().max((a * dot(north, p)).abs()) - 50.;
-                let t = (1. - beyond.max(0.) / 95.).clamp(0., 1.);
-                let w = (t * t * (3. - 2. * t)) as f32;
-                weights[k] += w;
-                for ch in 0..2 {
-                    correction[ch][k] += w * correction_db[ch] as f32
-                }
-            }
+        // A patch boundary cannot change the estimated gain of the wide map.
+        // Apply one scale per channel to this entire independent aperture.
+        for (ch, key) in ["oc_sigma0", "sc_sigma0"].into_iter().enumerate() {
+            let factor = 10f32.powf(-correction_db[ch] as f32 / 10.);
+            let values: Vec<_> = m.p[ch].iter().map(|v| v * factor).collect();
+            h.dataset(key)?.write_raw(&values)?;
         }
+        lunar_sar::save_vec(&h, "patch_to_wide_oc_sc_db", &correction_db.map(|x| -x))?;
     }
     let out = hdf5::File::open_rw(dir.join("wide.h5"))?;
-    for (ch, name) in ["oc_sigma0", "sc_sigma0"].iter().enumerate() {
-        let mut values = wide.p[ch].clone();
-        for (k, v) in values.iter_mut().enumerate() {
-            if weights[k] > 0. {
-                *v *= 10f32.powf(correction[ch][k] / weights[k].max(1.) / 10.);
-            }
-        }
-        out.dataset(name)?.write_raw(&values)?
-    }
     out.new_dataset::<f64>()
         .shape((records.len(), 9))
         .create("local_transfer_lon_lat_block_xy_train_measured_oc_sc_applied_oc_sc_db")?

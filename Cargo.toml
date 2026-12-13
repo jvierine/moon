@@ -401,6 +401,10 @@ required-features = ["plot"]
 name = "fast-delay-profile"
 required-features = ["plot"]
 [[bin]]
+name = "fast-boundary"
+required-features = ["plot"]
+
+[[bin]]
 name = "fast-specular-closure"
 required-features = ["plot"]
 

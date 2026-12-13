@@ -25,6 +25,31 @@ Use the two finite-bandwidth gap rounds and independent off-echo controls when b
 3. Apply `fast-common-scale` to the wide product and the native footprints. Use `fast-patch-overlap` before adding the large polar HDF5 product to the output folder. `fast-polar-native` transfers the October 20 aperture to the common scale and `fast-polar-texture` exports its 300 km polar detail. `fast-globe-tiles` exports the wide, polar and locally focused estimates together. The native polar crop and its parent tiles must use the same encoding ranges and release version.
 4. `fast-cell-area` compares the differential surface Jacobian with a finite delay–Doppler bin over a sphere, using both station ranges and the recorded dwell times. `fast-specular-closure` compares the first native delay gates with the forward-projected map. `fast-independent-reference` accepts additional Level 2 quadrangles excluded from calibration. These independent checks quantify residual error in the common absolute scale, the opposite-branch ambiguity and the low-incidence power. The data product retains signed values for both channels.
 
+### October 2022 gain transfer for the globe
+
+Run the two stages in separate, empty output directories. Use the same input wide mosaic in both runs.
+
+```sh
+fast-common-scale WIDE NATIVE_DIR DWELL_COMPARISONS SOUTH_COMPARISONS MODEL BASELINE DATA_ROOT
+# Run fast-specular-closure with BASELINE/wide.h5 to produce BASELINE_CLOSURE.
+fast-common-scale WIDE NATIVE_DIR DWELL_COMPARISONS SOUTH_COMPARISONS MODEL RELEASE DATA_ROOT BASELINE_CLOSURE
+fast-boundary WIDE OLD_RELEASE/wide.h5 RELEASE/wide.h5 CUT.png
+```
+
+The model uses 5,915 almost complete 32 km blocks. Fit OC and SC offsets jointly with a robust weight on their combined residual. Each channel has seven coefficients. The inputs are incidence, position relative to the mean October 18 Doppler fold and the sum of the 12 nominal receiver weights. The fold predictor uses the smoothed absolute projection on the fold normal divided by the sine of incidence. The observed archive footprint determines which blocks enter the regression. Its boundary has no role in evaluation. The gain grid has 8 km spacing. Interpolate the gain in dB and multiply signed powers by the corresponding linear factors.
+
+Inside 20 degrees the reference data do not constrain azimuthal variations. Use the azimuthal mean log gain at 28 degrees and transition smoothly to the full model by 36 degrees. The second run fits one additional amplitude per channel to first-pass range-profile residuals from 3 to 17 degrees. Its shape is the square of the positive part of 1 − (angle / 18°)². Keep the second pass out of this fit. The innermost gate is excluded. The 11 local maps each receive a constant per-channel transfer estimated on half the overlapping 20 km blocks. Their boundaries no longer change wide-map values. The last two columns of the local transfer table are corrections added to the local map in dB.
+
+Across a western cut at x = −996 km, the OC change between northings 184 and 312 km fell from 7.05 to 0.31 dB. The comparison uses the same 32 × 16 km signed-power means. This checks continuity only. Median absolute residuals on 96 km blocks held out from the last fit increased from 0.33/0.43 dB to 0.71/0.92 dB for OC/SC. The previous local estimator could borrow nearby reference values. On two whole quadrangles excluded from fitting, the median FAST minus archive differences improved in both channels.
+
+| Region | Previous OC (dB) | Revised OC (dB) | Previous SC (dB) | Revised SC (dB) |
+| --- | ---: | ---: | ---: | ---: |
+| Curie | −3.01 | −1.55 | −3.46 | −2.85 |
+| Orientale | −2.84 | −1.88 | −1.37 | −1.03 |
+
+These are empirical transfers for the October observations. Their remaining errors include angular response, reference-map differences and unresolved opposite-branch power. The fit cannot determine transmitter power and receiver gain separately.
+
 ### Permanent shadow
+
 
 `scripts/fast/download-psr.sh OUT_DIR` builds textures from the NASA Goddard fine and regional LOLA shadow products. Catalogue markers give site centres. `scripts/fast/global-shadow-search.sh OUT_DIR KERNEL_DIR CSPICE_LIB` runs the global solar-transit exclusion, searches actual solar positions over a nodal cycle, then tests unresolved lower-latitude terrain against the continuous solar-disk envelope. The input samples are the vertices of the native PDS grid. Target lists store lunar coordinates. Render the search with `plot-shadow-search` on polar equal-area axes. The official higher-resolution polar maps retain priority over the coarse global exclusion test.

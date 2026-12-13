@@ -22,51 +22,13 @@ struct Ref {
 fn fold(x: i32, y: i32) -> i32 {
     (7 * x.div_euclid(3) + 13 * y.div_euclid(3)).rem_euclid(5)
 }
-fn field(data: &BTreeMap<Tile, Ref>, x: f64, y: f64, excluded: Option<i32>) -> [f64; 2] {
-    // A 64 km Gaussian averages local gain residuals over independent radar structures.
-    let mut weight = 0.;
-    let mut total = [0.; 2];
-    let mut local = Vec::new();
-    let (a, b) = ((x / 32.).floor() as i32, (y / 32.).floor() as i32);
-    for j in b - 6..=b + 6 {
-        for i in a - 6..=a + 6 {
-            if excluded == Some(fold(i, j)) {
-                continue;
-            }
-            let Some(r) = data.get(&(i, j)) else { continue };
-            let r2 = ((i as f64 + 0.5) * 32. - x).powi(2) + ((j as f64 + 0.5) * 32. - y).powi(2);
-            if r2 > 192f64.powi(2) {
-                continue;
-            }
-            let w = (-0.5 * r2 / 64f64.powi(2)).exp();
-            weight += w;
-            for k in 0..2 {
-                total[k] += w * r.db[k]
-            }
-            local.push((w, r.db));
-        }
-    }
-    if weight == 0. {
-        return [0.; 2];
-    }
-    let mut mean = total.map(|v| v / weight);
-    for ch in 0..2 {
-        let mut a = 0.;
-        let mut b = 0.;
-        for &(w, r) in &local {
-            let h = w * (1.5 / (r[ch] - mean[ch]).abs().max(1.5));
-            a += h * r[ch];
-            b += h;
-        }
-        mean[ch] = a / (b + 0.5);
-    }
-    mean
-}
+#[path = "fast_support/response.rs"]
+mod response;
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     ensure!(
-        a.len() == 7,
-        "fast-common-scale WIDE NATIVE_DIR DWELL_COMPARISONS SOUTH_COMPARISONS MODEL NEW_OUT_DIR"
+        (8..=9).contains(&a.len()),
+        "fast-common-scale WIDE NATIVE_DIR DWELL_COMPARISONS SOUTH_COMPARISONS MODEL NEW_OUT_DIR DATA_ROOT [BASELINE_CLOSURE]"
     );
     let dst = Path::new(&a[6]);
     fs::create_dir(dst)?;
@@ -78,6 +40,7 @@ fn main() -> Result<()> {
     let mut offsets: BTreeMap<_, _> = names.as_str().split_whitespace().zip(db).collect();
     offsets.insert("spole", 0.);
     let wide = Raster::open(Path::new(&a[1]), ["oc_sigma0", "sc_sigma0"])?;
+    ensure!(wide.dx == 1., "wide product must have 1 km sampling");
     let mut refs = BTreeMap::<Tile, Ref>::new();
     for (&region, &offset) in &offsets {
         let mut channel: [BTreeMap<Tile, (f64, f64)>; 2] = Default::default();
@@ -149,10 +112,27 @@ fn main() -> Result<()> {
         }
     }
     ensure!(refs.len() > 100);
+    let geometry = response::Geometry::load(&h, Path::new(&a[7]))?;
+    let fit = |held: Option<i32>| {
+        let mut samples = Vec::new();
+        for (&(i, j), r) in &refs {
+            if held == Some(fold(i, j)) {
+                continue;
+            }
+            samples.push((
+                geometry.terms(i as f64 * 32. + 16., j as f64 * 32. + 16.),
+                r.db,
+            ));
+        }
+        response::fit(&samples)
+    };
+    let coeff = fit(None)?;
+    println!("Fitted coefficients {coeff:?}");
+    let validation_fits = (0..5).map(|k| fit(Some(k))).collect::<Result<Vec<_>>>()?;
     let mut validation = Vec::new();
     for (&(i, j), r) in &refs {
         let (x, y) = ((i as f64 + 0.5) * 32., (j as f64 + 0.5) * 32.);
-        let d = field(&refs, x, y, Some(fold(i, j)));
+        let d = response::predict(&validation_fits[fold(i, j) as usize], geometry.terms(x, y));
         validation.push([x, y, r.db[0], r.db[1], d[0], d[1]]);
     }
     for ch in 0..2 {
@@ -161,24 +141,32 @@ fn main() -> Result<()> {
             .iter()
             .map(|r| (r[2 + ch] - r[4 + ch]).abs())
             .collect();
-        println!("channel {ch} independent 96 km holdout median absolute residual, {:.2} -> {:.2} dB ({} tiles)",median(&mut pre),median(&mut post),refs.len());
+        println!("channel {ch} 96 km block holdout median absolute residual, {:.2} -> {:.2} dB ({} tiles)",median(&mut pre),median(&mut post),refs.len());
     }
     // Evaluate the smooth field on an 8 km lattice, then interpolate the multiplicative gain in dB.
     let n = wide.w;
     let height = wide.p[0].len() / n;
     let nx = n.div_ceil(8) + 1;
     let ny = height.div_ceil(8) + 1;
+    let core = if let Some(f) = a.get(8) {
+        response::core_fit(Path::new(f))?
+    } else {
+        [0.; 2]
+    };
+    println!("Native profile correction at centre, OC and SC {core:?} dB");
     let mut grid = vec![[0.; 2]; nx * ny];
     for j in 0..ny {
         for i in 0..nx {
-            grid[j * nx + i] = field(
-                &refs,
-                wide.x + (8 * i) as f64,
-                wide.y + (8 * j) as f64,
-                None,
-            );
+            let (x, y) = (wide.x + (8 * i) as f64, wide.y + (8 * j) as f64);
+            let gain = response::predict(&coeff, geometry.terms(x, y));
+            let w = response::core_weight(geometry.angle(x, y));
+            grid[j * nx + i] = std::array::from_fn(|ch| gain[ch] + w * core[ch]);
         }
     }
+    ensure!(
+        grid.iter().flatten().all(|db| db.is_finite()),
+        "nonfinite residual gain"
+    );
     let path = dst.join("wide.h5");
     fs::copy(&a[1], &path)?;
     let out = hdf5::File::open_rw(&path)?;
@@ -194,7 +182,12 @@ fn main() -> Result<()> {
             let (u, v) = (x.fract(), y.fract());
             let db = (1. - v) * ((1. - u) * grid[j * nx + i][ch] + u * grid[j * nx + i + 1][ch])
                 + v * ((1. - u) * grid[(j + 1) * nx + i][ch] + u * grid[(j + 1) * nx + i + 1][ch]);
+            let previous = *p;
             *p *= 10f64.powf(db / 10.) as f32;
+            ensure!(
+                p.is_finite() && (*p == 0.) == (previous == 0.),
+                "gain overflow or underflow"
+            );
         }
         out.dataset(key)?.write_raw(&values)?
     }
@@ -213,7 +206,9 @@ fn main() -> Result<()> {
             .write_raw(&grid.iter().map(|r| r[ch] as f32).collect::<Vec<_>>())?
     }
     save_vec(&out, "spatial_gain_step_km", &[8.])?;
-    text(&out,"regional_scale","Common 70 cm reference offsets applied before estimating the wide-field residual from finite, incidence-matched 32 km area means. Robust Gaussian smoothing with 64 km standard deviation. No correction beyond measured overlap support. South-pole reference retains its native scale.")?;
+    save_vec(&out, "geometry_response_coefficients_db", &coeff.concat())?;
+    save_vec(&out, "central_profile_oc_sc_db", &core)?;
+    text(&out,"regional_scale","Common 70 cm reference scale from area means. Robust global fit in observing coordinates. Coefficients per polarization: intercept, cosine of incidence, its square, smoothed unsigned projection on mean fold normal divided by sine of incidence, its square, signed projection, and negative log of summed receive weights divided by four. Mean of the 28 degree annulus below 20 degrees, cubic transition to 36 degrees. Added central_profile_oc_sc_db times max(0,1-(angle/18 deg)^2)^2 from first-pass gate residuals when supplied.")?;
     for p in fs::read_dir(&a[2])? {
         let p = p?.path();
         if p.extension().and_then(|v| v.to_str()) != Some("h5") {
@@ -237,7 +232,7 @@ fn main() -> Result<()> {
             ds.write_raw(&values)?
         }
         save_vec(&h, "regional_reference_offset_db", &[*db])?;
-        text(&h,"regional_scale","Both linear polarization channels use the common regional archive adjustment in regional_reference_offset_db, added after the local scale_and_validation_db fit.")?;
+        text(&h,"regional_scale","Both linear polarization channels use the common regional archive adjustment in regional_reference_offset_db, added after the local scale_and_validation_db fit. Then apply patch_to_wide_oc_sc_db measured on common terrain.")?;
     }
     drop(out);
     tie::apply(dst)?;
