@@ -164,7 +164,32 @@ fn accumulate(dir: &Path, g: &Grid, half: f64, px: f64, n: usize, gain: Option<&
 }
 
 /// Permanent-shadow overlay: cell-centre coordinates on the rendered map and the solar margin (deg).
-type Overlay = (Vec<f64>, Vec<f64>, Vec<f64>);
+/// Permanent-shadow overlay: either a psr-map grid (x, y, sun margin) drawn as a contour, or precomputed
+/// outlines with hachure ticks pointing into the shadow (psr_overlay.py; NaN rows separate polylines).
+type Overlay = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<[f64; 2]>, Vec<[f64; 2]>);
+
+fn push_psr(panel: &mut rustplotlib::Panel, o: &Overlay, fig: &mut rustplotlib::Figure, binary: bool) -> Result<()> {
+    use rustplotlib::*;
+    let (x, y, m, outline, ticks) = o;
+    if !outline.is_empty() {
+        // Dark casing under a bright line keeps the outline legible on both dark and bright terrain.
+        for (pts, w) in [(outline, 0.55), (ticks, 0.45)] {
+            let mut casing = Line::new(pts.clone(), "#000000");
+            casing.width_pt = w + 0.6;
+            panel.push(Layer::Line(casing));
+            let mut l = Line::new(pts.clone(), "#ffd23f");
+            l.width_pt = w;
+            panel.push(Layer::Line(l));
+        }
+        return Ok(());
+    }
+    let ps = fig.scale(Scale::new([-1., 1.], Normalization::Linear, if binary { lunar_sar::power_colormap() } else { ColorMap::plasma() })?);
+    let v: Vec<f64> = if binary { m.iter().map(|v| if *v < 0. { 1. } else { 0. }).collect() } else { m.clone() };
+    let mut c = Contour::new(x.clone(), y.clone(), v, vec![if binary { 0.5 } else { 0. }, 1000.], ps, false)?;
+    c.width_pt = 0.6;
+    panel.push(Layer::Contour(c));
+    Ok(())
+}
 /// Per-patch multiplier table (dB, keyed "<dwell>-<index>") and the dwell prefix for bare patch names.
 type Gain = (std::collections::HashMap<String, f64>, String);
 fn read_gain(path: &str, prefix: &str) -> Result<Gain> {
@@ -194,12 +219,9 @@ fn render(out: &str, map: &[f64], n: usize, half: f64, label: &str, db: bool, ra
     let ax = Axes::new([e[0], e[n]], [e[0], e[n]], "East (km)", "North (km)");
     let mut panel = Panel::new(Rect::new(14., 4., w, w), ax);
     panel.push(Layer::Pcolormesh(Field::new(e.clone(), e, data, sc)?));
-    if let Some((x, y, m)) = psr {
+    if let Some(o) = psr {
         // Outline of permanent solar shadow (upper solar limb never above the terrain horizon).
-        let ps = fig.scale(Scale::new([-1., 1.], Normalization::Linear, ColorMap::plasma())?);
-        let mut c = Contour::new(x.clone(), y.clone(), m.clone(), vec![0., 1000.], ps, false)?;
-        c.width_pt = 0.6;
-        panel.push(Layer::Contour(c));
+        push_psr(&mut panel, o, &mut fig, false)?;
     }
     fig.panels.push(panel);
     let span = hi - lo;
@@ -314,11 +336,8 @@ fn render_false(out: &str, oc: &[f64], sc: &[f64], n: usize, half: f64, k: usize
     let ax = Axes::new([-half, half], [-half, half], "East (km)", "North (km)");
     let mut panel = Panel::new(Rect::new(14., 4., w, w), ax);
     panel.push(Layer::Image(img));
-    if let Some((x, y, m)) = psr {
-        let ws = fig.scale(Scale::new([0., 1.], Normalization::Linear, lunar_sar::power_colormap())?);
-        let mut c = Contour::new(x.clone(), y.clone(), m.iter().map(|v| if *v < 0. { 1. } else { 0. }).collect(), vec![0.5, 1000.], ws, false)?;
-        c.width_pt = 0.6;
-        panel.push(Layer::Contour(c));
+    if let Some(o) = psr {
+        push_psr(&mut panel, o, &mut fig, true)?;
     }
     fig.panels.push(panel);
     let mut bar = Colorbar::new(Rect::new(14., w + 14., w, 2.), sc_cpr, format!("CPR (noise-subtracted, {avg_km:.1} km boxes)"), vec![0., 0.25, 0.5, 0.75, 1., 1.25, 1.5]);
@@ -331,22 +350,35 @@ fn render_false(out: &str, oc: &[f64], sc: &[f64], n: usize, half: f64, k: usize
 /// Render OC, SC and CPR from a mosaic product, block-averaged to at most 2000 pixels across.
 fn render_all(h5: &str, prefix: &str, db_range: Option<(f64, f64)>, psr: Option<&str>, false_km: Option<f64>) -> Result<()> {
     let f = hdf5::File::open(h5)?;
-    let half = read_vec(&f, "half_width_km")?[0];
+    let _half = read_vec(&f, "half_width_km")?[0];
     // A permanent-shadow product on the parent mosaic grid, shifted to this map's centre.
     let overlay: Option<Overlay> = match psr {
         None => None,
         Some(path) => {
             let g = hdf5::File::open(path)?;
+            let centre = read_vec(&f, "crop_centre_km").unwrap_or(vec![0., 0.]);
+            if let Ok(d) = g.dataset("outline_xy_km") {
+                // psr_overlay.py product: outlines and inward hachure ticks in parent-grid km.
+                let pts = |v: Vec<f64>| v.chunks(2).map(|p| [p[0] - centre[0], p[1] - centre[1]]).collect::<Vec<[f64; 2]>>();
+                let ol = pts(d.read_raw()?);
+                let tk = pts(g.dataset("tick_xy_km")?.read_raw()?);
+                return render_all_with(h5, prefix, db_range, Some((vec![], vec![], vec![], ol, tk)), false_km);
+            }
             let (gh, gp) = (read_vec(&g, "half_width_km")?[0], read_vec(&g, "pixel_km")?[0]);
             let c0 = read_vec(&g, "first_column_row")?;
             let shape = g.dataset("sun_margin_deg")?.shape();
             let m: Vec<f64> = g.dataset("sun_margin_deg")?.read_raw()?;
-            let centre = read_vec(&f, "crop_centre_km").unwrap_or(vec![0., 0.]);
             let x: Vec<f64> = (0..shape[1]).map(|i| -gh + (c0[0] + i as f64 + 0.5) * gp - centre[0]).collect();
             let y: Vec<f64> = (0..shape[0]).map(|j| -gh + (c0[1] + j as f64 + 0.5) * gp - centre[1]).collect();
-            Some((x, y, m))
+            Some((x, y, m, vec![], vec![]))
         }
     };
+    render_all_with(h5, prefix, db_range, overlay, false_km)
+}
+
+fn render_all_with(h5: &str, prefix: &str, db_range: Option<(f64, f64)>, overlay: Option<Overlay>, false_km: Option<f64>) -> Result<()> {
+    let f = hdf5::File::open(h5)?;
+    let half = read_vec(&f, "half_width_km")?[0];
     let get = |name: &str| -> Result<Option<(Vec<f64>, usize)>> {
         let Ok(d) = f.dataset(name) else { return Ok(None) };
         let n = d.shape()[0];
