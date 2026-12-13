@@ -150,7 +150,7 @@ uniform sampler2D northShadow;
 uniform sampler2D southShadow;
 uniform sampler2D polarCrop;
 uniform sampler2D fields;
-uniform vec2 fieldCenter[17];
+uniform vec4 fieldTrig[19];
 uniform int fieldMask;
 uniform int polarChannel;
 uniform sampler2D lut;
@@ -189,25 +189,25 @@ void main() {
     f = (f * (T - 1.0) + 0.5) / T;
     code = texture(atlas, vec3(f, float(e.r + 256u * e.g))).r * 255.0;
   }
-  for(int i=0;i<17;i++){
+  for(int i=0;i<18;i++){
     if((fieldMask & (1<<i))==0)continue;
-    vec2 ll=radians(fieldCenter[i]);
-    float a=b.x*cos(ll.x)+b.y*sin(ll.x);
-    float d=cos(ll.y)*a+sin(ll.y)*b.z;
+    vec4 t=fieldTrig[i];
+    float a=b.x*t.y+b.y*t.x;
+    float d=t.w*a+t.z*b.z;
     if(d<0.93)continue;
-    vec2 xy=1737.4*sqrt(2.0/(1.0+d))*vec2(-b.x*sin(ll.x)+b.y*cos(ll.x),cos(ll.y)*b.z-sin(ll.y)*a);
-    float side=i<6?1800.0:400.0;
+    vec2 xy=1737.4*sqrt(2.0/(1.0+d))*vec2(-b.x*t.x+b.y*t.y,t.w*b.z-t.z*a);
+    float side=i<6?1800.0:(i==17?2560.0:400.0);
     vec2 pos=xy*(i<6?2.0:4.0)+side*0.5;
     if(all(greaterThanEqual(pos,vec2(0.))) && all(lessThan(pos,vec2(side)))){
-      float v=texelFetch(fields,ivec2(pos)+(i<6?1800*ivec2(i%3,i/3):ivec2((i-6)*400,3600)),0).r*255.;
+      float v=texelFetch(fields,ivec2(pos)+(i<6?1800*ivec2(i%3,i/3):i==17?ivec2(0,4000):ivec2((i-6)*400,3600)),0).r*255.;
       if(v>=0.5)code=v;
     }
   }
   if (polarChannel >= 0 && lat < -0.45) {
-    float lo=radians(5.5181), la=radians(-66.9198);
-    float a=b.x*cos(lo)+b.y*sin(lo);
-    float k=1737.4*sqrt(2.0/(1.0+cos(la)*a+sin(la)*b.z));
-    vec2 xy=k*vec2(-b.x*sin(lo)+b.y*cos(lo),cos(la)*b.z-sin(la)*a);
+    vec4 t=fieldTrig[18];
+    float a=b.x*t.y+b.y*t.x;
+    float k=1737.4*sqrt(2.0/(1.0+t.w*a+t.z*b.z));
+    vec2 xy=k*vec2(-b.x*t.x+b.y*t.y,t.w*b.z-t.z*a);
     vec2 st=(xy+vec2(820.0))/1640.0;
     if (all(greaterThanEqual(st,vec2(0.0))) && all(lessThan(st,vec2(1.0)))) {
       float value=texelFetch(polarCrop,ivec2(st*6560.0),0).r*255.0;
@@ -319,7 +319,9 @@ impl Globe {
     }
 
     fn polar_channel(&self) -> i32 {
-        if self.scale < 1700. {
+        // Keep the same regional framing on short screens as on high-DPI screens.
+        let (w, h) = self.size();
+        if self.scale < 1700f64.min(1.4 * w.min(h)) {
             return -1;
         }
         let name = &self.layer().base;
@@ -333,7 +335,7 @@ impl Globe {
             -1
         }
     }
-    const FIELDS: [[f64; 2]; 17] = [
+    const FIELDS: [[f64; 2]; 18] = [
         [356.77, 49.84],
         [32.1519, 20.3954],
         [37.2592, -28.6088],
@@ -351,6 +353,7 @@ impl Globe {
         [3.66312, -68.8601],
         [2.17, -72.584],
         [14.7861, -73.1828],
+        [185.5181, -86.],
     ];
     fn field_address(lon: f64, lat: f64, id: usize) -> Option<usize> {
         let [lo, la] = Self::FIELDS[id];
@@ -363,6 +366,8 @@ impl Globe {
         let k = 1737.4 * (2. / (1. + a * s + b * c * v)).sqrt();
         let (half, res, width) = if id < 6 {
             (450., 2., 1800)
+        } else if id == 17 {
+            (320., 4., 2560)
         } else {
             (50., 4., 400)
         };
@@ -400,11 +405,7 @@ impl Globe {
                 if let Some((lon, lat)) =
                     self.lonlat(w * i as f64 / n as f64, h * j as f64 / n as f64)
                 {
-                    let depth = if self.polar_channel() >= 0 && lat < -78. {
-                        z.min(4)
-                    } else {
-                        z
-                    };
+                    let depth = z;
                     for l in 0..=depth {
                         set.insert(self.tile_of(l, lon, lat));
                     }
@@ -427,6 +428,8 @@ impl Globe {
             };
             a.0.cmp(&b.0).then(d(a).total_cmp(&d(b)))
         });
+        // Bound the working set at very high latitudes where all meridians converge.
+        v.truncate(LAYERS as usize);
         v
     }
 
@@ -537,7 +540,7 @@ impl Globe {
                     ));
                 }
             }
-            for t in (0..17).rev() {
+            for t in (0..18).rev() {
                 if let Some(i) = Self::field_address(lon, lat, t) {
                     if let Some(&code) = self
                         .native
@@ -548,7 +551,14 @@ impl Globe {
                         let enc = self.layer().enc;
                         return Some((
                             enc.0 + (code as f64 - 1.) / 254. * (enc.1 - enc.0),
-                            u32::MAX - if t >= 6 { 2 } else { 1 },
+                            u32::MAX
+                                - if t == 17 {
+                                    0
+                                } else if t >= 6 {
+                                    2
+                                } else {
+                                    1
+                                },
                         ));
                     }
                 }
@@ -724,7 +734,7 @@ impl Globe {
         gl.uniform1i(loc("fields").as_ref(), 8);
         let mut mask = 0;
         if self.native_channel >= 0 && self.native_channel == self.polar_channel() {
-            for i in 0..17 {
+            for i in 0..18 {
                 if self.native.contains_key(&(64 + i)) {
                     mask |= 1 << i;
                 }
@@ -932,6 +942,11 @@ impl Handle {
     pub fn redraw_colorbar(&self) {
         self.0.borrow().draw_colorbar();
     }
+    pub fn plato_detail(&self) -> bool {
+        let g = self.0.borrow();
+        g.polar_channel() >= 0
+            && Globe::field_address(g.lon0.to_degrees(), g.lat0.to_degrees(), 0).is_some()
+    }
     pub fn south_detail(&self) -> bool {
         let g = self.0.borrow();
         g.polar_channel() >= 0 && g.lat0.to_degrees() < -79.
@@ -947,7 +962,7 @@ impl Handle {
         for j in 0..=24 {
             for i in 0..=24 {
                 if let Some((lon, lat)) = g.lonlat(w * i as f64 / 24., h * j as f64 / 24.) {
-                    for t in 0..17 {
+                    for t in 0..18 {
                         let id = ch as usize * 128 + 64 + t;
                         if !ids.contains(&id)
                             && (ch != g.native_channel || !g.native.contains_key(&(64 + t)))
@@ -1000,7 +1015,7 @@ impl Handle {
                 0,
                 GL::R8 as i32,
                 5400,
-                4000,
+                6560,
                 0,
                 GL::RED,
                 GL::UNSIGNED_BYTE,
@@ -1013,14 +1028,16 @@ impl Handle {
     }
     pub fn load_native(&self, id: usize, data: &[u8]) -> Result<(), JsValue> {
         let tile = id % 128;
-        let (unit, side, cols, t) = if tile >= 70 {
+        let (unit, side, cols, t) = if tile == 81 {
+            (GL::TEXTURE8, 2560, 1, 0)
+        } else if tile >= 70 {
             (GL::TEXTURE8, 400, 13, tile - 70)
         } else if tile >= 64 {
             (GL::TEXTURE8, 1800, 3, tile - 64)
         } else {
             (GL::TEXTURE5, 820, 8, tile)
         };
-        if data.len() != side * side || id >= 384 || tile >= 81 {
+        if data.len() != side * side || id >= 384 || tile >= 82 {
             return Err("invalid native tile".into());
         }
         let mut g = self.0.borrow_mut();
@@ -1038,7 +1055,9 @@ impl Handle {
             GL::TEXTURE_2D,
             0,
             (t % cols * side) as i32,
-            if tile >= 70 {
+            if tile == 81 {
+                4000
+            } else if tile >= 70 {
                 3600
             } else {
                 (t / cols * side) as i32
@@ -1395,12 +1414,22 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
     }
     let field = gl.create_texture().ok_or("field texture")?;
     gl.use_program(Some(&prog));
-    for (i, [lon, lat]) in Globe::FIELDS.into_iter().enumerate() {
-        gl.uniform2f(
-            gl.get_uniform_location(&prog, &format!("fieldCenter[{i}]"))
+    // Compute the rotation once in f64. Shader sin/cos approximations can
+    // move a 250 m pixel across a cell boundary even on highp hardware.
+    for (i, [lon, lat]) in Globe::FIELDS
+        .into_iter()
+        .chain([[5.5181, -66.9198]])
+        .enumerate()
+    {
+        let (u, v) = lon.to_radians().sin_cos();
+        let (a, b) = lat.to_radians().sin_cos();
+        gl.uniform4f(
+            gl.get_uniform_location(&prog, &format!("fieldTrig[{i}]"))
                 .as_ref(),
-            lon as f32,
-            lat as f32,
+            u as f32,
+            v as f32,
+            a as f32,
+            b as f32,
         );
     }
     gl.active_texture(GL::TEXTURE8);
@@ -1572,6 +1601,7 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
                         Some((v,z)) if z==u32::MAX-2 => format!("{place} &nbsp; {v:+.1} dB (250 m grid){site}"),
                         Some((v,z)) if z==u32::MAX-1 => format!("{place} &nbsp; {v:+.1} dB (500 m grid){site}"),
                         Some((v, u32::MAX)) => format!("{place} &nbsp; {v:+.1} dB (250 m grid, 6,400 s){site}"),
+                        Some((v,z)) if g.layer().base.starts_with("fast-") => format!("{place} &nbsp; {v:+.1} dB (globe tiles, level {z}){site}"),
                         Some((v, z)) if g.layer().unit == "dB" => format!("{place} &nbsp; {v:+.1} dB <span class=\"dim\">(level {z})</span>{site}"),
                         Some((v, z)) => format!("{place} &nbsp; {} {v:.0} <span class=\"dim\">(level {z})</span>{site}", g.layer().unit),
                         None => format!("{place} &nbsp; no data{site}"),

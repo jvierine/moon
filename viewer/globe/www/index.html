@@ -204,15 +204,15 @@ try {
     const layer=g.layer_base().replace(/-v\d+$/, '');
     if(!layer.startsWith('fast-'))return;
     if(!manual.has(g.layer()) && layer!=='fast-oc-sc'){
-      const [a,b]=layer==='fast-sc'?(g.south_detail()?[-57,-27]:[-43,-13])
-                                      :(g.south_detail()?[-52,-22]:[-38,-12]);
+      const [a,b]=layer==='fast-sc'?(g.south_detail()?[-57,-27]:g.plato_detail()?[-42,-22]:[-43,-13])
+                                      :(g.south_detail()?[-52,-22]:g.plato_detail()?[-37,-17]:[-38,-12]);
       if(+lo.value!==a || +hi.value!==b){lo.value=a;hi.value=b;upd();}
     }
     for(const id of g.visible_native()){
       if(inflight.size>=8)break;
       if(inflight.has(id))continue;
       inflight.add(id);
-      fetch('./native16/'+Math.floor(id/128)+'-'+(id%128)+'.bin').then(async r=>{
+      fetch('./native16/'+Math.floor(id/128)+'-'+(id%128)+'.bin'+(id%128===81?'?v=23':'')).then(async r=>{
         if(!r.ok)throw Error('native data HTTP '+r.status);
         g.load_native(id,new Uint8Array(await r.arrayBuffer()));
         inflight.delete(id);
@@ -237,7 +237,7 @@ try {
 
     document.getElementById('map-title').textContent = fast ? 'The Moon at 430 MHz' : 'The Moon at 440 MHz';
     document.getElementById('observation').innerHTML = fast
-      ? 'SYISR transmit, FAST receive. October 2022. The wide map combines 13 dwells on a 1 km grid. Six October 18 fields use 500 m sampling. The 6,400 s October 20 south-pole mosaic and eleven local footprints have 250 m sampling. Gain is estimated from the Arecibo–GBT 70 cm archive and repeated observations. Regional offsets of 1–3 dB remain. The Doppler fold and outer beams are less reliable. <a href="./science-202210/fast-calibration.pdf">Calibration measurements</a> and <a href="./science-202210/fast-continuity.pdf">earlier regional checks</a>. Spatial resolution varies. The polar zoom adjusts the display range until you move a slider.'
+      ? 'SYISR transmit, FAST receive. October 2022. The wide map combines 13 dwells on a 1 km grid. Six October 18 fields use 500 m sampling. The 6,400 s October 20 south-pole mosaic and eleven local footprints have 250 m sampling. Gain is estimated from the Arecibo–GBT 70 cm archive and repeated observations. Regional offsets of 1–3 dB remain. The Doppler fold and outer beams are less reliable. <a href="./science-202210/fast-calibration.pdf">Calibration measurements</a> and <a href="./science-202210/fast-continuity.pdf">earlier regional checks</a>. Spatial resolution varies. The Plato and south pole views adjust the display range until you move a slider.'
       : originalObservation;
     document.getElementById('fast-places').hidden = !fast;
     if (fast && !visitedFast) {

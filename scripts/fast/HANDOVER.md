@@ -107,7 +107,7 @@ the registered checkpoint. A new raw reduction needs independent validation.
 
 ## Recover the detail shown on the globe
 
-After replay.sh, keep the same environment and supply the seven additional
+After replay.sh, keep the same environment and supply the nine additional
 HDF5 files listed in native-inputs.sha256 under FAST_AUX. Copy the archived
 map20d/mosaic-250m.h5 as map20d.h5. This earlier 6,400 s southern reduction
 is an external checkpoint. The compact phase record alone cannot recreate
@@ -129,7 +129,7 @@ Use the archived checkpoints for an exact replay.
     bash viewer/globe/build.sh "$FAST_OUT/viewer"
 
 Serve the viewer with the existing globe assets and FAST_OUT/site/native16
-alongside index.html. The script checks 243 binary textures. Field IDs 64–69
+alongside index.html. The script checks 246 binary textures. Field IDs 64–69
 are the six 500 m fields. IDs 70–80 follow the sorted 250 m site filenames.
 Tiles 0–63 cover the southern mosaic. The viewer reads equal-area samples
 directly for both display and cursor values. Verify the grid in Chrome at
@@ -142,3 +142,43 @@ missing coverage. The noise controls and gain transfer are inherited from
 the later processing. Check faint returns independently. Agreement between
 reductions measures relative registration. Grid spacing alone cannot
 establish resolving power or absolute position accuracy.
+
+## Southern limb extension
+
+The southern supplement originally used 1 km cells. Reprocess the same
+eight groups of centres (south-030 through south-037) at 250 m before
+exporting the new footprint. On the cluster export FAST_ROOT, MOON_BIN,
+RECORD and a fresh absolute FAST_WORK. FAST_FOCUSER can select the binary
+with --patch-batch support (fft-patch-looks-27f9375 on Beijing).
+
+    mkdir "$FAST_WORK"
+    sbatch --wait scripts/fast/focus-limb.slurm && sbatch --wait scripts/fast/limb.slurm
+
+Copy FAST_WORK/limb.h5 to FAST_AUX/limb.h5. Use the archived copy for
+exact container checks. The 640 km square is centred at 86°S, 185.5181°E.
+Field 81 fills gaps in the previous southern mosaic. Existing valid pixels
+in that mosaic keep priority. At the edge, samples without positive power
+or adequate calibration support may still fall back to the globe tiles.
+The cursor distinguishes those tiles from direct equal-area samples.
+
+To test display fidelity, capture the FAST OC Plato region in Chrome on a
+square canvas after data loading. Hide the controls and turn off overlays.
+Use the default range of −37 to −17 dB and a device pixel ratio of one.
+Run the independent pixel comparison using Node and ImageMagick.
+
+    node scripts/fast/check-plato.cjs "$FAST_OUT/site/native16" plato.png
+
+This tests the selected source cell and grayscale mapping for the 500 m
+field and its 250 m insets. It cannot establish the radar impulse response.
+
+The second input FAST_AUX/limb-primary.h5 fills holes left in field 81
+by the supplement. Generate it under FAST_ROOT from the primary patches
+using the same projection and grid.
+
+    "$MOON_BIN/fast-mosaic" "$FAST_WORK/limb-primary.h5" x 185.5181 -86 320 0.25 o20d/oc/A o20d/sc/A --no-png
+
+Each ratio is computed independently before combining the two grids.
+The 64 new patches per channel used 106403 pulses per patch. The median
+absolute difference against the wide map on held-out blocks was 0.26 dB
+in each channel. The 90th percentiles were 1.03 dB OC and 1.55 dB SC.
+These comparisons do not test absolute gain.

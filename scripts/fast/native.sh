@@ -20,4 +20,8 @@ for f in "$d"/p1-*.h5 "$p"/[02]*.h5; do
   n=$((n+1))
 done
 [[ $n == 81 ]]
+fast-polar-native "$s/limb.h5" "$p/wide.h5" "$b" "$s/offecho/20221020/controls/A" "$d/limb.h5"
+fast-polar-native "$s/limb-primary.h5" "$p/wide.h5" "$b" "$s/offecho/20221020/controls/A" "$d/limb-primary.h5"
+fast-polar-texture "$d/limb-primary.h5" field-81 "$d/primary"
+fast-polar-texture "$d/limb.h5" field-81 "$dest" "$d/primary"
 (cd "$dest" && shasum -a 256 -c "$here/native.sha256")

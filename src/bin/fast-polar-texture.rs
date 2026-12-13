@@ -14,12 +14,12 @@ fn encode(power: f64, lo: f64, hi: f64) -> u8 {
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     ensure!(
-        a.len() == 3 || a.len() == 4,
+        a.len() == 3 || a.len() == 4 || (a.len() == 5 && a[2] == "field-81"),
         "fast-polar-texture CALIBRATED_POLAR_FULL OUTPUT_RGB [GRID_DIRECTORY]"
     );
     let h = hdf5::File::open(&a[1])?;
-    if a.len() == 4 && a[2].starts_with("field-") {
-        return field(&h, a[2][6..].parse()?, &a[3]);
+    if a.len() >= 4 && a[2].starts_with("field-") {
+        return field(&h, a[2][6..].parse()?, &a[3], a.get(4));
     }
     let ll = read_vec(&h, "centre_lon_lat_deg")?;
     ensure!(
@@ -101,16 +101,25 @@ fn export_grid(h: &hdf5::File, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn field(h: &hdf5::File, id: usize, path: &str) -> Result<()> {
-    let w = if id >= 70 { 400 } else { 1800 };
+fn field(h: &hdf5::File, id: usize, path: &str, fallback: Option<&String>) -> Result<()> {
+    let w = if id == 81 {
+        2560
+    } else if id >= 70 {
+        400
+    } else {
+        1800
+    };
     ensure!(
-        (64..81).contains(&id) && read_vec(h, "pixel_km")? == [if id >= 70 { 0.25 } else { 0.5 }]
+        (64..82).contains(&id) && read_vec(h, "pixel_km")? == [if id >= 70 { 0.25 } else { 0.5 }]
     );
     let load = |key: &str| -> Result<Vec<f32>> {
         let d = h.dataset(key)?;
         ensure!(d.shape() == [w, w]);
         Ok(d.read_raw()?)
     };
+    if id == 81 {
+        ensure!(read_vec(h, "centre_lon_lat_deg")? == [185.5181, -86.]);
+    }
     let o = load("oc_sigma0")?;
     let s = load("sc_sigma0")?;
     let mut planes = [vec![0; w * w], vec![0; w * w], vec![0; w * w]];
@@ -121,7 +130,17 @@ fn field(h: &hdf5::File, id: usize, path: &str) -> Result<()> {
         planes[2][i] = encode(a as f64 / b as f64, -16., 22.);
     }
     std::fs::create_dir_all(path)?;
-    for (ch, p) in planes.iter().enumerate() {
+    for (ch, p) in planes.iter_mut().enumerate() {
+        // Use only complete channel products. Never divide powers across reductions.
+        if let Some(dir) = fallback {
+            let other = std::fs::read(format!("{dir}/{ch}-{id}.bin"))?;
+            ensure!(other.len() == p.len());
+            for (v, old) in p.iter_mut().zip(other) {
+                if *v == 0 {
+                    *v = old;
+                }
+            }
+        }
         let mut v: Vec<_> = p.iter().copied().filter(|&q| q > 0).collect();
         ensure!(!v.is_empty());
         v.sort_unstable();

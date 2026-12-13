@@ -10,7 +10,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 r=$tmp/record
 mkdir -p "$r/centres/20221018-one" "$r/gap"
-cp "$(dirname "$0")"/{HANDOVER.md,README.md,*.sha256,delay-bias-20221018.txt,*.slurm,replay.sh,native.sh,record.sh} "$r/"
+cp "$(dirname "$0")"/{HANDOVER.md,README.md,*.sha256,delay-bias-20221018.txt,*.slurm,check-plato.cjs,replay.sh,native.sh,record.sh} "$r/"
 cp "$src/centres/20221020-A.h5" "$r/centres/"
 cp "$src/centres/20221018-one/windows.txt" "$r/centres/20221018-one/"
 cp -R "$gap"/{centres,law-20221018.h5,law-20221020.h5,tasks.txt,windows.txt,delay-bias-20221018.txt} "$r/gap/"
