@@ -66,7 +66,7 @@
   <div class="head"><h1 id="map-title">The Moon at 440 MHz</h1><button id="hide" title="Hide controls (H)">Hide</button></div>
   <div class="dim about"><span id="observation">A 440 MHz radar map of the Moon made with the Sanya Incoherent Scatter Radar, operated by the Institute of Geology and Geophysics, Chinese Academy of Sciences. Focused delay-Doppler map 1.0, 27 November 2026.</span> <span id="unitnote">The colour scale is power in dB relative to the map median.</span></div>
   <div id="layers" class="none"><button data-i="0" class="on" title="Radar map (L toggles)">Radar 440 MHz</button><button data-i="1" title="LROC WAC optical mosaic (L toggles)">LROC WAC</button><button data-i="2" title="Radar map with the opposite-hemisphere leakage removed, about 4 km (L toggles)">Leakage removed</button><button data-i="3" title="GRAIL Bouguer gravity gradient (L toggles)">GRAIL gradient</button><button data-base="fast-oc" title="70 cm SYISR → FAST · Opposite-circular backscatter">FAST OC</button><button data-base="fast-sc" title="70 cm SYISR → FAST · Same-circular backscatter">FAST SC</button><button data-base="fast-oc-sc" title="70 cm SYISR → FAST · Ratio of opposite- to same-circular backscatter">FAST OC/SC</button></div>
-  <div id="fast-places" hidden><label>FAST view <select id="fast-place"></select></label></div>
+  <div id="fast-places" hidden><button id="native-view" style="margin:6px 0;width:100%;padding:6px;cursor:pointer">South pole · 6,400 s close-up</button><label>FAST view <select id="fast-place"></select></label></div>
   <canvas id="colorbar" aria-label="Colorbar, power in dB relative to the map median"></canvas>
   <label>Palette <select id="palette">
     <option value="gray">Gray</option><option value="inferno">Inferno</option><option value="plasma">Plasma</option>
@@ -202,7 +202,20 @@ try {
   let polarLoad;
   let visitedFast = false;
   const query = new URLSearchParams(location.search);
+  const relative=query.get('polar')==='1' && ['fast-oc','fast-sc'].includes(query.get('layer'));
+  function changeView(key,closeUp){
+    const url=new URL(location.href);
+    url.searchParams.set('layer',key);
+    url.searchParams.set('site','October 20 polar patch');
+    if(closeUp) url.searchParams.set('polar','1'); else url.searchParams.delete('polar');
+    location.assign(url);
+  }
   const showLayer = i => {
+    if(relative && visitedFast){
+      const key=[...byBase].find(([,idx])=>idx===i)?.[0];
+      changeView(key,['fast-oc','fast-sc'].includes(key));return;
+    }
+
     g.set_layer(i);
     const [elo, ehi] = g.encoding(), [dlo, dhi] = g.display(), step = g.unit() === 'dB' ? 0.1 : 1;
     for (const r of [lo, hi]) { r.min = elo; r.max = ehi; r.step = step; }
@@ -215,10 +228,10 @@ try {
     const fast = Object.hasOwn(fastNotes, g.layer_base().replace(/-v\d+$/, ''));
     if(fast && !polarLoad) {
       const version='-v12';
-      polarLoad=fetch('./fast-polar'+version+'.rgb').then(async r=>{
+      polarLoad=fetch(relative?'./fast-relative.rgb':'./fast-polar'+version+'.rgb').then(async r=>{
         if(!r.ok) throw Error('polar crop HTTP '+r.status);
-        g.load_polar_crop(new Uint8Array(await r.arrayBuffer()));
-      }).catch(err=>{console.warn(err);polarLoad=undefined;});
+        g.load_polar_crop(new Uint8Array(await r.arrayBuffer()),relative);
+      }).catch(err=>{console.warn(err);polarLoad=undefined;if(relative){document.querySelector("canvas").hidden=true;alert("Polar data unavailable. Reload to retry.");}});
     }
     document.getElementById('map-title').textContent = fast ? 'The Moon at 430 MHz' : 'The Moon at 440 MHz';
     document.getElementById('observation').innerHTML = fast
@@ -231,9 +244,20 @@ try {
     }
     const core=document.getElementById('core');
     const eligible=fast && !g.layer_base().startsWith('fast-oc-sc');
-    document.getElementById('core-option').style.display=eligible?'block':'none';
+    const nativeButton=document.getElementById('native-view');
+    const base=g.layer_base().replace(/-v\d+$/, '');
+    nativeButton.textContent=relative?'Return to calibrated globe':'South pole · 6,400 s close-up';
+    nativeButton.onclick=()=>changeView(eligible?base:'fast-sc',!relative);
+    if(relative){
+      focusPlace('October 20 polar patch');
+      place.parentElement.hidden=true;
+      document.getElementById('observation').textContent='20 October 2022 · Single 6,400 s aperture · 300 × 300 km · 250 m samples.';
+      lo.min=hi.min=-25;lo.max=hi.max=25;lo.value=-15;hi.value=15;upd();
+    }
+    document.getElementById('core-option').style.display=eligible && !relative?'block':'none';
     const updateCore=()=>{
-      g.set_flatten_core(core.checked);
+      g.set_flatten_core(core.checked && !relative);
+      if(relative){document.getElementById('unitnote').textContent='Focused '+base.slice(5).toUpperCase()+' power in dB relative to the patch median, before gain transfer.';return;}
       document.getElementById('unitnote').innerHTML = eligible && core.checked ? 'Display in dB after removing the empirical central brightness rise. Uncheck for measured σ⁰.' : fastNotes[g.layer_base().replace(/-v\d+$/, '')] ?? notes[sourceOrder.indexOf(g.layer_base().replace(/-v\d+$/, ''))] ?? '';
     };
     core.onchange=updateCore;

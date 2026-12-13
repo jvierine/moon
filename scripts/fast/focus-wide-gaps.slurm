@@ -26,4 +26,4 @@ root=$FAST_ROOT/continuous-v1/$day
 out=$GAP_WORK/patches/$name/$pol
 mkdir -p "$out"
 echo "Starting $file $pol on $(hostname) with $SLURM_NTASKS MPI ranks"
-"$MOON_BIN/mpiexec.hydra" -launcher fork -n "$SLURM_NTASKS" "$MOON_BIN/fft-patch-looks-27f9375" "$root" --centres "$GAP_WORK/centres/$file.h5" --out "$out" --law "$GAP_WORK/law-$day.h5" --phase "$FAST_ROOT/root-$day/$phase" --window "$start" "$end" --look-seconds "$((end-start))" --cell-km 1 --cells 128 --sub 2 --echo-dataset "${pol}_echo" --delay-bias "$bias"
+"$MOON_BIN/mpiexec.hydra" -launcher fork -n "$SLURM_NTASKS" "$MOON_BIN/fft-patch-looks" "$root" --centres "$GAP_WORK/centres/$file.h5" --out "$out" --law "$GAP_WORK/law-$day.h5" --phase "$FAST_ROOT/root-$day/$phase" --window "$start" "$end" --look-seconds "$((end-start))" --cell-km 1 --cells 128 --sub 2 --echo-dataset "${pol}_echo" --delay-bias "$bias"

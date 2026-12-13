@@ -1,5 +1,7 @@
 # October 2022 SYISR–FAST lunar observations
 
+[October handover and reproducible runs](HANDOVER.md)
+
 The FAST receiver sampled the 300 kHz chirp at 375 kS/s. The pulse duration was 2 ms and the pulse interval was 60 ms. The left-hand IQ channel is OC for this experiment and the right-hand channel is SC. The viewer shows OC/SC.
 
 1. Run the unpack and decode stages of `continuous-echoes.slurm` for the complete input sequence. Decode reads adjacent files at frame boundaries. Run its off-echo stage against the same unpacked frames, using a separate output directory. The control gate starts 6,500 samples later. Each output carries the valid pulse mask and absolute gate delays. The per-pulse noise estimates are diagnostics.

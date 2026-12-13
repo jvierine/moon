@@ -76,6 +76,7 @@ struct Globe {
     shadow_masks: [WebGlTexture;4],
     polar_crop: WebGlTexture,
     polar_ready: bool,
+    relative_patch: bool,
     lut: WebGlTexture,
     palette: String,
     /// Active pointers (id -> device-pixel position) for drag and pinch.
@@ -141,6 +142,7 @@ uniform sampler2D northShadow;
 uniform sampler2D southShadow;
 uniform sampler2D polarCrop;
 uniform int polarChannel;
+uniform bool relativePatch;
 uniform sampler2D lut;
 out vec4 color;
 const float PI = 3.141592653589793;
@@ -177,6 +179,7 @@ void main() {
     f = (f * (T - 1.0) + 0.5) / T;
     code = texture(atlas, vec3(f, float(e.r + 256u * e.g))).r * 255.0;
   }
+  if(relativePatch) code=0.0;
   if (polarChannel >= 0 && lat < -1.34) {
     float lo=radians(5.5181), la=radians(-66.9198);
     float a=b.x*cos(lo)+b.y*sin(lo);
@@ -283,7 +286,7 @@ impl Globe {
     }
 
     fn polar_channel(&self)->i32 {
-        if !self.polar_ready || self.scale<1737.4 { return -1; }
+        if !self.polar_ready || (!self.relative_patch && self.scale<1737.4) { return -1; }
         let name=&self.layer().base;
         if name.starts_with("fast-oc-sc-") {2} else if name.starts_with("fast-oc-") {0} else if name.starts_with("fast-sc-") {1} else {-1}
     }
@@ -515,6 +518,8 @@ impl Globe {
         gl.uniform_matrix3fv_with_f32_array(loc("rot").as_ref(), false, &m);
         gl.uniform2i(loc("cells").as_ref(), (2u32 << self.zmax) as i32, (1u32 << self.zmax) as i32);
         let (enc, disp) = (self.layer().enc, self.layer().disp);
+        gl.uniform1i(loc("relativePatch").as_ref(), self.relative_patch as i32);
+        let enc=if self.relative_patch {(-25.,25.)}else{enc};
         gl.uniform2f(loc("enc").as_ref(), enc.0 as f32, enc.1 as f32);
         gl.uniform2f(loc("disp").as_ref(), disp.0 as f32, disp.1 as f32);
         let name=&self.layer().base;
@@ -677,12 +682,12 @@ impl Handle {
     pub fn redraw_colorbar(&self) {
         self.0.borrow().draw_colorbar();
     }
-    pub fn load_polar_crop(&self,data:&[u8])->Result<(),JsValue>{
+    pub fn load_polar_crop(&self,data:&[u8],relative:bool)->Result<(),JsValue>{
         if data.len()!=1200*1200*3 {return Err("invalid native polar crop".into())}
         let mut g=self.0.borrow_mut();let gl=&g.gl;
         gl.active_texture(GL::TEXTURE5);gl.bind_texture(GL::TEXTURE_2D,Some(&g.polar_crop));gl.pixel_storei(GL::UNPACK_ALIGNMENT,1);
         gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(GL::TEXTURE_2D,0,GL::RGB8 as i32,1200,1200,0,GL::RGB,GL::UNSIGNED_BYTE,Some(data))?;
-        g.polar_ready=true;Ok(())
+        g.relative_patch=relative;g.polar_ready=true;Ok(())
     }
 
     pub fn set_shadows(&self, on: bool) { let mut g=self.0.borrow_mut(); g.shadows_on=on; }
@@ -932,7 +937,7 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         scale: 400.,
         flatten_core: true,
         grid: false,
-        polar_ready:false, polar_crop,
+        relative_patch:false, polar_ready:false, polar_crop,
         shadows_on: false,
         shadow_masks: shadow_masks.try_into().unwrap(),
         lut: gl_lut,
