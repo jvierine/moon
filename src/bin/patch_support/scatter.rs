@@ -149,3 +149,54 @@ mod tests {
         assert!((10. * law(45., &f).log10() - 18.75).abs() < 0.2);
     }
 }
+
+/// Complete only unmeasured end bins for pulse weighting. Preserve the fitted dB
+/// values, flatten the slope at normal incidence, and continue the last secant at the limb.
+pub fn complete_end_bins(db: &mut [f64]) -> anyhow::Result<()> {
+    anyhow::ensure!(db.len() == 90, "expected one-degree angular bins");
+    let first = db
+        .iter()
+        .position(|v| v.is_finite())
+        .ok_or_else(|| anyhow::anyhow!("empty law"))?;
+    let last = db.iter().rposition(|v| v.is_finite()).unwrap();
+    anyhow::ensure!(
+        last >= first + 2 && db[first..=last].iter().all(|v| v.is_finite()),
+        "interior gap in scattering law"
+    );
+    let centre = first as f64 + 0.5;
+    let slope = (db[first + 1] - db[first]) / (2. * centre + 1.);
+    for i in 0..first {
+        db[i] = db[first] + slope * ((i as f64 + 0.5).powi(2) - centre.powi(2));
+    }
+    let edge_slope = db[last] - db[last - 1];
+    for i in last + 1..db.len() {
+        db[i] = db[last] + edge_slope * (i - last) as f64;
+    }
+    anyhow::ensure!(
+        (0..=9000).all(|i| {
+            let s = law(i as f64 / 100., db);
+            s.is_finite() && s > 0.
+        }),
+        "nonfinite angular voltage weight"
+    );
+    Ok(())
+}
+#[cfg(test)]
+mod endpoints {
+    #[test]
+    fn finite_curve_and_unchanged_measured_bins() {
+        let mut table: Vec<_> = (0..90)
+            .map(|i| 25. - 0.003 * (i as f64 + 0.5).powi(2))
+            .collect();
+        let original = table.clone();
+        table[..3].fill(f64::NAN);
+        table[89] = f64::NAN;
+        super::complete_end_bins(&mut table).unwrap();
+        assert_eq!(table[3..89], original[3..89]);
+        for t in [0., 1., 3.5, 87.5, 88.5, 89.5, 90.] {
+            assert!(super::law(t, &table).is_finite());
+        }
+        table[24] = f64::NAN;
+        assert!(super::complete_end_bins(&mut table).is_err());
+    }
+}

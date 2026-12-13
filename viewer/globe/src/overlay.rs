@@ -267,6 +267,7 @@ struct Glyph {
 }
 
 pub struct Overlay {
+    pub shadow_sites: bool,
     pub labels: Vec<Label>,
     index: HashMap<String, usize>,
     pub on: HashSet<Group>,
@@ -287,6 +288,7 @@ pub struct Overlay {
 impl Overlay {
     pub fn new(canvas: Option<HtmlCanvasElement>) -> Self {
         Overlay {
+            shadow_sites: false,
             labels: vec![],
             index: HashMap::new(),
             on: HashSet::new(),
@@ -594,6 +596,19 @@ impl Overlay {
         ctx.clear_rect(0., 0., view.w, view.h);
         self.rendered.clear();
         self.shown = 0;
+        if self.shadow_sites {
+            ctx.set_stroke_style_str("#ffc322");
+            ctx.set_line_width(1.5*view.dpr);
+            let radius=3.0*view.dpr;
+            for (lon,lat) in super::shadow_sites::SITES {
+                let (x,y,z)=view.project(unit(lon,lat));
+                if z<=0. || x<0. || y<0. || x>view.w || y>view.h {continue}
+                ctx.begin_path();
+                ctx.move_to(x-radius,y);ctx.line_to(x,y-radius);
+                ctx.line_to(x+radius,y);ctx.line_to(x,y+radius);
+                ctx.close_path();ctx.stroke();
+            }
+        }
         if self.on.is_empty() {
             return;
         }

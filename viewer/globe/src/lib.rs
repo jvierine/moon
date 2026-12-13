@@ -11,6 +11,7 @@
 //! Optional label overlays (feature names, landing sites) are drawn on a 2-D canvas on top; see
 //! the overlay module.
 mod overlay;
+mod shadow_sites;
 
 use overlay::{Group, Overlay, View};
 use std::{
@@ -39,6 +40,7 @@ struct Layer {
     disp: (f64, f64),
     /// Tiles listed in index.json; when present, only these are requested.
     exists: Option<HashSet<Key>>,
+    packed_offsets: Option<HashMap<Key, usize>>,
     /// Finest tile level of this layer (layers may differ; zoomed in further, its finest tiles
     /// are magnified).
     zmax: u32,
@@ -69,6 +71,10 @@ struct Globe {
     lat0: f64,
     scale: f64,
     grid: bool,
+    shadows_on: bool,
+    shadow_masks: [WebGlTexture;4],
+    polar_crop: WebGlTexture,
+    polar_ready: bool,
     lut: WebGlTexture,
     palette: String,
     /// Active pointers (id -> device-pixel position) for drag and pinch.
@@ -125,6 +131,13 @@ uniform ivec2 cells;
 uniform vec2 enc;
 uniform vec2 disp;
 uniform float grid;
+uniform float shadows;
+uniform sampler2D wideNorth;
+uniform sampler2D wideSouth;
+uniform sampler2D northShadow;
+uniform sampler2D southShadow;
+uniform sampler2D polarCrop;
+uniform int polarChannel;
 uniform sampler2D lut;
 out vec4 color;
 const float PI = 3.141592653589793;
@@ -148,6 +161,18 @@ void main() {
     f = (f * (T - 1.0) + 0.5) / T;
     code = texture(atlas, vec3(f, float(e.r + 256u * e.g))).r * 255.0;
   }
+  if (polarChannel >= 0 && lat < -1.34) {
+    float lo=radians(5.5181), la=radians(-66.9198);
+    float a=b.x*cos(lo)+b.y*sin(lo);
+    float k=1737.4*sqrt(2.0/(1.0+cos(la)*a+sin(la)*b.z));
+    vec2 xy=k*vec2(-b.x*sin(lo)+b.y*cos(lo),cos(la)*b.z-sin(la)*a);
+    vec2 st=(xy+vec2(150.0,790.0))/300.0;
+    if (all(greaterThanEqual(st,vec2(0.0))) && all(lessThan(st,vec2(1.0)))) {
+      vec3 p=texture(polarCrop,st).rgb;
+      float value=p[polarChannel]*255.0;
+      if (value>=1.0) code=value;
+    }
+  }
   vec3 col;
   if (code < 0.5) {
     col = vec3(0.10, 0.10, 0.11) * (0.5 + 0.5 * c.z);
@@ -155,6 +180,19 @@ void main() {
     float db = enc.x + (code - 1.0) / 254.0 * (enc.y - enc.x);
     float t = clamp((db - disp.x) / (disp.y - disp.x), 0.0, 1.0);
     col = texture(lut, vec2(t * (255.0 / 256.0) + 0.5 / 256.0, 0.5)).rgb;
+  }
+  if (shadows > 0.5 && abs(b.z) > 0.81) {
+    vec2 xy=2.0*1737.4*vec2(b.y,sign(b.z)*b.x)/(1.0+abs(b.z));
+    vec2 fine=0.5+xy/608.0;
+    vec2 coarse=0.5+xy/1540.8;
+    float mask=0.0;
+    if (all(lessThan(abs(fine-0.5),vec2(0.5)))) {
+      mask=b.z>0.0 ? texture(northShadow,fine).r : texture(southShadow,fine).r;
+    } else if (all(lessThan(abs(coarse-0.5),vec2(0.5)))) {
+      mask=b.z>0.0 ? texture(wideNorth,coarse).r : texture(wideSouth,coarse).r;
+    }
+    float stroke=1.0-smoothstep(0.0,max(0.10,fwidth(mask)),abs(mask-0.5));
+    col=mix(col,vec3(1.0,0.76,0.13),0.94*stroke);
   }
   if (grid > 0.5) {
     vec2 d = vec2(lon, lat) * (18.0 / PI);
@@ -214,6 +252,17 @@ impl Globe {
         z.clamp(0., self.layer().zmax.min(self.zmax) as f64) as u32
     }
 
+    fn polar_channel(&self)->i32 {
+        if !self.polar_ready || self.scale<1737.4 { return -1; }
+        let name=&self.layer().base;
+        if name.starts_with("fast-oc-sc-") {2} else if name.starts_with("fast-oc-") {0} else if name.starts_with("fast-sc-") {1} else {-1}
+    }
+    fn inside_polar_crop(lon:f64,lat:f64)->bool {
+        if lat> -77. {return false}
+        let (s,c)=lat.to_radians().sin_cos();let (u,v)=(lon-5.5181).to_radians().sin_cos();
+        let (a,b)=(-66.9198_f64).to_radians().sin_cos();let k=1737.4*(2./(1.+a*s+b*c*v)).sqrt();
+        (k*c*u).abs()<148. && (k*(b*s-a*c*v)+640.).abs()<148.
+    }
     /// Tiles for the current view (and all their ancestors), coarse first.
     fn needed(&self) -> Vec<Key> {
         let z = self.level();
@@ -223,7 +272,8 @@ impl Globe {
         for j in 0..=n {
             for i in 0..=n {
                 if let Some((lon, lat)) = self.lonlat(w * i as f64 / n as f64, h * j as f64 / n as f64) {
-                    for l in 0..=z {
+                    let depth=if self.polar_channel()>=0 && Self::inside_polar_crop(lon,lat) {z.min(3)}else{z};
+                    for l in 0..=depth {
                         set.insert(self.tile_of(l, lon, lat));
                     }
                 }
@@ -437,6 +487,17 @@ impl Globe {
         gl.uniform2f(loc("enc").as_ref(), enc.0 as f32, enc.1 as f32);
         gl.uniform2f(loc("disp").as_ref(), disp.0 as f32, disp.1 as f32);
         gl.uniform1f(loc("grid").as_ref(), if self.grid { 1. } else { 0. });
+        gl.active_texture(GL::TEXTURE5);
+        gl.bind_texture(GL::TEXTURE_2D,Some(&self.polar_crop));
+        gl.uniform1i(loc("polarCrop").as_ref(),5);
+        gl.uniform1i(loc("polarChannel").as_ref(),self.polar_channel());
+        gl.uniform1f(loc("shadows").as_ref(), if self.shadows_on {1.} else {0.});
+        for (i,name) in ["northShadow","southShadow","wideNorth","wideSouth"].iter().enumerate() {
+            let unit=[3,4,6,7][i];
+            gl.active_texture(GL::TEXTURE0+unit);
+            gl.bind_texture(GL::TEXTURE_2D, Some(&self.shadow_masks[i]));
+            gl.uniform1i(loc(name).as_ref(),unit as i32);
+        }
         gl.active_texture(GL::TEXTURE0);
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&self.atlas));
         gl.uniform1i(loc("atlas").as_ref(), 0);
@@ -461,8 +522,20 @@ async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
     Some(js_sys::Uint8Array::new(&buf).to_vec())
 }
 
+async fn fetch_tile(url: &str, offset: Option<usize>) -> Option<Vec<u8>> {
+    let Some(start) = offset else { return fetch_bytes(url).await };
+    let headers = web_sys::Headers::new().ok()?;
+    headers.set("Range", &format!("bytes={start}-{}", start + T * T - 1)).ok()?;
+    let options = web_sys::RequestInit::new();
+    options.set_headers_headers(&headers);
+    let resp: Response = JsFuture::from(window().fetch_with_str_and_init(url, &options)).await.ok()?.dyn_into().ok()?;
+    if resp.status() != 206 { return None; }
+    let buf = JsFuture::from(resp.array_buffer().ok()?).await.ok()?;
+    Some(js_sys::Uint8Array::new(&buf).to_vec())
+}
+
 fn schedule(rc: &Rc<RefCell<Globe>>) {
-    let requests: Vec<(LKey, String)> = {
+    let requests: Vec<(LKey, String, Option<usize>)> = {
         let mut g = rc.borrow_mut();
         g.frame += 1;
         let frame = g.frame;
@@ -483,12 +556,19 @@ fn schedule(rc: &Rc<RefCell<Globe>>) {
         for k in &new {
             g.pending.insert(*k);
         }
-        new.into_iter().map(|(l, k)| ((l, k), format!("{}/{}/{}_{}.bin", g.layers[l].base, k.0, k.1, k.2))).collect()
+        new.into_iter().map(|(l, k)| {
+            let layer = &g.layers[l];
+            if let Some(offset) = layer.packed_offsets.as_ref().and_then(|m| m.get(&k)) {
+                ((l, k), format!("{}/level-{}.pack", layer.base, k.0), Some(*offset))
+            } else {
+                ((l, k), format!("{}/{}/{}_{}.bin", layer.base, k.0, k.1, k.2), None)
+            }
+        }).collect()
     };
-    for (key, url) in requests {
+    for (key, url, offset) in requests {
         let rc = rc.clone();
         spawn_local(async move {
-            let data = fetch_bytes(&url).await;
+            let data = fetch_tile(&url, offset).await;
             let mut g = rc.borrow_mut();
             g.pending.remove(&key);
             match data {
@@ -563,6 +643,46 @@ impl Handle {
     pub fn redraw_colorbar(&self) {
         self.0.borrow().draw_colorbar();
     }
+    pub fn load_polar_crop(&self,data:&[u8])->Result<(),JsValue>{
+        if data.len()!=1200*1200*3 {return Err("invalid native polar crop".into())}
+        let mut g=self.0.borrow_mut();let gl=&g.gl;
+        gl.active_texture(GL::TEXTURE5);gl.bind_texture(GL::TEXTURE_2D,Some(&g.polar_crop));gl.pixel_storei(GL::UNPACK_ALIGNMENT,1);
+        gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(GL::TEXTURE_2D,0,GL::RGB8 as i32,1200,1200,0,GL::RGB,GL::UNSIGNED_BYTE,Some(data))?;
+        g.polar_ready=true;Ok(())
+    }
+
+    pub fn set_shadows(&self, on: bool) { let mut g=self.0.borrow_mut(); g.shadows_on=on; g.overlay.shadow_sites=on; g.overlay.changed(); }
+
+    pub fn load_shadow_mask(&self, north: bool, broad: bool, data: &[u8]) -> Result<(), JsValue> {
+        let size:usize=if broad {3210} else {3800};
+        let mut mask = Vec::with_capacity(size*size);
+        if data.len()%3!=0 { return Err("invalid shadow mask".into()) }
+        for run in data.chunks_exact(3) {
+            let n = u16::from_le_bytes([run[0],run[1]]) as usize;
+            if n==0 || mask.len()+n>size*size {return Err("invalid shadow run".into())}
+            mask.resize(mask.len()+n,run[2]);
+        }
+        if mask.len()!=size*size {return Err("incomplete shadow mask".into())}
+        let g=self.0.borrow();
+        let gl=&g.gl;
+        let max=gl.get_parameter(GL::MAX_TEXTURE_SIZE)?.as_f64().unwrap_or(2048.) as usize;
+        let side=if max<size {
+            for j in 0..size/2 {for i in 0..size/2 {
+                let k=2*j*size+2*i;
+                mask[j*(size/2)+i]=((u16::from(mask[k])+u16::from(mask[k+1])+u16::from(mask[k+size])+u16::from(mask[k+size+1])+2)/4) as u8;
+            }}
+            mask.truncate(size*size/4); size/2
+        }else{size};
+        let i=usize::from(!north)+2*usize::from(broad);
+        gl.active_texture(GL::TEXTURE0+[3,4,6,7][i]);
+        gl.bind_texture(GL::TEXTURE_2D,Some(&g.shadow_masks[i]));
+        gl.pixel_storei(GL::UNPACK_ALIGNMENT,1);
+        gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(GL::TEXTURE_2D,0,GL::R8 as i32,side as i32,side as i32,0,GL::RED,GL::UNSIGNED_BYTE,Some(&mask))?;
+        gl.generate_mipmap(GL::TEXTURE_2D);
+        gl.tex_parameteri(GL::TEXTURE_2D,GL::TEXTURE_MIN_FILTER,GL::LINEAR_MIPMAP_LINEAR as i32);
+        Ok(())
+    }
+
     pub fn set_grid(&self, on: bool) {
         self.0.borrow_mut().grid = on;
     }
@@ -672,15 +792,17 @@ async fn load_layer(base: &str) -> Result<(Layer, u32), JsValue> {
     ensure_tile(get("tile"))?;
     // Optional list of existing tiles, to avoid requests for empty ones.
     let mut exists: Option<HashSet<Key>> = None;
+    let mut packed_offsets = (get("packed_level_files") == Some(1.)).then(HashMap::new);
     if let Some(bytes) = fetch_bytes(&format!("{base}/index.json")).await {
         if let Ok(idx) = js_sys::JSON::parse(&String::from_utf8_lossy(&bytes)) {
             let mut set = HashSet::new();
             for z in 0..=zmax {
                 if let Ok(arr) = js_sys::Reflect::get(&idx, &z.to_string().into()) {
-                    for v in js_sys::Array::from(&arr).iter() {
+                    for (i,v) in js_sys::Array::from(&arr).iter().enumerate() {
                         if let Some((x, y)) = v.as_string().as_deref().and_then(|s| s.split_once('_')) {
                             if let (Ok(x), Ok(y)) = (x.parse(), y.parse()) {
                                 set.insert((z, x, y));
+                                if let Some(offsets) = &mut packed_offsets { offsets.insert((z,x,y),i*T*T); }
                             }
                         }
                     }
@@ -689,7 +811,8 @@ async fn load_layer(base: &str) -> Result<(Layer, u32), JsValue> {
             exists = Some(set);
         }
     }
-    Ok((Layer { base: base.to_string(), enc, unit, disp, exists, zmax }, zmax))
+    if packed_offsets.is_some() && exists.as_ref().is_none_or(|s|s.is_empty()) { return Err("packed layer needs a populated index".into()) }
+    Ok((Layer { base: base.to_string(), enc, unit, disp, exists, packed_offsets, zmax }, zmax))
 }
 
 /// Start the globe on a canvas. `bases` is a comma-separated list of tile directories; the first
@@ -740,6 +863,19 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
     for (p, v) in [(GL::TEXTURE_MIN_FILTER, GL::LINEAR), (GL::TEXTURE_MAG_FILTER, GL::LINEAR), (GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE), (GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE)] {
         gl.tex_parameteri(GL::TEXTURE_2D, p, v as i32);
     }
+    let mut shadow_masks=Vec::new();
+    for unit in [3,4,6,7] {
+        let t=gl.create_texture().ok_or("shadow texture")?;
+        gl.active_texture(GL::TEXTURE0+unit);
+        gl.bind_texture(GL::TEXTURE_2D,Some(&t));
+        for (p,v) in [(GL::TEXTURE_MIN_FILTER,GL::LINEAR),(GL::TEXTURE_MAG_FILTER,GL::LINEAR),(GL::TEXTURE_WRAP_S,GL::CLAMP_TO_EDGE),(GL::TEXTURE_WRAP_T,GL::CLAMP_TO_EDGE)] {gl.tex_parameteri(GL::TEXTURE_2D,p,v as i32);}
+        gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(GL::TEXTURE_2D,0,GL::R8 as i32,1,1,0,GL::RED,GL::UNSIGNED_BYTE,Some(&[0]))?;
+        shadow_masks.push(t);
+    }
+    let polar_crop=gl.create_texture().ok_or("polar texture")?;
+    gl.active_texture(GL::TEXTURE5);gl.bind_texture(GL::TEXTURE_2D,Some(&polar_crop));
+    for (p,v) in [(GL::TEXTURE_MIN_FILTER,GL::LINEAR),(GL::TEXTURE_MAG_FILTER,GL::LINEAR),(GL::TEXTURE_WRAP_S,GL::CLAMP_TO_EDGE),(GL::TEXTURE_WRAP_T,GL::CLAMP_TO_EDGE)]{gl.tex_parameteri(GL::TEXTURE_2D,p,v as i32);}
+    gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(GL::TEXTURE_2D,0,GL::RGB8 as i32,1,1,0,GL::RGB,GL::UNSIGNED_BYTE,Some(&[0,0,0]))?;
     let g = Globe {
         gl,
         prog,
@@ -759,6 +895,9 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         lat0: (-3.8f64).to_radians(),
         scale: 400.,
         grid: true,
+        polar_ready:false, polar_crop,
+        shadows_on: false,
+        shadow_masks: shadow_masks.try_into().unwrap(),
         lut: gl_lut,
         palette: "gray".into(),
         pointers: HashMap::new(),

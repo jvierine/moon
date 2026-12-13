@@ -12,6 +12,8 @@ use std::path::Path;
 #[path = "patch_support/frame.rs"]
 mod frame;
 
+#[path = "fast_support/radiometry.rs"]
+mod radiometry;
 const DWELLS: [&str; 12] = [
     "p1-A", "p1-B", "p1-C", "p1-D", "p1-E", "p1-F", "p2-A", "p2-B", "p2-C", "p2-D", "p2-E", "p2-F",
 ];
@@ -132,13 +134,28 @@ fn fit(rows: &[Row], exclude: Option<usize>) -> ([f64; N], [usize; 12]) {
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     ensure!(
-        (5..=7).contains(&a.len()),
-        "usage: fast-fit-receive REFERENCE_TILES CENTRE_DIR STATES_H5 OUT_H5 [REFERENCE_OFFSETS_H5 [MAX_OFFSET_KM]]"
+        (5..=8).contains(&a.len()),
+        "usage: fast-fit-receive REFERENCE_TILES CENTRE_DIR STATES_H5 OUT_H5 [REFERENCE_OFFSETS_H5 [MAX_OFFSET_KM [TRANSMIT_FIELD_H5]]]"
     );
     let max_offset = a.get(6).map_or(Ok(350.), |x| x.parse::<f64>())?;
     ensure!(max_offset.is_finite() && max_offset > 0.);
+    let field = a
+        .get(7)
+        .map(|p| -> Result<_> {
+            radiometry::Field::load(&hdf5::File::open(p)?)?
+                .ok_or_else(|| anyhow::anyhow!("missing transmit correction"))
+        })
+        .transpose()?;
     let reference_db = if let Some(path) = a.get(5) {
-        read_vec(&hdf5::File::open(path)?, "add_db")?
+        let h = hdf5::File::open(path)?;
+        read_vec(
+            &h,
+            if h.link_exists("add_db") {
+                "add_db"
+            } else {
+                "reference_adjustments_db"
+            },
+        )?
     } else {
         vec![0.; REGIONS.len()]
     };
@@ -183,6 +200,9 @@ fn main() -> Result<()> {
         });
     }
     let out = hdf5::File::create_excl(&a[4])?;
+    if let Some(f) = &field {
+        f.save(&out)?;
+    }
     save_vec(&out, "max_offset_km", &[max_offset])?;
     save_vec(&out, "reference_adjustments_db", &reference_db)?;
     text(&out, "reference_regions", &REGIONS.join(" "))?;
@@ -207,7 +227,8 @@ fn main() -> Result<()> {
                             region,
                             x,
                             y,
-                            rhs: reference_db[region] + 10. * (t[3] / t[2]).log10(),
+                            rhs: reference_db[region] + 10. * (t[3] / t[2]).log10()
+                                - field.as_ref().map_or(0., |f| f.at(dwell, t[0], t[1])),
                         });
                     }
                 }
@@ -261,6 +282,6 @@ fn main() -> Result<()> {
     )?;
     save_vec(&out, "plane_east_north_moon_me", &[east, north].concat())?;
     text(&out, "dwell_order", &DWELLS.join(" "))?;
-    text(&out,"model","Observed-incidence reference / FAST power in dB. One intercept per dwell absorbs the absolute scale and Sanya transmit offset; shared smooth terms x^2, y^2, 2xy, (x^2+y^2)^2 across the main lobe. x,y are projected offsets in units of 350 km.")?;
+    text(&out,"model","Observed-incidence reference / FAST power in dB. The optional transmit and range field is removed before fitting. Each dwell has a residual scale factor; shared smooth terms x^2, y^2, 2xy, (x^2+y^2)^2 across the main lobe. x,y are projected offsets in units of 350 km.")?;
     Ok(())
 }

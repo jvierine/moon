@@ -533,7 +533,8 @@ fn run_batch(
 
     // Scattering-law gains and station elevation, as in focus-patch-looks.
     let law_path = o.law.clone().unwrap_or_else(|| root.join("scattering-law.h5"));
-    let law = read_vec(&hdf5::File::open(&law_path)?, "parameters")?;
+    let mut law = read_vec(&hdf5::File::open(&law_path)?, "parameters")?;
+    scatter::complete_end_bins(&mut law)?;
     ensure!(law.len() == 90);
     let reference = scatter::law(45., &law);
     let gains: Vec<f64> = (0..=9000).map(|i| (reference / scatter::law(i as f64 / 100., &law)).sqrt()).collect();

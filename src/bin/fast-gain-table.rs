@@ -1,19 +1,11 @@
 //! Relative directional gains for FAST patch centres on the DE440 lunar frame.
 use anyhow::{ensure, Result};
 use hdf5::types::FixedAscii;
-use lunar_sar::{read_vec, save_vec, spice::*, text, LIGHT};
+use lunar_sar::{read_vec, save_vec, spice::*, text};
 use std::{collections::HashSet, path::Path};
 
-const TX_LAT: f64 = 18.3492;
-const TX_LON: f64 = 109.6222;
-
-fn dot(a: V, b: V) -> f64 {
-    a.into_iter().zip(b).map(|(x, y)| x * y).sum()
-}
-fn unit(a: V) -> V {
-    mul(a, norm(a).recip())
-}
-
+#[path = "fast_support/tx.rs"]
+mod tx;
 fn main() -> Result<()> {
     let mut args: Vec<_> = std::env::args().collect();
     let tx_only = args.last().is_some_and(|arg| arg == "--tx-only");
@@ -27,14 +19,6 @@ fn main() -> Result<()> {
     let spice = Spice::new(&args[1], Path::new(&args[2]), "de440s.bsp")?;
     let carrier_hz: f64 = args[5].parse()?;
     ensure!(carrier_hz.is_finite() && carrier_hz > 0.);
-    let steering = 440e6 / carrier_hz;
-    let (slat, clat) = TX_LAT.to_radians().sin_cos();
-    let (slon, clon) = TX_LON.to_radians().sin_cos();
-    let east = [-slon, clon, 0.];
-    let north = [-slat * clon, -slat * slon, clat];
-    let up = [clat * clon, clat * slon, slat];
-    let width_e = 1.07_f64.to_radians();
-    let width_n = 1.46_f64.to_radians();
     let mut keys = Vec::new();
     let mut seen = HashSet::new();
     let (mut tx_db, mut rx_db, mut mult_db) = (Vec::new(), Vec::new(), Vec::new());
@@ -49,34 +33,7 @@ fn main() -> Result<()> {
         ensure!([lons.len(), lats.len(), rx.len()]
             .iter()
             .all(|n| *n == ids.len()));
-        let steps = ((time[1] - time[0]) / 60.).ceil() as usize;
-        let mut frames = Vec::with_capacity(steps);
-        for i in 0..steps {
-            let et = spice.et(time[0] + (i as f64 + 0.5) * (time[1] - time[0]) / steps as f64)?;
-            let tx = spice.site(et)?;
-            let mut bounce = et + 1.3;
-            for _ in 0..4 {
-                bounce = et + norm(sub(spice.position("MOON", bounce)?, tx)) / LIGHT;
-            }
-            let origin = spice.rotate(
-                "J2000",
-                "ITRF93",
-                et,
-                sub(spice.position("MOON", bounce)?, tx),
-            )?;
-            let mut axes = [[0.; 3]; 3];
-            for i in 0..3 {
-                let mut basis = [0.; 3];
-                basis[i] = 1.;
-                axes[i] = spice.rotate(
-                    "J2000",
-                    "ITRF93",
-                    et,
-                    spice.rotate("MOON_ME", "J2000", bounce, basis)?,
-                )?;
-            }
-            frames.push((origin, axes));
-        }
+        let pattern = tx::Transmit::new(&spice, carrier_hz, &time)?;
         for ((id, lon), (lat, rx)) in ids.into_iter().zip(lons).zip(lats.into_iter().zip(rx)) {
             ensure!(
                 id >= 0.
@@ -91,22 +48,7 @@ fn main() -> Result<()> {
             let (slo, clo) = lon.to_radians().sin_cos();
             let (sla, cla) = lat.to_radians().sin_cos();
             let point = mul([cla * clo, cla * slo, sla], 1737.4);
-            let gain: f64 = frames
-                .iter()
-                .map(|(origin, axes)| {
-                    let offset = add(
-                        add(mul(axes[0], point[0]), mul(axes[1], point[1])),
-                        mul(axes[2], point[2]),
-                    );
-                    let target = unit(add(*origin, offset));
-                    let bore = unit(*origin);
-                    let du = (dot(target, east) - steering * dot(bore, east)) / width_e;
-                    let dv = (dot(target, north) - steering * dot(bore, north)) / width_n;
-                    dot(target, up).max(0.).powf(1.37)
-                        * (-4. * 2_f64.ln() * (du * du + dv * dv)).exp()
-                })
-                .sum::<f64>()
-                / steps as f64;
+            let gain = pattern.gain(point);
             ensure!(
                 gain.is_finite() && gain > 0.,
                 "zero transmit gain for {key}"

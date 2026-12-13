@@ -95,28 +95,37 @@ impl Map {
             .acos();
         d <= max_angle + span + 1e-10
     }
-    fn at(&self, s: f64, c: f64, lon: f64) -> Pixel {
+    fn at(&self, s: f64, c: f64, lon: f64) -> Option<(Pixel, f64)> {
         let (sd, cd) = (lon - self.lon).sin_cos();
         let dot = self.s * s + self.c * c * cd;
         if dot <= -1. + 1e-14 {
-            return Pixel::default();
+            return None;
         }
         let k = 1737.4 * (2. / (1. + dot)).sqrt();
         let x = ((k * c * sd - self.x0) / self.pixel).floor();
         let y = ((k * (self.c * s - self.s * c * cd) - self.y0) / self.pixel).floor();
         if x < 0. || y < 0. || x >= self.w as f64 || y >= self.h as f64 {
-            return Pixel::default();
+            return None;
         }
         let i = y as usize * self.w + x as usize;
         let (oc, sc) = (self.oc[i] as f64, self.sc[i] as f64);
         if oc.is_finite() && sc.is_finite() {
-            Pixel {
-                oc: oc * c,
-                sc: sc * c,
-                area: c,
-            }
+            let edge = (x + 0.5)
+                .min(y + 0.5)
+                .min(self.w as f64 - x - 0.5)
+                .min(self.h as f64 - y - 0.5)
+                * self.pixel;
+            let t = (edge / 8.).clamp(0., 1.);
+            Some((
+                Pixel {
+                    oc: oc * c,
+                    sc: sc * c,
+                    area: c,
+                },
+                t * t * (3. - 2. * t),
+            ))
         } else {
-            Pixel::default()
+            None
         }
     }
 }
@@ -124,6 +133,7 @@ struct Pyramid {
     maps: Vec<Map>,
     out: PathBuf,
     depth: usize,
+    packed: bool,
     range: [[f64; 2]; 3],
     index: [BTreeMap<usize, Vec<String>>; 3],
 }
@@ -133,7 +143,14 @@ impl Pyramid {
         if !self.maps.iter().any(|m| m.intersects_tile(z, x, y)) {
             return Ok(pix);
         }
-        if z == self.depth {
+        let step_km = 1737.4 * std::f64::consts::PI / (T << z) as f64;
+        if z == self.depth
+            || self
+                .maps
+                .iter()
+                .filter(|m| m.intersects_tile(z, x, y))
+                .all(|m| step_km <= m.pixel)
+        {
             let candidates: Vec<_> = self
                 .maps
                 .iter()
@@ -145,11 +162,16 @@ impl Pyramid {
                     .sin_cos();
                 for i in 0..T {
                     let longitude = -std::f64::consts::PI + ((x * T + i) as f64 + 0.5) * step;
-                    pix[j * T + i] = candidates
-                        .iter()
-                        .map(|m| m.at(s, c, longitude))
-                        .find(|p| p.area > 0.)
-                        .unwrap_or_default();
+                    let mut samples = candidates.iter().filter_map(|m| m.at(s, c, longitude));
+                    if let Some((mut fine, weight)) = samples.next() {
+                        if weight < 1. {
+                            if let Some((coarse, _)) = samples.next() {
+                                fine.oc = weight * fine.oc + (1. - weight) * coarse.oc;
+                                fine.sc = weight * fine.sc + (1. - weight) * coarse.sc;
+                            }
+                        }
+                        pix[j * T + i] = fine;
+                    }
                 }
             }
         } else {
@@ -163,6 +185,11 @@ impl Pyramid {
                     }
                 }
             }
+            for p in &mut pix {
+                p.oc *= 0.25;
+                p.sc *= 0.25;
+                p.area *= 0.25;
+            }
         }
         for (k, name) in NAMES.iter().enumerate() {
             let [lo, hi] = self.range[k];
@@ -175,10 +202,24 @@ impl Pyramid {
                 })
                 .collect();
             if bytes.iter().any(|v| *v != 0) {
-                let dir = self.out.join(name).join(z.to_string());
+                let root = self.out.join(name);
+                let dir = if self.packed {
+                    root.clone()
+                } else {
+                    root.join(z.to_string())
+                };
                 std::fs::create_dir_all(&dir)?;
                 let key = format!("{x}_{y}");
-                std::fs::write(dir.join(format!("{key}.bin")), bytes)?;
+                if self.packed {
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(dir.join(format!("level-{z}.pack")))?;
+                    f.write_all(&bytes)?;
+                } else {
+                    std::fs::write(dir.join(format!("{key}.bin")), bytes)?;
+                }
                 self.index[k].entry(z).or_default().push(key);
             }
         }
@@ -187,7 +228,8 @@ impl Pyramid {
 }
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
-    ensure!(a.len()==10,"usage: fast-globe-tiles MAP_H5 NEW_DIRECTORY LEVEL OC_MIN OC_MAX SC_MIN SC_MAX OC_SC_MIN OC_SC_MAX (limits in dB)");
+    let packed = a.len() == 11 && a[10] == "--packed";
+    ensure!(a.len()==10 || packed,"usage: fast-globe-tiles MAP_H5 NEW_DIRECTORY LEVEL OC_MIN OC_MAX SC_MIN SC_MAX OC_SC_MIN OC_SC_MAX (limits in dB)");
     let out = PathBuf::from(&a[2]);
     let path = Path::new(&a[1]);
     let mut sources = if path.is_dir() {
@@ -199,16 +241,14 @@ fn main() -> Result<()> {
     };
     sources.retain(|p| p.extension().is_some_and(|s| s == "h5"));
     sources.sort();
-    let maps = sources
+    let mut maps = sources
         .iter()
         .map(|p| Map::open(p))
         .collect::<Result<Vec<_>>>()?;
     ensure!(!maps.is_empty(), "no calibrated mosaics");
+    maps.sort_by(|a, b| a.pixel.total_cmp(&b.pixel));
     let pixel = maps[0].pixel;
-    ensure!(
-        maps.iter().all(|m| (m.pixel - pixel).abs() < 1e-9),
-        "different pixel sizes"
-    );
+    let coarsest = maps.last().unwrap().pixel;
     let depth = a[3].parse::<usize>()?;
     ensure!(depth <= 8);
     let mut range = [[0.; 2]; 3];
@@ -218,6 +258,7 @@ fn main() -> Result<()> {
     }
     std::fs::create_dir(&out).context("output directory must be new")?;
     let mut p = Pyramid {
+        packed,
         maps,
         out,
         depth,
@@ -231,7 +272,7 @@ fn main() -> Result<()> {
         ensure!(!p.index[k].is_empty(), "no measured pixels in {name}");
         let dir = p.out.join(name);
         let limits = p.range[k];
-        let meta = json!({"tile":T,"max_level":depth,"db_lo":limits[0],"db_hi":limits[1],"display_lo":limits[0],"display_hi":limits[1],"unit":"dB","quantity":(["OC sigma0 (m2/m2)","SC sigma0 (m2/m2)","OC/SC power ratio"][k]),"pixel_km":pixel,"encoding":"0 missing, 1 through 255 logarithmic, absolute dB. Coarse pixels integrate signed linear powers over common lunar surface area before taking ratios."});
+        let meta = json!({"tile":T,"max_level":depth,"db_lo":limits[0],"db_hi":limits[1],"display_lo":limits[0],"display_hi":limits[1],"unit":"dB","quantity":(["OC sigma0 (m2/m2)","SC sigma0 (m2/m2)","OC/SC power ratio"][k]),"pixel_km":pixel,"coarsest_grid_km":coarsest,"packed_level_files":u8::from(packed),"encoding":"0 missing, 1 through 255 logarithmic, absolute dB. Coarse pixels integrate signed linear powers over common lunar surface area before taking ratios."});
         std::fs::write(dir.join("meta.json"), serde_json::to_vec(&meta)?)?;
         std::fs::write(dir.join("index.json"), serde_json::to_vec(&p.index[k])?)?;
     }

@@ -1,6 +1,8 @@
 //! Compare the same 32 km terrain squares observed through different FAST pointings.
 use anyhow::{ensure, Result};
 use std::{collections::BTreeMap, path::Path};
+#[path = "fast_support/radiometry.rs"]
+mod radiometry;
 type V = [f64; 3];
 const R: f64 = 1737.4;
 fn dot(x: V, y: V) -> f64 {
@@ -28,6 +30,7 @@ fn main() -> Result<()> {
     let dir = Path::new(&args[1]);
     let path = &args[3];
     let h = hdf5::File::open(&args[2])?;
+    let field = radiometry::Field::load(&h)?;
     let centres = data(&h, "boresight_moon_me")?;
     let axes = data(&h, "plane_east_north_moon_me")?;
     let models = [data(&h, "oc_fit_db")?, data(&h, "sc_fit_db")?];
@@ -81,7 +84,9 @@ fn main() -> Result<()> {
                         r: r * 350.,
                         p: [f64::NAN; 2],
                     });
-                    row.p[ch] = 10. * t[2].log10() + correction;
+                    row.p[ch] = 10. * t[2].log10()
+                        + correction
+                        + field.as_ref().map_or(0., |f| f.at(d, x, y));
                 }
             }
             for (k, l) in record {

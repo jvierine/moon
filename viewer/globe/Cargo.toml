@@ -18,7 +18,7 @@ serde_json = "1"
 rustplotlib = { git = "https://github.com/jvierine/rustplotlib", rev = "47483d119344b7f19a105cb88131e8051d94c780", default-features = false }
 web-sys = { version = "0.3", features = [
   "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "EventTarget",
-  "MouseEvent", "WheelEvent", "KeyboardEvent", "PointerEvent", "Response", "AddEventListenerOptions",
+  "MouseEvent", "WheelEvent", "KeyboardEvent", "PointerEvent", "Response", "Headers", "RequestInit", "AddEventListenerOptions",
   "CanvasRenderingContext2d", "TextMetrics",
   "WebGl2RenderingContext", "WebGlProgram", "WebGlShader", "WebGlTexture",
   "WebGlUniformLocation", "WebGlVertexArrayObject",
