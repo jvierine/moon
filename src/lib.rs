@@ -436,3 +436,5 @@ pub mod patch_focus;
 pub mod empirical_native;
 #[cfg(feature = "mpi")]
 pub mod patch_decode;
+
+pub mod bistatic_radiometry;

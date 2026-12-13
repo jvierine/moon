@@ -105,6 +105,7 @@ struct Options {
     chips: Option<PathBuf>,
     chip_half_km: f64,
     centres: Option<PathBuf>,
+    patch_batch: Option<usize>,
     cells: usize,
     echo_dataset: String,
     complex: bool,
@@ -423,7 +424,31 @@ fn centres(o: &Options) -> Result<Vec<((f64, f64), String)>> {
 }
 
 fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> Result<()> {
-    let t_start = std::time::Instant::now();
+    let mut list = centres(o)?;
+    let single = list.len() == 1;
+    ensure!(single || (o.simulate.is_none() && o.chips.is_none()), "--simulate and --chips need a single patch");
+    let dir = o.out.clone().unwrap_or_else(|| root.join("moon-ldem-fft-patch-looks"));
+    if !single {
+        list.retain(|(_, name)| !dir.join(format!("{name}.h5")).exists());
+    }
+    let batch_size = o.patch_batch.unwrap_or(list.len().max(1));
+    for (batch, chunk) in list.chunks(batch_size).enumerate() {
+        if world.rank() == 0 {
+            println!("Patch batch {}/{} ({} patches)", batch + 1, list.len().div_ceil(batch_size), chunk.len());
+        }
+        run_batch(root, world, o, chunk, single)?;
+    }
+    Ok(())
+    }
+
+    fn run_batch(
+        root: &Path,
+        world: &mpi::topology::SimpleCommunicator,
+        o: &Options,
+        list: &[((f64, f64), String)],
+        single: bool,
+    ) -> Result<()> {
+        let t_start = std::time::Instant::now();
     let rank0 = world.rank() == 0;
     let epoch = exp().epoch;
     if let Some(w) = o.window {
@@ -438,9 +463,6 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let mid_frames: Vec<Frame> = mids.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
     let dem_dir = std::env::var_os("LOLA_DEM_DIR").ok_or_else(|| anyhow::anyhow!("LOLA_DEM_DIR is required"))?;
     let terrain = Terrain::open(Path::new(&dem_dir))?;
-    let list = centres(o)?;
-    let single = list.len() == 1;
-    ensure!(single || (o.simulate.is_none() && o.chips.is_none()), "--simulate and --chips need a single patch");
     let dir = o.out.clone().unwrap_or_else(|| root.join("moon-ldem-fft-patch-looks"));
     std::fs::create_dir_all(&dir)?;
 
@@ -452,7 +474,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let nlooks = look_count(len);
     let mut patches = Vec::new();
     let mut slot = 0i32;
-    for (c, name) in list {
+    for (c, name) in list.iter().cloned() {
         // Batch runs skip patches already written, so an interrupted run can resume.
         if !single && dir.join(format!("{name}.h5")).exists() {
             continue;
@@ -555,6 +577,12 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let max_nw = patches.iter().map(|p| p.nw).max().unwrap();
     let mut win = vec![C::default(); max_nw];
     let t_read = std::time::Instant::now();
+    if rank0 {
+        let bytes: u128 = patches.iter().flat_map(|p| &p.looks)
+            .map(|lk| nufft::Grid::allocation_bytes(lk.nx, lk.ny)).sum();
+        println!("Grid storage ceiling: {:.2} GiB per rank, {:.2} GiB across {} ranks (excludes input and FFT scratch)",
+            bytes as f64 / 1073741824., bytes as f64 * world.size() as f64 / 1073741824., world.size());
+    }
     let mut used = 0usize;
     let simulate = o.simulate.is_some();
     // Real data: every rank reads a contiguous slice of pulse rows from all 128 shards, so its
@@ -897,7 +925,7 @@ fn surface_model(t: &Terrain) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., window: None, cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS, echo_dataset: "complex_echo".into(), complex: false };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., window: None, cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, patch_batch: None, cells: CELLS, echo_dataset: "complex_echo".into(), complex: false };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -918,6 +946,12 @@ fn options() -> Result<Options> {
             }
             "--name" => {
                 o.name = Some(value(i)?);
+                i += 1;
+            }
+            "--patch-batch" => {
+                let limit = value(i)?.parse()?;
+                ensure!(limit > 0, "--patch-batch must be positive");
+                o.patch_batch = Some(limit);
                 i += 1;
             }
             "--centres" => {
