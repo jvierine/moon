@@ -130,3 +130,11 @@ required-features = ["plot"]
 [[bin]]
 name = "focus-globe-dense"
 required-features = ["mpi"]
+
+[[bin]]
+name = "project-sector-surface"
+required-features = ["plot"]
+
+[[bin]]
+name = "native-rd-uncorrected"
+required-features = ["mpi"]
