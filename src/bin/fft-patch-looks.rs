@@ -105,6 +105,7 @@ struct Options {
     chips: Option<PathBuf>,
     chip_half_km: f64,
     centres: Option<PathBuf>,
+    patch_batch: Option<usize>,
     cells: usize,
     echo_dataset: String,
     complex: bool,
@@ -423,6 +424,30 @@ fn centres(o: &Options) -> Result<Vec<((f64, f64), String)>> {
 }
 
 fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> Result<()> {
+    let mut list = centres(o)?;
+    let single = list.len() == 1;
+    ensure!(single || (o.simulate.is_none() && o.chips.is_none()), "--simulate and --chips need a single patch");
+    let dir = o.out.clone().unwrap_or_else(|| root.join("moon-ldem-fft-patch-looks"));
+    if !single {
+        list.retain(|(_, name)| !dir.join(format!("{name}.h5")).exists());
+    }
+    let batch_size = o.patch_batch.unwrap_or(list.len().max(1));
+    for (batch, chunk) in list.chunks(batch_size).enumerate() {
+        if world.rank() == 0 {
+            println!("Patch batch {}/{} ({} patches)", batch + 1, list.len().div_ceil(batch_size), chunk.len());
+        }
+        run_batch(root, world, o, chunk, single)?;
+    }
+    Ok(())
+}
+
+fn run_batch(
+    root: &Path,
+    world: &mpi::topology::SimpleCommunicator,
+    o: &Options,
+    list: &[((f64, f64), String)],
+    single: bool,
+) -> Result<()> {
     let t_start = std::time::Instant::now();
     let rank0 = world.rank() == 0;
     let epoch = exp().epoch;
@@ -438,9 +463,6 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let mid_frames: Vec<Frame> = mids.chunks_exact(36).map(|v| Frame { data: v.try_into().unwrap() }).collect();
     let dem_dir = std::env::var_os("LOLA_DEM_DIR").ok_or_else(|| anyhow::anyhow!("LOLA_DEM_DIR is required"))?;
     let terrain = Terrain::open(Path::new(&dem_dir))?;
-    let list = centres(o)?;
-    let single = list.len() == 1;
-    ensure!(single || (o.simulate.is_none() && o.chips.is_none()), "--simulate and --chips need a single patch");
     let dir = o.out.clone().unwrap_or_else(|| root.join("moon-ldem-fft-patch-looks"));
     std::fs::create_dir_all(&dir)?;
 
@@ -452,7 +474,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let nlooks = look_count(len);
     let mut patches = Vec::new();
     let mut slot = 0i32;
-    for (c, name) in list {
+    for (c, name) in list.iter().cloned() {
         // Batch runs skip patches already written, so an interrupted run can resume.
         if !single && dir.join(format!("{name}.h5")).exists() {
             continue;
@@ -511,7 +533,8 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
 
     // Scattering-law gains and station elevation, as in focus-patch-looks.
     let law_path = o.law.clone().unwrap_or_else(|| root.join("scattering-law.h5"));
-    let law = read_vec(&hdf5::File::open(&law_path)?, "parameters")?;
+    let mut law = read_vec(&hdf5::File::open(&law_path)?, "parameters")?;
+    scatter::complete_end_bins(&mut law)?;
     ensure!(law.len() == 90);
     let reference = scatter::law(45., &law);
     let gains: Vec<f64> = (0..=9000).map(|i| (reference / scatter::law(i as f64 / 100., &law)).sqrt()).collect();
@@ -555,6 +578,12 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
     let max_nw = patches.iter().map(|p| p.nw).max().unwrap();
     let mut win = vec![C::default(); max_nw];
     let t_read = std::time::Instant::now();
+    if rank0 {
+        let bytes: u128 = patches.iter().flat_map(|p| &p.looks)
+            .map(|lk| nufft::Grid::allocation_bytes(lk.nx, lk.ny)).sum();
+        println!("Grid storage ceiling: {:.2} GiB per rank, {:.2} GiB across {} ranks (excludes input and FFT scratch)",
+            bytes as f64 / 1073741824., bytes as f64 * world.size() as f64 / 1073741824., world.size());
+    }
     let mut used = 0usize;
     let simulate = o.simulate.is_some();
     // Real data: every rank reads a contiguous slice of pulse rows from all 128 shards, so its
@@ -586,7 +615,6 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                 continue;
             }
             let slice = |v: Vec<f64>| v[a..b].to_vec();
-            let volts: Vec<f32> = ds.read_slice::<f32, _, ndarray::Ix3>((a..b, .., ..))?.into_iter().collect();
             let utc = slice(read_vec(&h, "utc_s")?);
             let gate = slice(read_vec(&h, if absolute { "gate_delay_s" } else { "gate_start_s" })?);
             let fd = if h.link_exists("removed_doppler_hz") { slice(read_vec(&h, "removed_doppler_hz")?) } else { vec![0.; utc.len()] };
@@ -597,6 +625,15 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
             } else {
                 utc
             };
+            // A short window often lies entirely outside this rank's slice of a shard.
+            let (lo, hi) = window();
+            if !utc.iter().any(|&t| (lo..hi).contains(&(t - epoch))) {
+                continue;
+            }
+            let volts: Vec<f32> = ds
+                .read_slice::<f32, _, ndarray::Ix3>((a..b, .., ..))?
+                .into_iter()
+                .collect();
             (utc, gate, fd, ns, volts)
         };
         for (i, &utc) in time.iter().enumerate() {
@@ -630,7 +667,7 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                 let delay0 = if absolute { tau0 } else { tau0.rem_euclid(ipp()) };
                 // Instrumental group-delay bias moves the echo in fast time but not the carrier phase.
                 let n0 = (delay0 + o.delay_bias - gate[i]) * fs();
-                let start = n0.round() as i64 - (nw / 2) as i64;
+                let start = lunar_sar::fast_time::window_start(n0, nw);
                 let w = &mut win[..nw];
                 if simulate {
                     // Band-limited unit echo at the scatterer's exact delay and carrier phase.
@@ -670,12 +707,12 @@ fn run(root: &Path, world: &mpi::topology::SimpleCommunicator, o: &Options) -> R
                     let grid = p.grids[look].get_or_insert_with(|| nufft::Grid::new(lk.nx, lk.ny, lk.dx, lk.dy));
                     let scale = hw * amp0 / nw as f64;
                     for (k, z) in w.iter().enumerate() {
-                        let f = if k < nw / 2 { k as f64 } else { k as f64 - nw as f64 } * fs() / nw as f64;
+                        let f = lunar_sar::fast_time::baseband_hz(k, nw, fs());
                         let s = std::f64::consts::TAU * (fc() + fd[i] + f);
                         let (kx, ky) = (s * gx - lk.k0, s * gy);
                         // Centre the window on the reference delay, apply the RF Jacobian, remove the
                         // reference carrier phase and move the image origin to the grid centre.
-                        let phase = phi0 - std::f64::consts::TAU * f * shift + kx * lk.xc + ky * lk.yc;
+                        let phase = phi0 + lunar_sar::fast_time::reference_phase(f, shift) + kx * lk.xc + ky * lk.yc;
                         grid.add(kx, ky, *z * C::from_polar(scale * (1. + (f + fd[i]) / fc()), phase));
                     }
                 }
@@ -897,7 +934,7 @@ fn surface_model(t: &Terrain) -> String {
 
 fn options() -> Result<Options> {
     let a: Vec<String> = std::env::args().skip(2).collect();
-    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., window: None, cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, cells: CELLS, echo_dataset: "complex_echo".into(), complex: false };
+    let mut o = Options { centre: (f64::NAN, f64::NAN), law: None, out: None, name: None, sub: 14, simulate: None, phase: None, pulse_mask: None, look_s: 1800., window: None, cell_km: 0.5, time_offset: 0., delay_bias: 0., chips: None, chip_half_km: 2., centres: None, patch_batch: None, cells: CELLS, echo_dataset: "complex_echo".into(), complex: false };
     let mut i = 0;
     let value = |i: usize| a.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("{} needs a value", a[i]));
     while i < a.len() {
@@ -918,6 +955,12 @@ fn options() -> Result<Options> {
             }
             "--name" => {
                 o.name = Some(value(i)?);
+                i += 1;
+            }
+            "--patch-batch" => {
+                let limit = value(i)?.parse()?;
+                ensure!(limit > 0, "--patch-batch must be positive");
+                o.patch_batch = Some(limit);
                 i += 1;
             }
             "--centres" => {

@@ -13,6 +13,7 @@ rustfft = "6.4"
 hdf5 = { package = "hdf5-metno", version = "0.12" }
 libloading = "0.8"
 memmap2 = "0.9.12"
+flate2 = "1"
 sha2 = "0.10"
 ndarray = "0.17"
 mpi = { version = "0.8", optional = true }
@@ -363,4 +364,58 @@ path = "src/bin/fast-healpix.rs"
 
 [[bin]]
 name = "plot-coherence-limits"
+required-features = ["plot"]
+
+[[bin]]
+name = "fast-coverage"
+required-features = ["plot"]
+
+[[bin]]
+name = "plot-fast-pds-anchor"
+required-features = ["plot"]
+
+[[bin]]
+name = "fast-anchor-map"
+required-features = ["plot"]
+
+[[bin]]
+name = "plot-fast-spectral-check"
+required-features = ["plot"]
+
+[[bin]]
+name = "plot-fast-focus-check"
+required-features = ["plot"]
+
+[[bin]]
+name = "plot-fast-gain-check"
+required-features = ["plot"]
+
+[[bin]]
+name = "plot-fast-polarizations"
+required-features = ["plot"]
+
+[[bin]]
+name = "fast-incidence-profile"
+required-features = ["plot"]
+[[bin]]
+name = "fast-delay-profile"
+required-features = ["plot"]
+[[bin]]
+name = "fast-boundary"
+required-features = ["plot"]
+
+[[bin]]
+name = "fast-specular-closure"
+required-features = ["plot"]
+
+[[bin]]
+name = "fast-sanya-cal-check"
+required-features = ["plot"]
+[[bin]]
+name = "plot-shadow-search"
+required-features = ["plot"]
+
+[[bin]]
+name = "plot-fast-seams"
+path = "src/bin/plot-fast-seams.rs"
 required-features = ["plot"]

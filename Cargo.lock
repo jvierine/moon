@@ -657,6 +657,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "flate2",
  "gif 0.14.2",
  "hdf5-metno",
  "image",

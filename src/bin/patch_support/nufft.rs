@@ -55,6 +55,9 @@ pub struct Grid {
 }
 
 impl Grid {
+    pub fn allocation_bytes(nx: usize, ny: usize) -> u128 {
+        nx as u128 * ny as u128 * (SIGMA * SIGMA * std::mem::size_of::<Complex32>()) as u128
+    }
     pub fn new(nx: usize, ny: usize, dx: f64, dy: f64) -> Self {
         let (mx, my) = (SIGMA * nx, SIGMA * ny);
         Self { nx, ny, dx, dy, mx, my, data: vec![Complex32::default(); mx * my] }
