@@ -228,17 +228,10 @@ try {
     const [elo, ehi] = g.encoding(), [dlo, dhi] = g.display(), step = g.unit() === 'dB' ? 0.1 : 1;
     for (const r of [lo, hi]) { r.min = elo; r.max = ehi; r.step = step; }
     lo.value = dlo; hi.value = dhi; upd();
-    const fastNotes = {
-      'fast-oc': '70 cm SYISR → FAST. Opposite-circular normalized radar cross section, dB relative to 1 m²/m².',
-      'fast-sc': '70 cm SYISR → FAST. Same-circular normalized radar cross section, dB relative to 1 m²/m².',
-      'fast-oc-sc': '70 cm SYISR → FAST. 10 log₁₀(OC/SC) in dB. Signed powers averaged over 3×3 pixels before division, widening to 7×7 where cancellation is strong. Unstable ratios are omitted.'
-    };
-    const fast = Object.hasOwn(fastNotes, g.layer_base().replace(/-v\d+$/, ''));
-
-    document.getElementById('map-title').textContent = fast ? 'The Moon at 430 MHz' : 'The Moon at 440 MHz';
-    document.getElementById('observation').innerHTML = fast
-      ? 'SYISR transmit, FAST receive. October 2022. The wide map combines 13 dwells on a 1 km grid. Six October 18 fields use 500 m sampling. The 6,400 s October 20 south-pole mosaic and eleven local footprints have 250 m sampling. Gain is estimated from the Arecibo–GBT 70 cm archive and repeated observations. Regional offsets of 1–3 dB remain. The Doppler fold and outer beams are less reliable. <a href="./science-202210/fast-calibration.pdf">Calibration measurements</a> and <a href="./science-202210/fast-continuity.pdf">earlier regional checks</a>. Spatial resolution varies. The Plato and south pole views adjust the display range until you move a slider.'
-      : originalObservation;
+    const fast = g.layer_base().startsWith('fast-');
+    document.getElementById('map-title').textContent = fast ? 'SYISR-FAST radar map · 440 MHz' : 'The Moon at 440 MHz';
+    document.getElementById('observation').textContent = fast ? '' : originalObservation;
+    document.querySelector('.about').hidden = fast;
     document.getElementById('fast-places').hidden = !fast;
     if (fast && !visitedFast) {
       focusPlace(query.get('site') || (query.has('polar')?'October 20 polar patch':'Nearside'));
@@ -247,12 +240,10 @@ try {
     const core=document.getElementById('core');
     const eligible=fast && !g.layer_base().startsWith('fast-oc-sc');
     document.getElementById('core-option').style.display=eligible?'block':'none';
-    const updateCore=()=>{
-      g.set_flatten_core(core.checked);
-      document.getElementById('unitnote').innerHTML = eligible && core.checked ? 'Display in dB after removing the empirical central brightness rise. Uncheck for measured σ⁰.' : fastNotes[g.layer_base().replace(/-v\d+$/, '')] ?? notes[sourceOrder.indexOf(g.layer_base().replace(/-v\d+$/, ''))] ?? '';
-    };
-    core.onchange=updateCore;
-    updateCore(); refreshDetail();
+    document.getElementById('unitnote').innerHTML = fast ? '' : (notes[sourceOrder.indexOf(g.layer_base().replace(/-v\d+$/, ''))] ?? '');
+    core.onchange = () => g.set_flatten_core(core.checked);
+    g.set_flatten_core(core.checked);
+    refreshDetail();
     for (const b of layers.querySelectorAll('button')) b.classList.toggle('on', +b.dataset.i === g.layer());
     document.getElementById('readout').innerHTML = '&nbsp;';
   };
