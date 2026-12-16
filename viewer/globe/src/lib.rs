@@ -73,6 +73,7 @@ struct Globe {
     lon0: f64,
     lat0: f64,
     scale: f64,
+    invert_ratio: bool,
     flatten_core: bool,
     grid: bool,
     shadows_on: bool,
@@ -141,6 +142,7 @@ uniform ivec2 cells;
 uniform vec2 enc;
 uniform vec2 disp;
 uniform int coreChannel;
+uniform int colorRatio;
 uniform float grid;
 uniform float shadows;
 uniform float pixelRatio;
@@ -157,6 +159,20 @@ uniform sampler2D lut;
 out vec4 color;
 const float PI = 3.141592653589793;
 const float T = 180.0;
+// Avoid aliasing single-look speckle at scales where the globe pyramid
+// already integrates many native samples per screen pixel.
+void detail(inout float primary, inout float ratio, vec2 sampleCode,
+            vec2 pos, float side, float pitch){
+  if(sampleCode.r < 0.5) return;
+  if(colorRatio==0){primary=sampleCode.r;return;}
+  if(sampleCode.g < 0.5) return;
+  vec2 inside=min(pos,side-pos);
+  float border=smoothstep(0.,min(192.,0.14*side),min(inside.x,inside.y));
+  float resolved=smoothstep(0.55,1.15,scale*pitch/1737.4);
+  float w=(primary<0.5 || ratio<0.5) ? 1. : border*resolved;
+  primary=mix(primary,sampleCode.r,w);
+  ratio=mix(ratio,sampleCode.g,w);
+}
 // Sample both sides of the contour in screen space. Keep stroke widths
 // in CSS pixels and use the original mask gradients for mip selection.
 float shadowAt(vec2 xy, vec2 dx, vec2 dy, bool north) {
@@ -183,11 +199,14 @@ void main() {
   ivec2 cell = clamp(ivec2(vec2(u, v) * vec2(cells)), ivec2(0), cells - 1);
   uvec4 e = texelFetch(ind, cell, 0);
   float code = 0.0;
+  float ratioCode = 0.0;
   if (e.a > 0u) {
     float n = exp2(float(e.b));
     vec2 f = fract(vec2(u * 2.0 * n, v * n));
     f = (f * (T - 1.0) + 0.5) / T;
-    code = texture(atlas, vec3(f, float(e.r + 256u * e.g))).r * 255.0;
+    vec2 pairCode = texture(atlas, vec3(f, float(e.r + 256u * e.g))).rg * 255.0;
+    code=pairCode.r;
+    ratioCode=pairCode.g;
   }
   for(int i=0;i<18;i++){
     if((fieldMask & (1<<i))==0)continue;
@@ -199,8 +218,8 @@ void main() {
     float side=i<6?1800.0:(i==17?2560.0:400.0);
     vec2 pos=xy*(i<6?2.0:4.0)+side*0.5;
     if(all(greaterThanEqual(pos,vec2(0.))) && all(lessThan(pos,vec2(side)))){
-      float v=texelFetch(fields,ivec2(pos)+(i<6?1800*ivec2(i%3,i/3):i==17?ivec2(0,4000):ivec2((i-6)*400,3600)),0).r*255.;
-      if(v>=0.5)code=v;
+      vec2 v=texelFetch(fields,ivec2(pos)+(i<6?1800*ivec2(i%3,i/3):i==17?ivec2(0,4000):ivec2((i-6)*400,3600)),0).rg*255.;
+      detail(code,ratioCode,v,pos,side,i<6?0.5:0.25);
     }
   }
   if (polarChannel >= 0 && lat < -0.45) {
@@ -210,11 +229,12 @@ void main() {
     vec2 xy=k*vec2(-b.x*t.x+b.y*t.y,t.w*b.z-t.z*a);
     vec2 st=(xy+vec2(820.0))/1640.0;
     if (all(greaterThanEqual(st,vec2(0.0))) && all(lessThan(st,vec2(1.0)))) {
-      float value=texelFetch(polarCrop,ivec2(st*6560.0),0).r*255.0;
-      if(value>=0.5) code=value;
+      vec2 value=texelFetch(polarCrop,ivec2(st*6560.0),0).rg*255.0;
+      detail(code,ratioCode,value,st*6560.,6560.,0.25);
     }
   }
   vec3 col;
+  float dbColor=0.;
   if (code < 0.5) {
     col = vec3(0.10, 0.10, 0.11) * (0.5 + 0.5 * c.z);
   } else {
@@ -227,8 +247,22 @@ void main() {
       float x=angle/law.y;
       db-=law.x*exp(-x*x)*(1.0-smoothstep(22.0,32.0,angle));
     }
+    dbColor=db;
     float t = clamp((db - disp.x) / (disp.y - disp.x), 0.0, 1.0);
     col = texture(lut, vec2(t * (255.0 / 256.0) + 0.5 / 256.0, 0.5)).rgb;
+  }
+  if(colorRatio!=0 && code>=0.5){
+    float light=clamp((dbColor-disp.x)/(disp.y-disp.x),0.,1.);
+    col=vec3(light);
+    if(ratioCode>=1.){
+      float ratioDb=-16.+38.*(ratioCode-1.)/254.;
+      float u=8.*clamp(pow(10.,float(colorRatio)*ratioDb/10.),0.,1.);
+      vec3 stops[9]=vec3[9](vec3(139,116,214),vec3(110,130,215),vec3(67,140,220),vec3(28,161,144),vec3(159,131,38),vec3(215,115,44),vec3(217,104,103),vec3(218,100,136),vec3(213,96,173));
+      int i=min(int(u),7);
+      vec3 tint=mix(stops[i],stops[i+1],u-float(i))/255.;
+      float sat=clamp((light-0.15)/0.18,0.,1.);
+      col+=sat*1.8*min(light,1.-light)*(tint-dot(tint,vec3(.299,.587,.114)));
+    }
   }
   if (shadows > 0.5 && abs(b.z) > 0.81) {
     vec2 xy=2.0*1737.4*vec2(b.y,sign(b.z)*b.x)/(1.0+abs(b.z));
@@ -325,7 +359,7 @@ impl Globe {
             return -1;
         }
         let name = &self.layer().base;
-        if name.starts_with("fast-oc-sc-") {
+        if name=="fast-color" {3} else if name.starts_with("fast-oc-sc-") {
             2
         } else if name.starts_with("fast-oc-") {
             0
@@ -437,7 +471,7 @@ impl Globe {
         &self.layers[self.active]
     }
 
-    fn insert(&mut self, key: LKey, data: Vec<u8>) {
+    fn insert(&mut self, key: LKey, data: Vec<u8>, ratio:Option<&[u8]>) {
         let slot = match self.free.pop() {
             Some(s) => s,
             None => {
@@ -457,6 +491,7 @@ impl Globe {
         let gl = &self.gl;
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&self.atlas));
         gl.pixel_storei(GL::UNPACK_ALIGNMENT, 1);
+        let packed:Vec<u8>=data.iter().enumerate().flat_map(|(i,&v)|[v,ratio.and_then(|r|r.get(i)).copied().unwrap_or(0)]).collect();
         let _ = gl.tex_sub_image_3d_with_opt_u8_array(
             GL::TEXTURE_2D_ARRAY,
             0,
@@ -466,9 +501,9 @@ impl Globe {
             T as i32,
             T as i32,
             1,
-            GL::RED,
+            GL::RG,
             GL::UNSIGNED_BYTE,
-            Some(&data),
+            Some(&packed),
         );
         self.tiles.insert(
             key,
@@ -526,7 +561,8 @@ impl Globe {
     /// point, from loaded tiles.
     fn value(&self, lon: f64, lat: f64) -> Option<(f64, u32)> {
         if self.native_channel >= 0 && self.native_channel == self.polar_channel() {
-            if let Some((tile, i)) = Self::native_address(lon, lat) {
+            let resolved = |pitch:f64| self.native_channel != 3 || self.scale * pitch > 0.55 * 1737.4;
+            if let Some((tile, i)) = Self::native_address(lon, lat).filter(|_|resolved(0.25)) {
                 if let Some(&code) = self
                     .native
                     .get(&tile)
@@ -541,6 +577,7 @@ impl Globe {
                 }
             }
             for t in (0..18).rev() {
+                if !resolved(if t<6 {0.5}else{0.25}) {continue;}
                 if let Some(i) = Self::field_address(lon, lat, t) {
                     if let Some(&code) = self
                         .native
@@ -716,9 +753,14 @@ impl Globe {
         gl.uniform2f(loc("enc").as_ref(), enc.0 as f32, enc.1 as f32);
         gl.uniform2f(loc("disp").as_ref(), disp.0 as f32, disp.1 as f32);
         let name = &self.layer().base;
+        gl.uniform1i(loc("colorRatio").as_ref(), match name.as_str() {
+            "fast-color" => if self.invert_ratio {1} else {-1},
+            "jro-color" => -1,
+            _ => 0,
+        });
         let channel = if !self.flatten_core {
             0
-        } else if name.starts_with("fast-oc-v") {
+        } else if name.starts_with("fast-oc-v") || name=="fast-color" {
             1
         } else if name.starts_with("fast-sc-v") {
             2
@@ -861,14 +903,24 @@ fn schedule(rc: &Rc<RefCell<Globe>>) {
             })
             .collect()
     };
-    for (key, url, offset) in requests {
+    for (key, mut url, offset) in requests {
+        let jro=url.starts_with("jro-color/");
+        let color=jro || url.starts_with("fast-color/");
+        let ratio=if color {
+            let (alias,primary,auxiliary)=if jro {
+                ("jro-color/", "jro-pol-v21/", "jro-ratio-v9")
+            } else { ("fast-color/", "fast-oc-v11/", "fast-oc-sc-") };
+            url=url.replacen(alias,primary,1);
+            rc.borrow().layers.iter().find(|l|l.base.starts_with(auxiliary)).and_then(|l|Some((format!("{}/level-{}.pack",l.base,key.1.0),*l.packed_offsets.as_ref()?.get(&key.1)?)))
+        }else{None};
         let rc = rc.clone();
         spawn_local(async move {
             let data = fetch_tile(&url, offset).await;
+            let aux=if let Some((path,off))=ratio {fetch_tile(&path,Some(off)).await}else{None};
             let mut g = rc.borrow_mut();
             g.pending.remove(&key);
             match data {
-                Some(d) if d.len() == T * T => g.insert(key, d),
+                Some(d) if d.len() == T * T => g.insert(key, d,aux.as_deref()),
                 _ => {
                     g.missing.insert(key);
                 }
@@ -938,6 +990,9 @@ impl Handle {
         g.palette = name.to_string();
         g.upload_lut();
     }
+    pub fn radius_px(&self) -> f64 {
+        self.0.borrow().scale
+    }
     /// Redraw the colorbar (after its canvas becomes visible or changes size).
     pub fn redraw_colorbar(&self) {
         self.0.borrow().draw_colorbar();
@@ -1000,11 +1055,11 @@ impl Handle {
             gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
                 GL::TEXTURE_2D,
                 0,
-                GL::R8 as i32,
+                if ch==3 {GL::RG8}else{GL::R8} as i32,
                 6560,
                 6560,
                 0,
-                GL::RED,
+                if ch==3 {GL::RG}else{GL::RED},
                 GL::UNSIGNED_BYTE,
                 None,
             )?;
@@ -1013,11 +1068,11 @@ impl Handle {
             gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
                 GL::TEXTURE_2D,
                 0,
-                GL::R8 as i32,
+                if ch==3 {GL::RG8}else{GL::R8} as i32,
                 5400,
                 6560,
                 0,
-                GL::RED,
+                if ch==3 {GL::RG}else{GL::RED},
                 GL::UNSIGNED_BYTE,
                 None,
             )?;
@@ -1037,7 +1092,7 @@ impl Handle {
         } else {
             (GL::TEXTURE5, 820, 8, tile)
         };
-        if data.len() != side * side || id >= 384 || tile >= 82 {
+        if data.len() != side * side * (if id>=384 {2}else{1}) || id >= 512 || tile >= 82 {
             return Err("invalid native tile".into());
         }
         let mut g = self.0.borrow_mut();
@@ -1064,11 +1119,11 @@ impl Handle {
             },
             side as i32,
             side as i32,
-            GL::RED,
+            if id>=384 {GL::RG}else{GL::RED},
             GL::UNSIGNED_BYTE,
             Some(data),
         )?;
-        g.native.insert(tile, data.to_vec());
+        g.native.insert(tile, if id>=384 {data.chunks_exact(2).map(|v| if v[1]>0 {v[0]}else{0}).collect()}else{data.to_vec()});
         Ok(())
     }
 
@@ -1145,6 +1200,9 @@ impl Handle {
         Ok(())
     }
 
+    pub fn set_invert_ratio(&self, on: bool) {
+        self.0.borrow_mut().invert_ratio=on;
+    }
     pub fn set_flatten_core(&self, on: bool) {
         self.0.borrow_mut().flatten_core = on;
     }
@@ -1329,8 +1387,9 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         .filter(|b| !b.is_empty())
         .enumerate()
     {
-        match load_layer(base).await {
-            Ok((l, z)) => {
+        match load_layer(match base {"fast-color"=>"fast-oc-v11","jro-color"=>"jro-pol-v21",_=>base}).await {
+            Ok((mut l, z)) => {
+                l.base=base.to_owned();
                 // The indirection grid follows the deepest layer.
                 zmax = zmax.max(z);
                 layers.push(l);
@@ -1356,7 +1415,7 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
 
     let atlas = gl.create_texture().ok_or("texture")?;
     gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&atlas));
-    gl.tex_storage_3d(GL::TEXTURE_2D_ARRAY, 1, GL::R8, T as i32, T as i32, LAYERS);
+    gl.tex_storage_3d(GL::TEXTURE_2D_ARRAY, 1, GL::RG8, T as i32, T as i32, LAYERS);
     for (p, v) in [
         (GL::TEXTURE_MIN_FILTER, GL::LINEAR),
         (GL::TEXTURE_MAG_FILTER, GL::LINEAR),
@@ -1487,6 +1546,7 @@ pub async fn start(canvas_id: String, bases: String) -> Result<Handle, JsValue> 
         lon0: 3.7f64.to_radians(),
         lat0: (-3.8f64).to_radians(),
         scale: 400.,
+        invert_ratio: false,
         flatten_core: true,
         grid: false,
         field,

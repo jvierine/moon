@@ -30,10 +30,15 @@
   #sites { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
   #sites button { background: #2a2a30; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 2px 6px; font: inherit; cursor: pointer; }
   #sites button:hover { background: #3a3a42; }
-  #layers { display: flex; gap: 0; margin-top: 8px; flex-wrap: wrap; }
-  #layers button { flex: 1; background: #2a2a30; color: #ddd; border: 1px solid #444; padding: 3px 6px; font: inherit; cursor: pointer; }
-  #layers button:first-child { border-radius: 4px 0 0 4px; } #layers button:last-child { border-radius: 0 4px 4px 0; }
-  #layers button.on { background: #4a4a56; color: #fff; border-color: #777; }
+  #layers { margin:8px 0; border:1px solid #494952; background:#202027; border-radius:6px; }
+  #layers summary { padding:6px 9px; cursor:pointer; color:white; font-weight:550; }
+  #layers .row { display:flex; align-items:center; padding:0 5px; gap:4px; }
+  #layers button { flex:1; text-align:left; font:inherit; color:#ddd; background:transparent; border:0; border-radius:4px; padding:5px; cursor:pointer; }
+  #layers button:hover { background:#363640; }
+  #layers button.on { background:#454557; color:white; }
+  #layers input { accent-color:#8acbff; cursor:pointer; }
+  #layers .hint { padding:5px 9px; color:#bdd6ef; border-top:1px solid #494952; }
+  #layers .row:last-child { margin-bottom:5px; }
   #layers.none { display: none; }
   #readout { margin-top: 8px; min-height: 1.4em; font-variant-numeric: tabular-nums; }
   #error { color: #f88; }
@@ -57,15 +62,43 @@
   #editor fieldset:disabled { opacity: 0.4; }
   #edstatus { margin-top: 6px; min-height: 1.4em; }
   body.editing #globe { cursor: default; }
+
+  #yardstick {
+    position:absolute; right:calc(16px + env(safe-area-inset-right)); bottom:calc(16px + env(safe-area-inset-bottom));
+    pointer-events:none; color:white; padding:6px 13px 10px; border-radius:10px;
+    background:rgba(10,15,23,.62); backdrop-filter:blur(7px);
+    box-shadow:inset 0 0 0 1px #ffffff38,0 2px 10px #0004;
+    font:600 13px/18px system-ui; font-variant-numeric:tabular-nums;
+  }
+  #yardstick header {display:flex; justify-content:space-between; margin-bottom:5px}
+  #yardstick small {font-size:11px; color:#dce4ec}
+  #yardstick i {
+    display:block; height:5px; outline:1px solid white; position:relative;
+    background:repeating-linear-gradient(90deg,white 0 25%,#111720 25% 50%);
+  }
+  #yardstick i::before {content:''; position:absolute; inset:-4px -1px -2px;
+    border-inline:1px solid white; background:linear-gradient(white,white) center/1px 100% no-repeat}
 </style>
 </head>
 <body>
 <canvas id="globe"></canvas>
+<div id="yardstick" hidden role="img"><header><small>0</small><span></span></header><i></i></div>
 <canvas id="labels" aria-hidden="true"></canvas>
 <div id="panel">
   <div class="head"><h1 id="map-title">The Moon at 440 MHz</h1><button id="hide" title="Hide controls (H)">Hide</button></div>
   <div class="dim about"><span id="observation">A 440 MHz radar map of the Moon made with the Sanya Incoherent Scatter Radar, operated by the Institute of Geology and Geophysics, Chinese Academy of Sciences. Focused delay-Doppler map 1.0, 27 November 2026.</span> <span id="unitnote">The colour scale is power in dB relative to the map median.</span></div>
-  <div id="layers" class="none"><button data-i="0" class="on" title="Radar map (L toggles)">Radar 440 MHz</button><button data-i="1" title="LROC WAC optical mosaic (L toggles)">LROC WAC</button><button data-i="2" title="Radar map with the opposite-hemisphere leakage removed, about 4 km (L toggles)">Leakage removed</button><button data-i="3" title="GRAIL Bouguer gravity gradient (L toggles)">GRAIL gradient</button><button data-base="fast-oc" title="70 cm SYISR → FAST · Opposite-circular backscatter">FAST OC</button><button data-base="fast-sc" title="70 cm SYISR → FAST · Same-circular backscatter">FAST SC</button><button data-base="fast-oc-sc" title="70 cm SYISR → FAST · Ratio of opposite- to same-circular backscatter">FAST OC/SC</button></div>
+  <details id="layers" class="none"><summary>Maps</summary><div class="hint">Check maps to cycle with L</div><button data-i="0" class="on" title="Radar map (L toggles)">Radar 440 MHz</button><button data-i="1" title="LROC WAC optical mosaic (L toggles)">LROC WAC</button><button data-i="2" title="Radar map with the opposite-hemisphere leakage removed, about 4 km (L toggles)">Leakage removed</button><button data-i="3" title="GRAIL Bouguer gravity gradient (L toggles)">GRAIL gradient</button><button data-base="fast-oc" title="70 cm SYISR → FAST · Opposite-circular backscatter">FAST OC</button><button data-base="fast-sc" title="70 cm SYISR → FAST · Same-circular backscatter">FAST SC</button><button data-base="fast-oc-sc" title="70 cm SYISR → FAST · Ratio of opposite- to same-circular backscatter">FAST OC/SC</button><button data-base="fast-color">FAST color</button>
+    <button data-base="jro-pol">Jicamarca Pol</button>
+    <button data-base="jro-cross">Jicamarca Cross-pol</button>
+    <button data-base="jro-ratio">Jicamarca Pol/Cross-pol</button>
+    <button data-base="jro-color">Jicamarca color</button>
+  </details>
+  <div id="ratioLegend" hidden>
+    <label>Color <select id="direction"><option value="sc">SC / OC</option><option value="oc">OC / SC</option></select></label>
+    <div style="height:10px;margin-top:6px;background:linear-gradient(to right,#8b74d6,#6e82d7,#438cdc,#1ca190,#9f8326,#d7732c,#d96867,#da6488,#d560ad)"></div>
+    <div style="display:flex;justify-content:space-between"><span>0</span><span>0.5</span><span>≥1</span></div>
+    <div>Brightness · OC (dB)</div>
+  </div>
   <div id="fast-places" hidden><label>FAST view <select id="fast-place"></select></label></div>
   <canvas id="colorbar" aria-label="Colorbar, power in dB relative to the map median"></canvas>
   <label>Palette <select id="palette">
@@ -80,6 +113,7 @@
   <small id="site-note" hidden>Diamonds mark <a href="https://doi.org/10.1016/j.icarus.2012.10.018">catalogue positions</a> only. Symbol size is fixed on screen.</small>
   <small id="psr-status" aria-live="polite"></small>
   <label id="core-option" hidden><input id="core" type="checkbox" checked> Remove subradar brightening</label>
+  <label><input id="scaleOn" type="checkbox" checked> Distance scale at map centre</label>
   <label><input id="grid" type="checkbox"> 10° latitude-longitude grid</label>
   <details id="ovl"><summary>Labels</summary>
     <div class="groups">
@@ -98,8 +132,8 @@
   </details>
   <div id="sites"></div>
   <div id="readout">&nbsp;</div>
-  <div class="dim">Drag to rotate; scroll or pinch to zoom. L switches between the layers; H hides the controls.</div>
-  <div class="dim">&copy; Mingyuan Li and Juha Vierinen</div>
+  <div class="dim">Drag to rotate; scroll or pinch to zoom. L cycles checked maps; H hides the controls.</div>
+  <div id="map-credit" class="dim">&copy; Mingyuan Li and Juha Vierinen</div>
   <div id="error"></div>
 </div>
 <button id="show" title="Show controls (H)">Controls</button>
@@ -161,7 +195,30 @@ const footprints = [
 ];
 try {
   await init({ module_or_path: `./pkg/globe_bg.wasm?v=${build}` });
-  const g = await start('globe', 'tiles,lroc,joint,grail,fast-oc-v11,fast-sc-v11,fast-oc-sc-v12');
+  const g = await start('globe', 'tiles,lroc,joint,grail,fast-oc-v11,fast-sc-v11,fast-oc-sc-v13,fast-color,jro-pol-v21,jro-cross-v9,jro-ratio-v9,jro-color');
+  const ruler = document.getElementById('yardstick');
+  const scaleOn = document.getElementById('scaleOn');
+  const surface = document.getElementById('globe');
+  let lastRadius;
+  function updateRuler() {
+    requestAnimationFrame(updateRuler);
+    const radius = scaleOn.checked ? g.radius_px() * surface.clientWidth / surface.width : 0;
+    if (radius === lastRadius) return;
+    lastRadius = radius;
+    ruler.hidden = !(radius > 0);
+    if (ruler.hidden) return;
+    // Orthographic projection of a surface arc symmetric about the view centre.
+    const diameter = 3474800; // metres
+    const target = Math.min(190, surface.clientWidth * .34);
+    const limit = diameter * Math.asin(Math.min(1, target / (2 * radius)));
+    const unit = 10 ** Math.floor(Math.log10(limit));
+    const metres = unit * [5, 2.5, 2, 1].find(n => n * unit <= limit);
+    const label = metres >= 1000 ? metres / 1000 + ' km' : metres + ' m';
+    ruler.style.width = (2 * radius * Math.sin(metres / diameter)) + 'px';
+    ruler.querySelector('span').textContent = label;
+    ruler.setAttribute('aria-label', label + ' at map centre');
+  }
+  updateRuler();
   const lo = document.getElementById('lo'), hi = document.getElementById('hi');
   const digits = () => g.unit() === 'dB' ? 1 : 0;
   const upd = () => {
@@ -181,11 +238,28 @@ try {
     g.set_layer(i);
     byBase.set(g.layer_base().replace(/-v\d+$/, ''), i);
   }
+  const cycle=new Map(), summary=layers.querySelector('summary');
+  const preference='moon.cycle.excluded';
+  let excluded=new Set();
+  try { excluded=new Set(JSON.parse(localStorage.getItem(preference)||'[]')); } catch {}
   for (const b of layers.querySelectorAll('button')) {
     b.dataset.base ??= sourceOrder[+b.dataset.i];
     const i = byBase.get(b.dataset.base);
     b.hidden = i === undefined;
-    if (i !== undefined) b.dataset.i = i;
+    if (i === undefined) continue;
+    b.dataset.i=i;
+    const row=document.createElement('div'), check=document.createElement('input');
+    row.className='row';
+    check.type='checkbox';
+    check.checked=!excluded.has(b.dataset.base);
+    check.setAttribute('aria-label','Include '+b.textContent+' in L cycle');
+    cycle.set(i,check);
+    check.onchange=()=>{
+      if(check.checked) excluded.delete(b.dataset.base); else excluded.add(b.dataset.base);
+      try { localStorage.setItem(preference,JSON.stringify([...excluded])); } catch {}
+    };
+    b.before(row);
+    row.append(check,b);
   }
   const originalObservation = document.getElementById('observation').textContent;
   const place = document.getElementById('fast-place');
@@ -212,9 +286,22 @@ try {
       if(inflight.size>=8)break;
       if(inflight.has(id))continue;
       inflight.add(id);
-      fetch('./native16/'+Math.floor(id/128)+'-'+(id%128)+'.bin'+(id%128===81?'?v=23':'')).then(async r=>{
+      const tile=id%128, channel=Math.floor(id/128);
+      const plane=async ch=>{
+        const dir=ch===2?'native25':'native16';
+        const r=await fetch('./'+dir+'/'+ch+'-'+tile+'.bin'+(tile===81?'?v=23':''));
         if(!r.ok)throw Error('native data HTTP '+r.status);
-        g.load_native(id,new Uint8Array(await r.arrayBuffer()));
+        return new Uint8Array(await r.arrayBuffer());
+      };
+      const pair=async()=>{
+        const [oc,ratio]=await Promise.all([plane(0),plane(2)]);
+        if(oc.length!==ratio.length)throw Error('Native grid mismatch');
+        const data=new Uint8Array(2*oc.length);
+        for(let i=0;i<oc.length;i++){data[2*i]=oc[i];data[2*i+1]=ratio[i];}
+        return data;
+      };
+      (channel===3?pair():plane(channel)).then(data=>{
+        g.load_native(id,data);
         inflight.delete(id);
       }).catch(err=>{console.warn(err);setTimeout(()=>inflight.delete(id),15000);});
     }
@@ -223,17 +310,37 @@ try {
 
   let visitedFast = false;
   const query = new URLSearchParams(location.search);
+  const direction=document.getElementById('direction');
+  const directions={'fast-color':'sc','jro-color':'sc'};
+  const legend=document.getElementById('ratioLegend');
+  direction.onchange=()=>{
+    if(g.layer_base()==="fast-color") directions["fast-color"]=direction.value;
+    g.set_invert_ratio(g.layer_base()==="fast-color" && direction.value==="oc");
+  };
   const showLayer = i => {
     g.set_layer(i);
     const [elo, ehi] = g.encoding(), [dlo, dhi] = g.display(), step = g.unit() === 'dB' ? 0.1 : 1;
     for (const r of [lo, hi]) { r.min = elo; r.max = ehi; r.step = step; }
     lo.value = dlo; hi.value = dhi; upd();
+    const base=g.layer_base().replace(/-v\d+$/, '');
+    const jro=base.startsWith('jro-'), color=base in directions;
+    if(color){
+      direction.replaceChildren(...(jro ? [new Option("Cross-pol / Pol","sc")] : [new Option("SC / OC","sc"), new Option("OC / SC","oc")]));
+      direction.disabled=jro;
+      direction.value=directions[base];
+      legend.lastElementChild.textContent=jro?'Brightness · Pol (dB)':'Brightness · OC (dB)';
+      direction.onchange();
+    }
+    document.getElementById('ratioLegend').hidden=!color;
+    document.getElementById('palette').closest('label').style.display=color?'none':'';
+    g.set_palette(color?'gray':document.getElementById('palette').value);
     const fast = g.layer_base().startsWith('fast-');
-    document.getElementById('map-title').textContent = fast ? 'SYISR-FAST radar map · 440 MHz' : 'The Moon at 440 MHz';
-    document.getElementById('observation').textContent = fast ? '' : originalObservation;
+    document.getElementById('map-title').textContent = jro ? 'Jicamarca · 49.92 MHz' : fast ? 'SYISR-FAST radar map · 440 MHz' : 'The Moon at 440 MHz';
+    document.getElementById('observation').textContent = jro ? '22 October 2015 · '+(base==='jro-ratio'?'Pol/Cross-pol (dB)':'Power relative to radial median (dB)') : fast ? '' : originalObservation;
     document.querySelector('.about').hidden = fast;
+    document.getElementById("map-credit").hidden=jro;
     document.getElementById('fast-places').hidden = !fast;
-    if (fast && !visitedFast) {
+    if (fast && !visitedFast && !summary.dataset.base) {
       focusPlace(query.get('site') || (query.has('polar')?'October 20 polar patch':'Nearside'));
       visitedFast = true;
     }
@@ -245,11 +352,18 @@ try {
     g.set_flatten_core(core.checked);
     refreshDetail();
     for (const b of layers.querySelectorAll('button')) b.classList.toggle('on', +b.dataset.i === g.layer());
+    summary.textContent=layers.querySelector('button.on').textContent;
+    if(summary.dataset.base){
+      const url=new URL(location.href);
+      url.searchParams.set('layer',base);
+      history.replaceState(null,'',url);
+    }
+    summary.dataset.base=base;
     document.getElementById('readout').innerHTML = '&nbsp;';
   };
   if (g.layer_count() > 1) {
     layers.classList.remove('none');
-    for (const b of layers.querySelectorAll('button')) b.onclick = () => showLayer(+b.dataset.i);
+    for (const b of layers.querySelectorAll('button')) b.onclick = () => { showLayer(+b.dataset.i); layers.open=false; summary.focus(); };
   }
   const requestedLayer = new URLSearchParams(location.search).get('layer');
   showLayer(byBase.get(requestedLayer === 'fast' ? 'fast-oc' : requestedLayer) ?? 0);
@@ -287,9 +401,15 @@ try {
   if (matchMedia('(max-width: 600px)').matches) toggle();
   show.onclick = toggle;
   addEventListener('keydown', e => {
-    if (e.target.closest('input,select')) return;
+    if (e.ctrlKey || e.altKey || e.metaKey || e.target.closest('input,select') && !layers.contains(e.target)) return;
     if (e.key === 'h' || e.key === 'H') toggle();
-    if ((e.key === 'l' || e.key === 'L') && g.layer_count() > 1) showLayer((g.layer() + 1) % g.layer_count());
+    if ((e.key === 'l' || e.key === 'L') && g.layer_count() > 1) {
+      const n=g.layer_count();
+      for(let step=1;step<n;step++){
+        const i=(g.layer()+(e.shiftKey?-step:step)+n)%n;
+        if(cycle.get(i)?.checked){showLayer(i);break;}
+      }
+    }
   });
   addEventListener('resize', () => g.redraw_colorbar());
   setupLabels(g);
