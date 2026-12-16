@@ -1,0 +1,11 @@
+*
+!/.gitignore
+!/*.rs
+!/*.inc
+!/*.sh
+!/*.md
+!/Cargo.toml
+!/Cargo.lock
+!/legacy/
+!/legacy/*.py
+!/legacy/*.cpp

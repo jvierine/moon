@@ -1,0 +1,32 @@
+[package]
+name = "jicamarca"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rustfft = "6.4"
+hdf5 = { package = "hdf5-metno", version = "0.12" }
+rustplotlib = { git = "https://github.com/jvierine/rustplotlib", rev = "47483d119344b7f19a105cb88131e8051d94c780" }
+
+[[bin]]
+name = "scan21"
+path = "scan21.rs"
+
+[[bin]]
+name = "assemble21"
+path = "assemble21.rs"
+
+[[bin]]
+name = "verify21"
+path = "verify21.rs"
+
+[[bin]]
+name = "inspect21"
+path = "inspect21.rs"
+
+[[bin]]
+name = "pass"
+path = "pass.rs"
